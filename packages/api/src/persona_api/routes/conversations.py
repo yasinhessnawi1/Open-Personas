@@ -10,17 +10,15 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
-from datetime import UTC, datetime  # noqa: TC003 — used in cast() at runtime
+from datetime import datetime  # noqa: TC003 (used in cast() at runtime)
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from persona.approvals import is_decision_cue
 from persona.graph.errors import GraphNodeBusyError
 from persona.logging import get_logger
 from persona.stores.episodic import EpisodicStore
 
-from persona_api.approvals import ApprovalStore
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.errors import MemoryNodeChangedError, TurnNotActiveError
 from persona_api.jobs.handlers.conversation_memory_forget import (
@@ -31,7 +29,7 @@ from persona_api.jobs.handlers.file_extract import (
     enqueue_file_extract,
     file_extract_queue_ready,
 )
-from persona_api.middleware.rate_limit import rate_limit
+from persona_api.middleware.rate_limit import enforce_rate_limit, rate_limit
 from persona_api.routes._params import PersonaIdPath
 from persona_api.routes._runtime_guard import require_runtime_wired
 from persona_api.schemas import (
@@ -56,14 +54,14 @@ from persona_api.services import (
     notifications_service,
     worker_gate,
 )
+from persona_api.services.approval_reply import answer_approval
+from persona_api.services.origination_adapters import approvals_page_url
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from persona.approvals import ProposalStatus
-
-    from persona_api.approvals.resolver import ResolutionOutcome
     from persona_api.background.chat_turn_worker import ChatTurnHandle
+    from persona_api.services.approval_reply import AnsweredApproval
 
 _log = get_logger("api.conversations")
 
@@ -402,62 +400,75 @@ async def preview_conversation_forget(
 
 
 async def _maybe_resolve_pending_approval(
-    request: Request, *, owner_id: str, conversation_id: str, reply: str
+    request: Request,
+    *,
+    owner_id: str,
+    conversation_id: str,
+    reply: str,
+    last_shown_id: str | None = None,
 ) -> StreamingResponse | None:
     """A6 chat-twin: resolve a decision reply against a pending approval on this conversation.
 
-    Returns a minimal resolution SSE when ALL hold: the reply is a decision cue (deterministic —
-    no model), the resolution service is wired, and a pending approval exists on the conversation's
-    ``waiting(on_user)`` task. Otherwise returns ``None`` → the caller runs a normal chat turn and
-    the proposal stays PENDING. The reply goes through the SAME ``resolve(channel="chat")`` as the
-    chat twin (identical floor → CAS → execute); the durable status is read back for the honest
-    reflection (the persona's clarify/re-confirm + any resumed-leg output arrive via the C0 message
-    + the A11 ``task.updated`` refetch, per A6-D-3/D-9).
+    Returns a minimal resolution SSE when the reply answers an open question of this conversation
+    (:func:`~persona_api.services.approval_reply.answer_approval` decides, no model) and the
+    resolution service is wired. Otherwise returns ``None`` → the caller runs a normal chat turn
+    and the proposal stays PENDING. The durable status is read back for the honest reflection (the
+    persona's re-confirm + any resumed-leg output arrive via the C0 message + the A11
+    ``task.updated`` refetch, per A6-D-3/D-9).
     """
-    if not is_decision_cue(reply):
-        return None
     build = getattr(request.app.state, "build_approval_resolver", None)
     if build is None:  # keyless / community-without-C0 boot — fall through to a normal turn
         return None
-    engine = request.app.state.rls_engine
-    store = ApprovalStore(engine)
-    proposal = store.get_pending_for_conversation(owner_id, conversation_id)
-    if proposal is None:  # a cued reply with nothing pending → a normal turn
-        return None
-    # Persist the user's reply so the transcript shows it (no assistant row — the persona's voice
-    # is the C0 clarify/reconfirm message + the resumed leg).
-    request.app.state.chat_turn_sink.append_user_message(
-        conversation_id=conversation_id, content=reply
+    answered = await answer_approval(
+        engine=request.app.state.rls_engine,
+        sink=request.app.state.chat_turn_sink,
+        build_service=build,
+        owner_id=owner_id,
+        conversation_id=conversation_id,
+        reply=reply,
+        last_shown_id=last_shown_id,
+        approvals_url=approvals_page_url(request.app.state.config),
     )
-    outcome = await build().resolve(
-        owner_id, proposal.proposal_id, reply, channel="chat", now=datetime.now(UTC)
-    )
-    status_after = store.get_proposal(owner_id, proposal.proposal_id).status
-    return _approval_resolution_response(outcome, status_after)
+    return _approval_resolution_response(answered) if answered is not None else None
 
 
-def _approval_resolution_response(
-    outcome: ResolutionOutcome, status_after: ProposalStatus
-) -> StreamingResponse:
-    """A minimal, immediately-ending SSE reflecting the durable resolution (A6-D-3 calm reflect)."""
+def _approval_resolution_response(answered: AnsweredApproval) -> StreamingResponse:
+    """A minimal, immediately-ending SSE reflecting the durable resolution (A6-D-3 calm reflect).
+
+    The question asked once more is saved in the chat like the first one, and sent along here: the
+    page would show an empty reply until it loads the chat again. Its id goes along too: the page
+    sends it back with the next message, which tells that the person has seen the question.
+    """
+    outcome = answered.outcome
     payload = {
         "kind": "approval_resolved",
         "outcome": outcome.outcome.value if outcome.outcome is not None else None,
         "executed": outcome.executed,
         "note": outcome.note,
-        "status": status_after.value,  # the DURABLE post-state — the reflection anchor
+        "status": answered.status.value,  # the DURABLE post-state, the reflection anchor
+        "message_id": answered.question_id,
     }
 
     async def _gen() -> AsyncIterator[bytes]:
+        if answered.question is not None:
+            chunk = {"delta": answered.question, "is_final": False}
+            yield f"event: chunk\ndata: {json.dumps(chunk)}\n\n".encode()
         yield f"event: done\ndata: {json.dumps(payload)}\n\n".encode()
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
 
 
-@router.post(
-    "/conversations/{conversation_id}/messages",
-    dependencies=[Depends(rate_limit("messages"))],
-)
+def _help_response(help_text: str) -> StreamingResponse:
+    """The answer to a person in clear crisis (R9-403).
+
+    Send, Retry and Edit ask ``app.state.crisis_help`` before anything that can refuse the
+    message, the message limit included. That is why the limit is a call in those routes
+    and not a dependency: a dependency runs before the route has seen the message.
+    """
+    return StreamingResponse(chat_service.stream_text(help_text), media_type="text/event-stream")
+
+
+@router.post("/conversations/{conversation_id}/messages")
 async def post_message(
     conversation_id: str,
     body: PostMessageRequest,
@@ -473,6 +484,16 @@ async def post_message(
     tiers. The text-only path (``body.images is None``) is unchanged
     byte-for-byte — T03/T13 regression invariants hold.
     """
+    help_text = await request.app.state.crisis_help.answer(
+        user_id=user.id,
+        conversation_id=conversation_id,
+        message=body.content,
+        channel=body.channel,
+        images=body.images,
+    )
+    if help_text is not None:
+        return _help_response(help_text)
+    enforce_rate_limit(request, user.id, "messages")
     # Pre-flight the conversation existence/ownership BEFORE streaming begins, so
     # a missing/cross-tenant conversation returns a clean 404 (RLS-scoped) rather
     # than raising mid-stream after SSE headers are sent ("response already
@@ -486,8 +507,16 @@ async def post_message(
     # decision-like message (the deterministic cue) that matches a pending approval on THIS
     # conversation is diverted; anything else falls through to the normal turn, leaving the proposal
     # PENDING (never auto-denied — the cue-gate's strictly-safer failure mode).
-    approval_response = await _maybe_resolve_pending_approval(
-        request, owner_id=user.id, conversation_id=conversation_id, reply=body.content
+    approval_response = (
+        await _maybe_resolve_pending_approval(
+            request,
+            owner_id=user.id,
+            conversation_id=conversation_id,
+            reply=body.content,
+            last_shown_id=body.last_message_id,
+        )
+        if not body.images  # with a picture the message is more than a yes or no
+        else None
     )
     if approval_response is not None:
         return approval_response
@@ -592,10 +621,7 @@ def _turn_response_headers(request: Request, handle: ChatTurnHandle) -> dict[str
     return {**headers, TURN_MESSAGE_ID_HEADER: handle.assistant_message_id}
 
 
-@router.post(
-    "/conversations/{conversation_id}/messages/{assistant_message_id}/regenerate",
-    dependencies=[Depends(rate_limit("messages"))],
-)
+@router.post("/conversations/{conversation_id}/messages/{assistant_message_id}/regenerate")
 async def regenerate_message(
     conversation_id: str,
     assistant_message_id: str,
@@ -620,6 +646,12 @@ async def regenerate_message(
     conversation — checked BEFORE any write, so a blocked regenerate never
     supersedes a reply with nothing queued to replace it.
     """
+    help_text = await request.app.state.crisis_help.answer_retry(
+        user_id=user.id, conversation_id=conversation_id, reply_id=assistant_message_id
+    )
+    if help_text is not None:
+        return _help_response(help_text)
+    enforce_rate_limit(request, user.id, "messages")
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
     )
@@ -649,10 +681,7 @@ async def regenerate_message(
     )
 
 
-@router.patch(
-    "/conversations/{conversation_id}/messages/{message_id}/edit",
-    dependencies=[Depends(rate_limit("messages"))],
-)
+@router.patch("/conversations/{conversation_id}/messages/{message_id}/edit")
 async def edit_message(
     conversation_id: str,
     message_id: str,
@@ -672,6 +701,15 @@ async def edit_message(
     "the LAST user message" (allowing for its own trailing assistant reply — the
     normal completed-turn shape; see ``chat_service._tail_target``).
     """
+    help_text = await request.app.state.crisis_help.answer_edit(
+        user_id=user.id,
+        conversation_id=conversation_id,
+        message_id=message_id,
+        message=body.content,
+    )
+    if help_text is not None:
+        return _help_response(help_text)
+    enforce_rate_limit(request, user.id, "messages")
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
     )

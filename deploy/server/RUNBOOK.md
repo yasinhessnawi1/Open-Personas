@@ -688,7 +688,7 @@ check each of these in the rendered files.
 | Telegram webhook | `https://connectors.openpersonas.si/telegram/webhook` |
 | Twilio SMS and WhatsApp webhooks and status callbacks | `https://connectors.openpersonas.si/{sms,whatsapp}/{webhook,status}` |
 | Postmark inbound webhook | `https://connectors.openpersonas.si/email/webhook` |
-| GitHub OAuth app for MCP (`PERSONA_MCP_OAUTH_REDIRECT_BASE_URL`) | on `https://api.openpersonas.si` |
+| GitHub OAuth app for MCP (`PERSONA_MCP_OAUTH_REDIRECT_BASE_URL`, the WEB origin: sign-in to a tool server returns to a page of the web app, and messages by email, SMS and WhatsApp link to its Approvals page) | on `https://app.openpersonas.si` |
 | Clerk production instance | its domain `openpersonas.si` (Frontend API `clerk.openpersonas.si`), the `persona-api` JWT template. Change the domain of the EXISTING production Clerk instance in the Clerk dashboard; never create a new instance, or the restored users' ids stop matching. |
 | Vercel (the web's env) | the api base URL `https://api.openpersonas.si`; the voice base URL `https://voice.openpersonas.si` ("Phase B") |
 

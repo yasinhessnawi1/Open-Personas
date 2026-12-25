@@ -89,7 +89,9 @@ __all__ = [
     "list_conversations",
     "get_active_turn",
     "regenerate_turn",
+    "replaced_messages",
     "start_chat_turn",
+    "stream_text",
     "stream_turn",
 ]
 
@@ -1031,6 +1033,18 @@ def _tail_target(
     return None, None, "not_found"
 
 
+def replaced_messages(
+    messages: list[dict[str, object]], *, message_id: str, role: str
+) -> list[str]:
+    """The messages a Retry (``assistant``) or an Edit (``user``) of ``message_id`` replaces.
+
+    By the rule of :func:`_tail_target`: only the end of the conversation can be replaced.
+    Empty when ``message_id`` is no longer there.
+    """
+    target, reply, _reason = _tail_target(messages, message_id=message_id, role=role)
+    return [str(row["id"]) for row in (target, reply) if row is not None]
+
+
 def _all_messages_including_superseded(
     *, rls_engine: Engine, conversation_id: str
 ) -> list[dict[str, object]]:
@@ -1329,6 +1343,15 @@ async def stream_turn(handle: ChatTurnHandle) -> AsyncIterator[bytes]:
                 yield _sse("chunk", {"delta": chunk.delta, "is_final": chunk.is_final})
         elif kind in ("done", "error"):
             yield _sse(kind, cast("dict[str, object]", payload))
+
+
+async def stream_text(text: str) -> AsyncIterator[bytes]:
+    """A fixed text in the frames of a turn, for an answer no turn produced (R9-403).
+
+    No tier and no usage: no model wrote it.
+    """
+    yield _sse("chunk", {"delta": text, "is_final": False})
+    yield _sse("done", {"usage": {}, "tier": None, "format_hints": {}})
 
 
 def _resolve_turn_images(

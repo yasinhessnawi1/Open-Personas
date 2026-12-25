@@ -65,6 +65,7 @@ function approval(over: Partial<ApprovalOut> = {}): ApprovalOut {
     expires_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
     status: "pending",
     edited: false,
+    version: 1,
     ...over,
   };
 }
@@ -114,6 +115,42 @@ describe("ApprovalsInbox", () => {
       ).toHaveLength(1),
     );
     expect(screen.queryByText("Recently handled")).toBeNull();
+  });
+
+  it("shows the new version when the action was edited in another tab (R9-405)", async () => {
+    api.fetchApprovals.mockResolvedValue([approval()]);
+    api.fetchHandledApprovals.mockResolvedValue([]);
+    api.decideApproval.mockResolvedValue({
+      outcome: null,
+      executed: false,
+      note: "changed",
+      status: "pending",
+    });
+    api.getApproval.mockResolvedValue(
+      approval({ arguments: { to: "eve@example.com" }, version: 2 }),
+    );
+
+    renderInbox();
+    fireEvent.click(await screen.findByText("Review the request"));
+    fireEvent.click(screen.getByText("Approve"));
+
+    await waitFor(() =>
+      expect(screen.getByText("eve@example.com")).toBeTruthy(),
+    );
+    expect(screen.getByText(/nothing was done/)).toBeTruthy();
+    expect(api.decideApproval.mock.calls[0][2]).toEqual({
+      decision: "approve",
+      version: 1,
+    });
+
+    // The card is still open, and a second yes is about the version it shows now.
+    fireEvent.click(screen.getByText("Approve"));
+    await waitFor(() =>
+      expect(api.decideApproval.mock.calls[1]?.[2]).toEqual({
+        decision: "approve",
+        version: 2,
+      }),
+    );
   });
 
   it("says nothing about a history that is empty", async () => {
@@ -216,6 +253,47 @@ describe("ApprovalsInbox", () => {
   const TO_KARI = approval({
     arguments: { to: "kari@example.com", body: "Hi" },
     edited: true,
+    version: 2,
+  });
+
+  /** What the server answers to a card that was edited in another tab meanwhile. */
+  const CHANGED = {
+    outcome: null,
+    executed: false,
+    note: "changed",
+    status: "pending",
+  };
+
+  it("shows the other tab's version, not the edits it refused (R9-405)", async () => {
+    api.decideApproval.mockResolvedValue(CHANGED);
+    api.getApproval.mockResolvedValue(TO_KARI);
+    await approveChanged("Hi", "Dear landlord");
+
+    expect(await screen.findByText(/so nothing was done/)).toBeTruthy();
+    expect(document.body.textContent).toContain("kari@example.com");
+    expect(document.body.textContent).not.toContain("bjorn@example.com");
+    // The draft was about the old version, so it is closed. Nothing is called approved.
+    expect(screen.queryByDisplayValue("Dear landlord")).toBeNull();
+    expect(screen.queryByText(/^Approved/)).toBeNull();
+    expect(screen.queryByText("Already handled.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  });
+
+  it("takes no answer while the other tab's version cannot be read (R9-405)", async () => {
+    api.decideApproval.mockImplementation(async () => {
+      api.fetchApprovals.mockRejectedValue(new Error("down"));
+      return CHANGED;
+    });
+    api.getApproval.mockRejectedValue(new Error("down"));
+    await approveTheOneThatWaits();
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+
+    api.fetchApprovals.mockResolvedValue([TO_KARI]);
+    await act(async () => taskSignal.fire());
+    expect(document.body.textContent).toContain("kari@example.com");
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   });
 
   it("says that a reworded action went out with the edits (R9-431)", async () => {
@@ -232,6 +310,7 @@ describe("ApprovalsInbox", () => {
     expect(api.decideApproval).toHaveBeenCalledWith("test-token", "p1", {
       decision: "modify",
       edited_arguments: { to: "bjorn@example.com", body: "Dear landlord" },
+      version: 1,
     });
   });
 
@@ -389,6 +468,7 @@ describe("ApprovalsInbox", () => {
     expect(api.decideApproval).toHaveBeenCalledWith("test-token", "p1", {
       decision: "modify",
       edited_arguments: { to: "bjorn@example.com", body: "Hi" },
+      version: 1,
     });
   });
 

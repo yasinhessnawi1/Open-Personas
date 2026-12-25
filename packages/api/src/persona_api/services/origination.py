@@ -40,9 +40,11 @@ from persona_api.db.models import personas as personas_t
 from persona_api.middleware.rls_context import current_user_id
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from persona.schema.origination import OriginatedMessage
     from persona.stores.episodic import EpisodicStore
-    from sqlalchemy import Engine
+    from sqlalchemy import Connection, Engine
 
 _ORIGINATION_ACTOR = "origination"
 
@@ -61,6 +63,8 @@ class OriginationRecorder:
         edition: The open-core edition (Spec 33). On ``cloud`` the owner contextvar
             is bound around the writes so the pool's RLS listener scopes them;
             ``community`` runs a listener-less single-owner engine (no GUC).
+        on_saved: Called with the conversation and the message id inside the transaction that
+            saves the message, so what it writes is there exactly when the message is.
     """
 
     def __init__(
@@ -69,10 +73,12 @@ class OriginationRecorder:
         rls_engine: Engine,
         episodic_store: EpisodicStore,
         edition: Edition,
+        on_saved: Callable[[Connection, str, str], None] | None = None,
     ) -> None:
         self._engine = rls_engine
         self._episodic = episodic_store
         self._edition = edition
+        self._on_saved = on_saved
 
     async def record(self, message: OriginatedMessage) -> str:
         """Persist ``message`` and return its resolved conversation id.
@@ -105,7 +111,7 @@ class OriginationRecorder:
 
         The ownership guard and (when supplied) the conversation guard raise before
         any INSERT, and the whole body is one transaction, so a rejected
-        origination rolls back to zero rows — no half-write.
+        origination rolls back to zero rows, no half-write.
         """
         with self._engine.begin() as conn:
             owns_persona = conn.execute(
@@ -147,9 +153,10 @@ class OriginationRecorder:
                         context={"conversation_id": conversation_id, "target": owner_id},
                     )
 
+            message_id = f"msg_{uuid.uuid4().hex}"
             conn.execute(
                 insert(messages_t).values(
-                    id=f"msg_{uuid.uuid4().hex}",
+                    id=message_id,
                     conversation_id=conversation_id,
                     role="assistant",
                     content=message.content,
@@ -157,6 +164,8 @@ class OriginationRecorder:
                     created_at=message.created_at,
                 )
             )
+            if self._on_saved is not None:
+                self._on_saved(conn, conversation_id, message_id)
         return conversation_id
 
     def _write_episodic(

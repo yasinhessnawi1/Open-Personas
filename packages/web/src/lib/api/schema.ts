@@ -681,7 +681,8 @@ export interface paths {
      *     REPLY as a file," not the user's own words. 503 if the feature isn't
      *     configured (no model backend / no sandbox pool composed) — the
      *     ``file_extract_queue_ready`` gate mirrors ``avatar_queue_ready``'s R9-013
-     *     lesson: never enqueue into a handler-less worker.
+     *     lesson: never enqueue into a handler-less worker. 503 ``background_work_unavailable`` on
+     *     SQLite, where no worker can run (R9-469).
      */
     post: operations["turn_message_into_file_v1_conversations__conversation_id__messages__message_id__turn_into_file_post"];
     delete?: never;
@@ -1171,7 +1172,8 @@ export interface paths {
      *     CAS door + the A2 task path underneath (one mechanism, A10-D-9). The named persona is
      *     the executor; the user is the originator. Idempotent on the client-minted
      *     ``idempotency_key`` (a double-click converges; two deliberate submits stay distinct).
-     *     422 on a never-firing cadence; 404 on an executor persona that isn't the caller's.
+     *     422 on a never-firing cadence; 404 on an executor persona that isn't the caller's; 503
+     *     ``background_work_unavailable`` on SQLite, where no worker can run (R9-476).
      */
     post: operations["create_schedule_v1_me_schedule_post"];
     delete?: never;
@@ -3050,6 +3052,9 @@ export interface components {
      *     material change presented as instantly-applied would be a lie, so the client reflects the
      *     resolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's
      *     durable verbatim reply.
+     *
+     *     ``version`` is the ``version`` of the approval the person was looking at. An approve or a modify
+     *     of an older one does nothing and answers ``note="changed"``.
      */
     ApprovalDecisionRequest: {
       /**
@@ -3066,6 +3071,11 @@ export interface components {
        * @default
        */
       note: string;
+      /**
+       * Version
+       * @default 1
+       */
+      version: number;
     };
     /**
      * ApprovalDecisionResult
@@ -3132,6 +3142,11 @@ export interface components {
        * @default false
        */
       edited: boolean;
+      /**
+       * Version
+       * @default 1
+       */
+      version: number;
     };
     /**
      * ArtifactItem
@@ -5547,6 +5562,10 @@ export interface components {
      *     the API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom
      *     ``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and
      *     break the response body's ``json.dumps``).
+     *
+     *     ``last_message_id`` is the last message of the persona on the page. A yes or no
+     *     decides an approval only when that is the question (R9-405). Without it the
+     *     persona asks again.
      */
     PostMessageRequest: {
       /** Content */
@@ -5554,6 +5573,8 @@ export interface components {
       channel?: components["schemas"]["ChannelContext"] | null;
       /** Images */
       images?: components["schemas"]["ImageRef"][] | null;
+      /** Last Message Id */
+      last_message_id?: string | null;
     };
     /**
      * RecurrenceKind

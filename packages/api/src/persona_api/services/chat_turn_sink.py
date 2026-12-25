@@ -67,6 +67,7 @@ class MessagesTurnSink:
         images: list[ImageRef] | None,
         persist_user_message: bool = True,
         edited_from: str | None = None,
+        reply: str | None = None,
     ) -> str:
         """Persist the user message + an in-progress assistant row at turn START.
 
@@ -96,6 +97,10 @@ class MessagesTurnSink:
           only ever looks for its OWN ``runtime_metadata`` namespace and ignores
           unknown keys (fail-soft), and the A9 delegation/connector-passthrough
           readers key off their own top-level names the same way.
+
+        ``reply`` is the whole answer when no turn will run: the help text for a person in
+        crisis (R9-403). The assistant row is then ``complete`` from the start, so it never
+        takes the one-active-turn slot and a turn still streaming does not stand in its way.
 
         Raises ``IntegrityError`` if a turn is already streaming for this
         conversation (the partial unique index — D-P1-one-active-turn).
@@ -128,10 +133,10 @@ class MessagesTurnSink:
                     id=assistant_id,
                     conversation_id=conversation_id,
                     role="assistant",
-                    content="",
+                    content=reply or "",
                     created_at=now + timedelta(microseconds=1),
-                    streaming_status="running",
-                    stream_events=[],
+                    streaming_status="running" if reply is None else "complete",
+                    stream_events=[{"kind": "text", "delta": reply}] if reply else [],
                 )
             )
             conn.execute(

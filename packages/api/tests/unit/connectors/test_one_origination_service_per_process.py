@@ -284,6 +284,20 @@ def test_the_api_actually_hands_its_registry_to_the_worker(tmp_path: Path) -> No
     )
 
 
+def test_the_reminder_after_a_day_reaches_the_chat_app_too() -> None:
+    """The sweep's notifier is built inside ``start_in_process_worker`` (Postgres only), so its
+    call site is read. Without the channels a reminder was saved as asked and never sent."""
+    import pathlib as _pathlib
+
+    from persona_api.background import worker_root
+
+    source = _pathlib.Path(worker_root.__file__).read_text(encoding="utf-8")
+    sweep = source.split("def _approval_sweep_builder(")[1].split("return ApprovalSweepRunner(")[0]
+    call = sweep.split("OriginatorApprovalNotifier(\n")[1]
+
+    assert "channels=channels," in call
+
+
 def test_a_second_registry_cannot_be_smuggled_into_the_embedded_host(
     tmp_path: Path,
     telegram_env: None,  # noqa: ARG001 - fixture applied for its env + transport patch

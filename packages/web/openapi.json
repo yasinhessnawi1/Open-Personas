@@ -1287,7 +1287,7 @@
       "post": {
         "tags": ["conversations"],
         "summary": "Turn Message Into File",
-        "description": "\"Turn into file\" (R9-025b): enqueue a durable extraction job for one message.\n\nMessage action \u2192 api endpoint \u2192 durable ``file_extract`` job (see that\nmodule's docstring for the episodic-context + doc-gen-sandbox-boundary\ndecisions) \u2014 a shortcut replacing the ritual \"now draft that as a PDF\"\nfollow-up turn.\n\nRLS-scoped via ``chat_service.get_conversation`` \u2192 404 if the conversation\nisn't the caller's (cross-tenant) or doesn't exist. 404 if ``message_id``\nisn't a message of THIS conversation. 422 if the target isn't an\n``assistant`` message \u2014 v1 scope: the ritual this replaces is \"draft THAT\nREPLY as a file,\" not the user's own words. 503 if the feature isn't\nconfigured (no model backend / no sandbox pool composed) \u2014 the\n``file_extract_queue_ready`` gate mirrors ``avatar_queue_ready``'s R9-013\nlesson: never enqueue into a handler-less worker.",
+        "description": "\"Turn into file\" (R9-025b): enqueue a durable extraction job for one message.\n\nMessage action \u2192 api endpoint \u2192 durable ``file_extract`` job (see that\nmodule's docstring for the episodic-context + doc-gen-sandbox-boundary\ndecisions) \u2014 a shortcut replacing the ritual \"now draft that as a PDF\"\nfollow-up turn.\n\nRLS-scoped via ``chat_service.get_conversation`` \u2192 404 if the conversation\nisn't the caller's (cross-tenant) or doesn't exist. 404 if ``message_id``\nisn't a message of THIS conversation. 422 if the target isn't an\n``assistant`` message \u2014 v1 scope: the ritual this replaces is \"draft THAT\nREPLY as a file,\" not the user's own words. 503 if the feature isn't\nconfigured (no model backend / no sandbox pool composed) \u2014 the\n``file_extract_queue_ready`` gate mirrors ``avatar_queue_ready``'s R9-013\nlesson: never enqueue into a handler-less worker. 503 ``background_work_unavailable`` on\nSQLite, where no worker can run (R9-469).",
         "operationId": "turn_message_into_file_v1_conversations__conversation_id__messages__message_id__turn_into_file_post",
         "parameters": [
           {
@@ -2154,7 +2154,7 @@
       "post": {
         "tags": ["me"],
         "summary": "Create Schedule",
-        "description": "Create a schedule + its backing task \u2014 the user's direct door (Spec A10, A10-D-1/2/6).\n\nDeterministic and model-free: picker-state in (no raw RRULE), A8's ``ScheduleStore``\nCAS door + the A2 task path underneath (one mechanism, A10-D-9). The named persona is\nthe executor; the user is the originator. Idempotent on the client-minted\n``idempotency_key`` (a double-click converges; two deliberate submits stay distinct).\n422 on a never-firing cadence; 404 on an executor persona that isn't the caller's.",
+        "description": "Create a schedule + its backing task \u2014 the user's direct door (Spec A10, A10-D-1/2/6).\n\nDeterministic and model-free: picker-state in (no raw RRULE), A8's ``ScheduleStore``\nCAS door + the A2 task path underneath (one mechanism, A10-D-9). The named persona is\nthe executor; the user is the originator. Idempotent on the client-minted\n``idempotency_key`` (a double-click converges; two deliberate submits stay distinct).\n422 on a never-firing cadence; 404 on an executor persona that isn't the caller's; 503\n``background_work_unavailable`` on SQLite, where no worker can run (R9-476).",
         "operationId": "create_schedule_v1_me_schedule_post",
         "requestBody": {
           "content": {
@@ -5610,13 +5610,19 @@
             "maxLength": 2000,
             "title": "Note",
             "default": ""
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Version",
+            "default": 1
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": ["decision"],
         "title": "ApprovalDecisionRequest",
-        "description": "An inbox approval decision (Spec A6, criterion 5) \u2014 the structured twin of a chat reply.\n\n``edited_arguments`` is required for (and only meaningful on) a ``modify`` \u2014 the inbox's\nmodify-inline edit; the resolver's floor decides materiality (a material edit re-confirms). A\nmaterial change presented as instantly-applied would be a lie, so the client reflects the\nresolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's\ndurable verbatim reply."
+        "description": "An inbox approval decision (Spec A6, criterion 5) \u2014 the structured twin of a chat reply.\n\n``edited_arguments`` is required for (and only meaningful on) a ``modify`` \u2014 the inbox's\nmodify-inline edit; the resolver's floor decides materiality (a material edit re-confirms). A\nmaterial change presented as instantly-applied would be a lie, so the client reflects the\nresolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's\ndurable verbatim reply.\n\n``version`` is the ``version`` of the approval the person was looking at. An approve or a modify\nof an older one does nothing and answers ``note=\"changed\"``."
       },
       "ApprovalDecisionResult": {
         "properties": {
@@ -5704,6 +5710,11 @@
             "type": "boolean",
             "title": "Edited",
             "default": false
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version",
+            "default": 1
           }
         },
         "additionalProperties": false,
@@ -9579,13 +9590,25 @@
               }
             ],
             "title": "Images"
+          },
+          "last_message_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Message Id"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": ["content"],
         "title": "PostMessageRequest",
-        "description": "Send a user message; the response streams over SSE (\u00a75.2).\n\n``channel`` is the optional connector passthrough (D-08-3) \u2014 null for the\nweb UI. The runtime ignores it in v0.1; the API just stores it on the\nmessage row and echoes ``format_hints`` on the ``done`` event.\n\n``images`` is the optional spec-13 multimodal extension (D-13-X-now option\nc, D-13-5): up to 4 :class:`ImageRef` per message. ``None`` (the default)\nkeeps the text-only path byte-for-byte unchanged. An empty list is\nequivalent to ``None`` semantically but rejected as a validation error so\ncallers don't accidentally send ``images=[]`` and skip the cap check; pass\n``None`` or omit the field.\n\nThe cap is enforced via :class:`Field`'s built-in ``min_length`` /\n``max_length`` (D-13-5) so the failure surfaces as a structured\n``too_long`` / ``too_short`` Pydantic v2 error \u2014 JSON-serialisable through\nthe API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom\n``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and\nbreak the response body's ``json.dumps``)."
+        "description": "Send a user message; the response streams over SSE (\u00a75.2).\n\n``channel`` is the optional connector passthrough (D-08-3) \u2014 null for the\nweb UI. The runtime ignores it in v0.1; the API just stores it on the\nmessage row and echoes ``format_hints`` on the ``done`` event.\n\n``images`` is the optional spec-13 multimodal extension (D-13-X-now option\nc, D-13-5): up to 4 :class:`ImageRef` per message. ``None`` (the default)\nkeeps the text-only path byte-for-byte unchanged. An empty list is\nequivalent to ``None`` semantically but rejected as a validation error so\ncallers don't accidentally send ``images=[]`` and skip the cap check; pass\n``None`` or omit the field.\n\nThe cap is enforced via :class:`Field`'s built-in ``min_length`` /\n``max_length`` (D-13-5) so the failure surfaces as a structured\n``too_long`` / ``too_short`` Pydantic v2 error \u2014 JSON-serialisable through\nthe API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom\n``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and\nbreak the response body's ``json.dumps``).\n\n``last_message_id`` is the last message of the persona on the page. A yes or no\ndecides an approval only when that is the question (R9-405). Without it the\npersona asks again."
       },
       "RecurrenceKind": {
         "type": "string",

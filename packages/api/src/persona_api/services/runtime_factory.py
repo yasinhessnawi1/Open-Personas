@@ -537,6 +537,11 @@ class RuntimeFactory:
         """
         return self._memory_backend_for()
 
+    @property
+    def crisis_encoder(self) -> CrisisScorer | None:
+        """The encoder this factory's loops check with, for a check in front of the turn."""
+        return self._crisis_encoder
+
     def _memory_backend_for(self) -> Backend:
         """The edition's memory backend (Postgres cloud / Chroma community) — shared builder."""
         return self._memory_backend or PostgresBackend(engine=self._engine, embedder=self._embedder)

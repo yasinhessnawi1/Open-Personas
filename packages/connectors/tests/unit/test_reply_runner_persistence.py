@@ -109,6 +109,8 @@ class _RaisingLoop:
 class _FakeRuntimeFactory:
     """Stands in for api's ``RuntimeFactory`` (the heavy deploy seam)."""
 
+    crisis_encoder = None
+
     def __init__(self, loop: object) -> None:
         self._loop = loop
         self.built_for: list[str] = []

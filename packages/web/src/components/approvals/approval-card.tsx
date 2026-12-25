@@ -53,6 +53,12 @@ export function reflectionKey(
   approval: Pick<ApprovalOut, "status" | "edited">,
   resolution: CardResolution | null,
 ): string | null {
+  // Edited elsewhere since this card was shown: nothing ran, and the new version is on it now.
+  // Once that one is decided, the record says what happened to it.
+  if (resolution?.note === "changed")
+    return approval.status === "pending"
+      ? "changed"
+      : reflectionKey(approval, null);
   // The race loser: the durable record is someone else's decision, so say so and stop.
   if (resolution !== null && resolution.outcome === null)
     return "alreadyHandled";
@@ -149,7 +155,7 @@ export function ApprovalCard({
   const resolved =
     TERMINAL_STATUSES.has(approval.status) ||
     (resolution !== null &&
-      (resolution.outcome === null ||
+      ((resolution.outcome === null && resolution.note !== "changed") ||
         resolution.outcome === "approve" ||
         resolution.outcome === "deny" ||
         TERMINAL_STATUSES.has(resolution.status)));

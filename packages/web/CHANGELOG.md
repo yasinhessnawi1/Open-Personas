@@ -31,6 +31,11 @@ mirrors only the `persona-web`-touching surface.
 
 ### Fixed
 
+- **A yes in the chat counts only for a question the page has shown (R9-405).** Every message
+  now names the last message of the persona on the page. If a question arrived unseen, the
+  persona asks it again and the page shows it.
+- **Approve counts for the version on the card (R9-405).** When the action was edited in another
+  tab, nothing runs and the card shows the new version.
 - **Your time zone is saved** (R9-422): a headless `TimezoneSaver` in the app shell reads
   `GET /v1/me/profile` once and saves the browser's time zone with `PATCH /v1/me/profile`
   when none is saved. It never replaces a saved one, and writes nothing when the read fails.

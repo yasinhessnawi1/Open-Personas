@@ -213,6 +213,8 @@ export interface ChatDoneData {
    */
   kind?: string;
   note?: string;
+  /** R9-405: with `approval_resolved`, the saved message of the question asked back, if any. */
+  message_id?: string | null;
 }
 
 /** A parsed chat SSE event, discriminated by the `event:` name. */
