@@ -8,6 +8,8 @@ offers, and questions never do. EN + NO + AR both directions.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from persona_runtime.schedule_claim import (
     SCHEDULE_CLAIM_LEXICON_VERSION,
@@ -114,3 +116,12 @@ def test_correction_is_versioned_honest_and_actionable() -> None:
     assert "once you confirm" in correction  # door 2: the explicit confirm flow
     assert SCHEDULE_CLAIM_LEXICON_VERSION == "1.2"
     assert SCHEDULE_CORRECTION_VERSION == "1.0"
+
+
+@pytest.mark.parametrize(
+    "text", ["jeg har opprettet ", "jeg har planlagt ", "jeg har lagt det ", "I've scheduled "]
+)
+def test_a_long_reply_is_read_in_no_time(text: str) -> None:
+    began = time.perf_counter()
+    detect_schedule_claim(text * 2_000)
+    assert time.perf_counter() - began < 2

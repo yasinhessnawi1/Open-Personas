@@ -67,6 +67,7 @@ class ScheduleClaimSignal(BaseModel):
     matched: str
 
 
+# Looked for in the same sentence, within a bounded reach: a long text must stay cheap.
 _NB_CALENDAR = r"\b(?:kalender|påminn|rutine)"
 
 # New-ACTION claims and promises only — never state descriptions. Latin patterns use
@@ -101,8 +102,8 @@ _CLAIM_PATTERNS: tuple[str, ...] = (
     r"\bi(?:'ll| will)\s+(?:check\s+in|update\s+you)\s+every\b",
     # --- Norwegian ---
     r"\bjeg\s+har\s+(?:(?:lagt|satt)\s+(?:det|den|dette|opp|inn)|opprettet)\b"
-    rf"(?=.*{_NB_CALENDAR})",
-    rf"\bjeg\s+har\s+planlagt\b(?=.*(?:{_NB_CALENDAR}|\boppdatering|\bkl\b))",
+    rf"(?=.{{0,300}}{_NB_CALENDAR})",
+    rf"\bjeg\s+har\s+planlagt\b(?=.{{0,300}}(?:{_NB_CALENDAR}|\boppdatering|\bkl\b))",
     r"\bjeg\s+(?:skal|kommer\s+til\s+å)\s+minne\s+deg\b",
     # --- Arabic (substring; the cue-net convention) ---
     r"لقد\s*(?:جدولت|أضفت|أنشأت)",

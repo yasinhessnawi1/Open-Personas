@@ -8,6 +8,7 @@ must still be refused exactly as before.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -217,6 +218,32 @@ def test_a_retry_or_edit_that_came_too_late_still_gives_the_help_text(chat: Chat
     assert said(answer) == _HELP
     saved = [("user", _CRISIS), ("assistant", _HELP)] if way == "edit" else []
     assert chat.shown() == before + saved
+
+
+def test_an_edit_that_is_sent_twice_is_saved_once(chat: Chat) -> None:
+    user_id, _reply_id = chat.seed("hello")
+
+    assert said(chat.edit(user_id, _CRISIS)) == _HELP
+    assert said(chat.edit(user_id, _CRISIS)) == _HELP
+
+    assert chat.shown() == [("user", _CRISIS), ("assistant", _HELP)]
+
+
+def test_an_edit_that_is_sent_twice_at_once_is_saved_once(chat: Chat) -> None:
+    user_id, _reply_id = chat.seed("hello")
+    edit = {
+        "user_id": "u",
+        "conversation_id": chat.conversation_id,
+        "message_id": user_id,
+        "message": _CRISIS,
+    }
+
+    async def _twice() -> list[str | None]:
+        help_ = CrisisHelp(chat.state.rls_engine, limiter=chat.state.rate_limiter)
+        return await asyncio.gather(help_.answer_edit(**edit), help_.answer_edit(**edit))
+
+    assert asyncio.run(_twice()) == [_HELP, _HELP]
+    assert chat.shown() == [("user", _CRISIS), ("assistant", _HELP)]
 
 
 def test_a_crisis_in_a_chat_that_is_gone_still_gives_the_help_text(chat: Chat) -> None:

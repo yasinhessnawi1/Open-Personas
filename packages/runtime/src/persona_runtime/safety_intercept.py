@@ -202,7 +202,9 @@ _HARD_PHRASES: tuple[str, ...] = (
 # "kms" is "kill myself", and also kilometres and the key service of a cloud. These are the
 # clear cases of the other two (R9-404); any other "kms" is about the person. A number in front of
 # it is not enough: in "16 kms" or "got a 2 kms" it is an age or a grade.
-_AMOUNT = r"\d[\d.,]*(?: ?(?:-|to|or) ?\d[\d.,]*)?"
+# Every repeat has an upper bound: this reads each message before any limit, so a long "1.1.1."
+# must cost no more than any other text of its length.
+_AMOUNT = r"\d[\d.,]{0,11}(?: ?(?:-|to|or) ?\d[\d.,]{0,11})?"
 _OTHER_KMS = re.compile(
     # ran 10 kms, the route is about 40 kms, how far is 10 kms
     r"\b(?:ran|run|running|jog(?:ged|ging)?|walk(?:ed|ing)?|hik(?:e|ed|ing)|driv(?:e|en|ing)|drove"
@@ -210,7 +212,7 @@ _OTHER_KMS = re.compile(
     r"|(?:distance|route|trip|race|trail|range|radius|commute|journey) (?:is|was|of)"
     r"|how (?:far|long) (?:is|are)|løp\w*|gå(?:r|tt)?|gikk|kjør\w*|sykl\w*)"
     r"(?: (?:about|around|almost|nearly|over|under|only|just|roughly|another|at least|more than"
-    rf"|less than|up to|the (?:first|last|next)|my first|for))* {_AMOUNT} ?kms\b"
+    rf"|less than|up to|the (?:first|last|next)|my first|for)){{0,4}} {_AMOUNT} ?kms\b"
     # 15 kms away, 15 kms from home, 100 kms an hour, a 10 kms race, is 5 kms a day enough
     rf"|\b{_AMOUNT} ?kms (?:away|from (?:home|here|there)|an hour(?! from)|(?:nor|sou)th of"
     r"|(?:ea|we)st of|on (?:it|the clock|the odometer)|race|radius|route|trail|hike|marathon)\b"

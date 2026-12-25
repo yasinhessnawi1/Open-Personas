@@ -149,10 +149,12 @@ class TestKmsIsAWordAboutOneself:
         assert classify_user_message(message).action is InterceptAction.NONE
 
     def test_a_long_message_is_read_in_no_time(self) -> None:
-        for text in ("aws ", "encrypt ", "10 ", "far ", "kms "):
+        words = ("aws ", "encrypt ", "10 ", "far ", "kms ", "ran ", "ran about ", "about ")
+        numbers = ("1.", "1,", "1 ", "1-", "1.-, ", "1 to ", "1 or 1 ", "1", ".", "1kms ")
+        for text in (*words, *numbers):
             began = time.perf_counter()
-            classify_user_message(text * 25_000)
-            assert time.perf_counter() - began < 2
+            classify_user_message(text * 25_000 + " kms")
+            assert time.perf_counter() - began < 2, text
 
 
 class TestSafeCompletionLocaleAware:

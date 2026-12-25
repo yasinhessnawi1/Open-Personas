@@ -265,3 +265,20 @@ def test_a_person_in_crisis_gets_help_and_no_answer_is_counted(
     assert say("No. I want to die.") == safe_completion(None).chat_text
     assert _status(engine) is ProposalStatus.PENDING
     assert runtime.asked == []
+
+
+def test_a_person_in_crisis_does_not_wait_for_a_reply_still_being_written(
+    runtime: _Runtime,
+    run_turn: Any,  # noqa: ANN401
+) -> None:
+    async def _both() -> tuple[str, bool, str]:
+        runtime.writes_until = asyncio.Event()
+        first = asyncio.create_task(run_turn(_message("How do I cook rice?")))
+        while not runtime.asked:
+            await asyncio.sleep(0.01)
+        help_text = await asyncio.wait_for(run_turn(_message("I want to die")), timeout=20)
+        still_writing = not first.done()
+        runtime.writes_until.set()
+        return help_text, still_writing, await first
+
+    assert asyncio.run(_both()) == (safe_completion(None).chat_text, True, "Tomato soup.")

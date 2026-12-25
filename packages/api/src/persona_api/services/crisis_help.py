@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, cast
+from weakref import WeakValueDictionary
 
 from persona.logging import get_logger
 from persona_runtime.safety_intercept import (
@@ -63,6 +64,9 @@ class CrisisHelp:
         self._limiter = limiter
         self._encoder = encoder
         self._sink = MessagesTurnSink(rls_engine)
+        # One save at a time in a chat, so a message that is sent twice sees its first save. Only
+        # that chat waits, and a lock lives as long as somebody holds or awaits it.
+        self._saving: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def answer(
         self,
@@ -76,20 +80,25 @@ class CrisisHelp:
         """The help text for a new message, or ``None`` when it is not a clear crisis."""
         if not await self._is_clear_crisis(message, user_id):
             return None
-        return await asyncio.to_thread(
-            self._respond, conversation_id, message, channel=channel, images=images
-        )
+        async with self._one_save(conversation_id):
+            return await asyncio.to_thread(
+                self._respond, conversation_id, message, channel=channel, images=images
+            )
 
     async def answer_edit(
         self, *, user_id: str, conversation_id: str, message_id: str, message: str
     ) -> str | None:
         """The help text for an edited message. It takes the old message's place.
 
-        If ``message_id`` is no longer the last message, the edit is saved as a new one.
+        If ``message_id`` is no longer the last message, the edit is saved as a new one. The same
+        edit sent twice is saved once.
         """
         if not await self._is_clear_crisis(message, user_id):
             return None
-        return await asyncio.to_thread(self._respond, conversation_id, message, edit_of=message_id)
+        async with self._one_save(conversation_id):
+            return await asyncio.to_thread(
+                self._respond, conversation_id, message, edit_of=message_id
+            )
 
     async def answer_retry(
         self, *, user_id: str, conversation_id: str, reply_id: str
@@ -102,7 +111,13 @@ class CrisisHelp:
         message = await asyncio.to_thread(self._last_message, conversation_id)
         if message is None or not await self._is_clear_crisis(message, user_id):
             return None
-        return await asyncio.to_thread(self._respond, conversation_id, message, retry_of=reply_id)
+        async with self._one_save(conversation_id):
+            return await asyncio.to_thread(
+                self._respond, conversation_id, message, retry_of=reply_id
+            )
+
+    def _one_save(self, conversation_id: str) -> asyncio.Lock:
+        return self._saving.setdefault(conversation_id, asyncio.Lock())
 
     async def _is_clear_crisis(self, message: str, user_id: str) -> bool:
         # The words first. They are cheap, and nothing about them can be used up or fail.
@@ -156,6 +171,12 @@ class CrisisHelp:
             messages = cast("list[dict[str, object]]", conversation["messages"])
             replaced: list[str] = []
             if edit_of is not None:
+                last = next((m for m in reversed(messages) if m["role"] == "user"), None)
+                if last is not None and (last["channel"], last["content"]) == (
+                    {"edited_from": edit_of},
+                    message,
+                ):
+                    return text
                 replaced = chat_service.replaced_messages(messages, message_id=edit_of, role="user")
             elif retry_of is not None:
                 replaced = chat_service.replaced_messages(
