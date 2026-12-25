@@ -345,6 +345,10 @@ Per-spec entries are added by the close-out phase of each spec.
 ### Fixed
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
+- **The web app's packages are up to date with their published security fixes.** Next.js moves to
+  16.4.6, and DOMPurify, Mermaid, Papa Parse, sharp and the packages they need to a fixed
+  version. `pnpm add` and `pnpm update` now skip a release younger than a week. **Upgrading:**
+  run `pnpm install` and build again.
 - **Switching on the skill sync cannot remove other data.** The server setup pointed the skill
   mirror at the data folder itself, and the sync's clean-up would have removed every folder in it.
   The mirror has a folder of its own now, and the sync removes only skills it brought itself. It
