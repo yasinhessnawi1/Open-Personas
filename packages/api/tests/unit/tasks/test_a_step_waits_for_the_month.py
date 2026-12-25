@@ -190,8 +190,8 @@ async def test_what_set_the_step_going_is_kept_while_it_waits(
 
 @pytest.mark.asyncio
 async def test_what_the_person_asked_for_runs(house: _House) -> None:
-    once, schedule_id = house.remind(key="k2", one_time_at=_NOW + timedelta(hours=1))
-    house.come_due(schedule_id, _NOW + timedelta(hours=1))
+    once, schedule_id = house.remind(key="k2", one_time_at=_NOW + timedelta(days=1))
+    house.come_due(schedule_id, _NOW + timedelta(days=1))
     resumed, _ = house.remind()
     house.tasks.resume(_OWNER, resumed, now=_NOW)
     _queue_step(house, resumed, Revived(reason="you pressed Resume", revived_at=_NOW))
