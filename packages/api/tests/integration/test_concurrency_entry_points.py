@@ -4,7 +4,8 @@ Proves the wiring around the durable-count admission at the two long-op entry po
 
 - Over-cap ⇒ ``ConcurrencyCappedError`` (the shipped 429 + ``Retry-After`` handler),
   raised BEFORE any persist — no orphan ``running`` message/run row is written (a
-  post-persist refusal would wedge the one-active-turn / run surfaces).
+  post-persist refusal would wedge the one-active-turn / run surfaces), and a
+  regenerate or an edit leaves the old answer where it was (R9-429).
 - The worker's terminal ``finally`` release actually frees the slot (deletes the
   ``inflight_ops`` row) — the completion path the durable cap depends on.
 
@@ -23,9 +24,12 @@ from persona_api.background.run_worker import RunHandle, RunRegistry
 from persona_api.errors import ConcurrencyCappedError
 from persona_api.jobs.queue import JobQueue
 from persona_api.services import chat_service, work_dispatch_service
+from persona_api.services.chat_turn_sink import MessagesTurnSink
 from sqlalchemy import text
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from sqlalchemy import Engine
 
 pytestmark = pytest.mark.integration
@@ -97,6 +101,61 @@ async def test_chat_entry_over_cap_raises_before_persist(seeded_engine: Engine) 
     loop_builder.assert_not_awaited()  # no loop build happened
     # The over-cap admit wrote no extra inflight row (count stays at the cap).
     assert _count(engine, "inflight_ops", f"user_id='{_USER}' AND op_class='chat'") == cap
+
+
+@pytest.mark.parametrize(
+    ("rerun", "target"),
+    [
+        pytest.param(
+            chat_service.regenerate_turn, {"assistant_message_id": "answer"}, id="regenerate"
+        ),
+        pytest.param(
+            chat_service.edit_and_rerun_turn,
+            {"user_message_id": "question", "new_content": "Bergen"},
+            id="edit",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_rerun_over_the_cap_leaves_the_old_answer(
+    seeded_engine: Engine,
+    rerun: Callable[..., Awaitable[ChatTurnHandle]],
+    target: dict[str, str],
+) -> None:
+    """R9-429: the old answer used to be hidden before the cap was checked, so a user with
+    too many turns running lost it and got nothing in its place."""
+    engine = seeded_engine
+    with engine.begin() as conn:
+        conn.execute(
+            text("INSERT INTO conversations (id, owner_id, persona_id) VALUES ('c', :u, :p)"),
+            {"u": _USER, "p": _PERSONA},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES "
+                "('question', 'c', 'user', 'Oslo', now()), "
+                "('answer', 'c', 'assistant', 'reply', now() + interval '1 second')"
+            )
+        )
+    cap = 3
+    _fill_inflight(engine, "chat", cap)
+    sink = MessagesTurnSink(engine)
+
+    with pytest.raises(ConcurrencyCappedError):
+        await rerun(
+            long_op_instance="api",
+            rls_engine=engine,
+            sink=sink,
+            registry=ChatTurnRegistry(sink=sink, rls_engine=engine),
+            loop_builder=AsyncMock(),
+            owner_id=_USER,
+            conversation_id="c",
+            max_concurrent_long_ops=cap,
+            **target,
+        )
+
+    assert _count(engine, "messages", "superseded_at IS NULL") == 2
+    assert _count(engine, "messages", "true") == 2
 
 
 def test_one_off_dispatch_does_not_take_the_agentic_long_op_slot(seeded_engine: Engine) -> None:

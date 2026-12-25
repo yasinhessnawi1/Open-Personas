@@ -41,6 +41,7 @@ from sqlalchemy import insert, update
 
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
+from persona_api.errors import TurnTargetInvalidError
 from persona_api.services.message_metadata import channel_payload_for_metadata
 
 if TYPE_CHECKING:
@@ -67,6 +68,7 @@ class MessagesTurnSink:
         images: list[ImageRef] | None,
         persist_user_message: bool = True,
         edited_from: str | None = None,
+        replaces: tuple[str, ...] = (),
     ) -> str:
         """Persist the user message + an in-progress assistant row at turn START.
 
@@ -82,10 +84,9 @@ class MessagesTurnSink:
         R9-025 leg C:
 
         - ``persist_user_message=False`` (regenerate) skips the user-row INSERT
-          entirely — the preceding user message already exists (the caller,
-          ``chat_service.regenerate_turn``, has already superseded its old
-          reply); only the new in-progress assistant row is written, so the
-          conversation never gets a duplicate user turn. ``user_message`` /
+          entirely: the preceding user message already exists, and ``replaces``
+          names its old reply. Only the new in-progress assistant row is written, so
+          the conversation never gets a duplicate user turn. ``user_message`` /
           ``channel`` / ``images`` are ignored in this mode.
         - ``edited_from`` (edit-and-rerun) stamps the NEW user row's ``channel``
           with ``{"edited_from": <old_message_id>}`` instead of the caller's
@@ -96,9 +97,16 @@ class MessagesTurnSink:
           only ever looks for its OWN ``runtime_metadata`` namespace and ignores
           unknown keys (fail-soft), and the A9 delegation/connector-passthrough
           readers key off their own top-level names the same way.
+        - ``replaces`` names the messages this turn takes the place of. They get
+          ``superseded_at`` (migration 047): never deleted or changed, but left out by
+          every reader that filters ``superseded_at IS NULL`` (the model prompt, the web
+          listing, the list preview). R9-429: this happens in the transaction that opens
+          the turn, so the old answer is hidden only when a new one is on its way.
 
         Raises ``IntegrityError`` if a turn is already streaming for this
-        conversation (the partial unique index — D-P1-one-active-turn).
+        conversation (the partial unique index, D-P1-one-active-turn), and
+        :class:`~persona_api.errors.TurnTargetInvalidError` (422) if a concurrent
+        regenerate or edit has already replaced one of ``replaces``.
         """
         assistant_id = f"msg_{uuid.uuid4().hex}"
         channel_json = channel.model_dump() if channel is not None else None
@@ -111,6 +119,23 @@ class MessagesTurnSink:
         )
         now = datetime.now(UTC)
         with self._engine.begin() as conn:
+            if replaces:
+                hidden = conn.execute(
+                    update(messages_t)
+                    .where(messages_t.c.id.in_(replaces), messages_t.c.superseded_at.is_(None))
+                    .values(superseded_at=now)
+                    .returning(messages_t.c.id)
+                ).all()
+                if len(hidden) != len(replaces):
+                    # Raising undoes the whole turn, so nothing is left half replaced.
+                    raise TurnTargetInvalidError(
+                        "message was already superseded by a concurrent request",
+                        context={
+                            "conversation_id": conversation_id,
+                            "message_id": replaces[0],
+                            "reason": "already_superseded",
+                        },
+                    )
             if persist_user_message:
                 conn.execute(
                     insert(messages_t).values(
@@ -140,42 +165,6 @@ class MessagesTurnSink:
                 .values(updated_at=now)
             )
         return assistant_id
-
-    def supersede_message(self, *, message_id: str) -> bool:
-        """Mark one message excluded from future context + listings (R9-025 leg C).
-
-        Sets ``superseded_at`` (migration 047) — the additive-invariant supersede
-        marker: the row is NEVER deleted or content-mutated, only flagged. Every
-        reader that must not see it again filters ``superseded_at IS NULL``
-        (``chat_service._load_conversation`` for the model prompt,
-        ``chat_service.get_conversation`` for the web listing,
-        ``chat_service.list_conversations``'s latest-message preview).
-
-        The UPDATE is conditioned on ``superseded_at IS NULL`` and uses
-        ``RETURNING`` to report whether THIS call did the superseding — mirrors
-        :meth:`heal_orphaned_running`'s own atomic conditional-update idiom, and
-        makes a duplicate call idempotent-safe: a second supersede of an
-        already-superseded row is a no-op that returns ``False`` rather than
-        silently "succeeding" twice. Callers (``chat_service.regenerate_turn`` /
-        ``edit_and_rerun_turn``) treat ``False`` as "no longer a valid target"
-        (the same 422 a stale/duplicate click gets from the tail-eligibility
-        check) — the narrow, documented residual race this codebase already
-        accepts for the one-active-turn invariant (see
-        ``chat_service.start_chat_turn``'s own docstring).
-
-        Returns:
-            ``True`` iff this call superseded the row; ``False`` if it was
-            already superseded (race or duplicate call).
-        """
-        with self._engine.begin() as conn:
-            result = conn.execute(
-                update(messages_t)
-                .where(messages_t.c.id == message_id, messages_t.c.superseded_at.is_(None))
-                .values(superseded_at=datetime.now(UTC))
-                .returning(messages_t.c.id)
-            )
-            row = result.first()
-        return row is not None
 
     def heal_orphaned_running(self, *, conversation_id: str) -> str | None:
         """Self-heal an orphaned ``running`` row with no live in-process turn (R9-022).

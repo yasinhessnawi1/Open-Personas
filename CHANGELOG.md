@@ -512,6 +512,10 @@ Per-spec entries are added by the close-out phase of each spec.
   rides the existing `stream_events` column (served as `events`). When the conversation
   itself was deleted mid-stream there is no reply left to read, so that case still cannot
   show the notice. Nothing about what a turn is charged changes.
+- **A Retry or an Edit that is refused leaves the old answer in place (R9-429).** The API hid
+  the old answer before it checked whether a new one could start. With too many answers
+  running at once, the refusal left an empty place for good. The old answer is now hidden in
+  the same step that saves the new turn.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was
