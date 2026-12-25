@@ -45,12 +45,6 @@
     "create": "New persona",
     "jumpBackIn": "Jump back in",
     "manageAll": "Manage all personas",
-    "stats": {
-      "balance": "Balance",
-      "creditsUnlimited": "Unlimited",
-      "personas": "Active personas",
-      "conversations": "Conversations"
-    },
     "onboarding": {
       "kicker": "Get started",
       "title": "Give your AI a self worth trusting.",
