@@ -15,7 +15,7 @@ from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.jobs.queue import JobQueue
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.routes._params import PersonaIdPath
-from persona_api.routes._runtime_guard import require_runtime_wired
+from persona_api.routes._runtime_guard import require_runtime_wired, task_leg_gate
 from persona_api.schemas import (
     RespondToRunRequest,
     RunListResponse,
@@ -73,6 +73,7 @@ async def start_run(
             ContractAttachment(ref=a.ref, filename=a.filename, media_type=a.media_type)
             for a in body.attachments
         ],
+        worker_gate=task_leg_gate(request),
     )
     audit_service.record(
         engine=engine,

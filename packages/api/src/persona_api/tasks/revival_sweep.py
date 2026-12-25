@@ -238,8 +238,15 @@ class RevivalSweeper:
         parked on and the head it parked at, so when the key finds nothing the park's own
         record is read at this head. It is keyed on the head at the park, so a head that
         moved after the park still matches nothing, and the rule above stands.
+
+        The latest park at this head can also say that no job died (R9-294): the user picked
+        the task up and the leg then failed in a way that trying again cannot fix. A dead job
+        left at this head is an earlier park's cause, so there is nothing to revive.
         """
-        return self._dead_cause_by_key(task_id, head) or self._dead_cause_by_park(task_id, head)
+        park = self._latest_park(task_id, head)
+        if park is not None and park.get("job_id") is None:
+            return None
+        return self._dead_cause_by_key(task_id, head) or self._dead_cause_by_park(park)
 
     def _dead_cause_by_key(self, task_id: str, head: int | None) -> str | None:
         """The dead leg whose idempotency key is anchored at ``head`` (the R9-173 match)."""
@@ -259,8 +266,8 @@ class RevivalSweeper:
             row = conn.execute(stmt).first()
         return str(row.last_error) if row is not None and row.last_error else None
 
-    def _dead_cause_by_park(self, task_id: str, head: int | None) -> str | None:
-        """The dead leg the stuck park recorded at ``head``, hot or archived (R9-219)."""
+    def _latest_park(self, task_id: str, head: int | None) -> dict[str, object] | None:
+        """What the latest stuck park at ``head`` recorded, or ``None`` if none did."""
         marker = (
             select(audit_log_t.c.metadata)
             .where(
@@ -273,13 +280,17 @@ class RevivalSweeper:
         )
         with self._dispatch.begin() as conn:
             row = conn.execute(marker).first()
-            job_id = row.metadata.get("job_id") if row is not None else None
-            if not job_id:
-                return None
+        return dict(row.metadata) if row is not None else None
+
+    def _dead_cause_by_park(self, park: dict[str, object] | None) -> str | None:
+        """The dead leg a stuck park recorded, hot or archived (R9-219)."""
+        if park is None:
+            return None
+        with self._dispatch.begin() as conn:
             for table in (jobs_t, jobs_archive_t):
                 cause = conn.execute(
                     select(table.c.last_error).where(
-                        table.c.id == str(job_id), table.c.state == "dead"
+                        table.c.id == str(park["job_id"]), table.c.state == "dead"
                     )
                 ).scalar()
                 if cause:

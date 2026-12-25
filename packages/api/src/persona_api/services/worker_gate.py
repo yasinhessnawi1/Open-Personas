@@ -15,6 +15,9 @@ the web chat and the connectors ask alike):
 * the ``schedule_book_once`` tool (:data:`SCHEDULED_TASK_WORK`);
 * the ``task_pickup`` tool and the steering verb's resume (:data:`TASK_LEG_WORK`).
 
+The task page's own actions ask too (R9-363): a new task, and pickup, reply, resume and retry
+(:data:`TASK_LEG_WORK`, one gate built in ``app.py``).
+
 Each asks only when it is about to queue work, never on every turn. A check that fails (a
 database error, the table missing on an old deployment, the community edition without it)
 lets the work queue as before and logs one warning: the check must never be the reason a
@@ -24,7 +27,9 @@ R9-358: one more door reads the same check, the other way round. An approval ans
 web chat or on the inbox card runs the approved action and queues the task's next leg; that
 is never refused or delayed. Only afterwards does the resolver ask :func:`queued_leg_note`,
 and when no live worker runs ``task_leg`` its note (:data:`APPROVAL_DONE_NO_LIVE_WORKER`) tells
-the user the task carries on once background work is running again.
+the user the task carries on once background work is running again. R9-363: a declined approval
+is recorded and queues a leg the same way, so it asks too and gets its own note
+(:data:`DECLINE_KEPT_NO_LIVE_WORKER`): no action ran, so "the action is done" would be false.
 """
 
 from __future__ import annotations
@@ -51,6 +56,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "APPROVAL_DONE_NO_LIVE_WORKER",
+    "DECLINE_KEPT_NO_LIVE_WORKER",
     "SCHEDULED_TASK_WORK",
     "TASK_LEG_WORK",
     "WorkerGate",
@@ -78,6 +84,10 @@ SCHEDULED_TASK_WORK: tuple[str, ...] = (TASK_SCHEDULED_FIRE_JOB_TYPE, TASK_LEG_J
 #: whose copy is :data:`~persona.jobs.worker_presence.APPROVAL_DONE_NO_LIVE_WORKER_NOTE`.
 APPROVAL_DONE_NO_LIVE_WORKER = "held_no_worker"
 
+#: The same note for a declined approval (R9-363). Its copy in the web catalogue is
+#: :data:`~persona.jobs.worker_presence.DECLINE_KEPT_NO_LIVE_WORKER_NOTE`.
+DECLINE_KEPT_NO_LIVE_WORKER = "declined_no_worker"
+
 
 def _no_live_worker(engine: Engine, job_types: Sequence[str]) -> bool:
     """Whether the check worked and found no live worker for ``job_types`` (fails open)."""
@@ -94,7 +104,7 @@ def no_live_worker_refusal(engine: Engine, job_types: Sequence[str]) -> str | No
         return None
     _log.warning(
         "no worker that runs {job_types} was seen in the last {window}s; "
-        "the chat queues nothing and tells the user",
+        "nothing is queued and the user is told",
         job_types=",".join(job_types),
         window=PRESENCE_FRESHNESS_SECONDS,
     )
@@ -109,15 +119,15 @@ def worker_gate(engine: Engine, job_types: Sequence[str]) -> WorkerGate:
 def queued_leg_note(engine: Engine) -> str | None:
     """:data:`APPROVAL_DONE_NO_LIVE_WORKER` when no live worker runs task legs, else ``None``.
 
-    Asked only after an approved action ran and its next leg was queued, so the answer adds
-    a note and never takes the approval back. ``None`` also when the check itself failed
+    Asked only after an answered approval's next leg was queued, so the answer adds a note
+    and never takes the decision back. ``None`` also when the check itself failed
     (``worker_readiness`` logged it): nothing extra is said. A missing worker is logged once
     here, with no user content in it.
     """
     if not _no_live_worker(engine, TASK_LEG_WORK):
         return None
     _log.warning(
-        "an approval was carried out and its leg queued, but no worker that runs {job_types} "
+        "an approval was answered and its leg queued, but no worker that runs {job_types} "
         "was seen in the last {window}s; the user is told the task carries on later",
         job_types=",".join(TASK_LEG_WORK),
         window=PRESENCE_FRESHNESS_SECONDS,
