@@ -67,6 +67,10 @@ def _safe_https(url: str) -> str:
         raise MCPOAuthProviderError(
             "discovered oauth endpoint is not allowed", context={"reason": "ssrf_blocked"}
         ) from exc
+    except ValueError as exc:  # what the standard library raises for a broken host or port
+        raise MCPOAuthProviderError(
+            "discovered oauth endpoint is malformed", context={"reason": "malformed_endpoint"}
+        ) from exc
     return url
 
 
@@ -78,6 +82,10 @@ async def _get(http_client: httpx.AsyncClient, url: str) -> httpx.Response:
         # Type only: the exception text can carry the URL.
         raise MCPOAuthUnavailableError(
             "oauth server unreachable", context={"reason": "discovery_transport"}
+        ) from exc
+    except httpx.InvalidURL as exc:
+        raise MCPOAuthProviderError(
+            "discovered oauth endpoint is malformed", context={"reason": "malformed_endpoint"}
         ) from exc
     if is_unavailable(resp.status_code):
         raise MCPOAuthUnavailableError(

@@ -48,6 +48,7 @@ class _Store:
         self.servers = {s["id"]: s for s in servers}
         self.cleared: list[str] = []
         self.rotated: list[str] = []
+        self.cannot_store: set[str] = set()
 
     def oauth_servers_for_persona(self, **_kw: Any) -> list[dict[str, Any]]:  # noqa: ANN401
         return list(self.servers.values())
@@ -59,6 +60,8 @@ class _Store:
         self.cleared.append(server_id)
 
     def store_oauth_tokens(self, *, server_id: str, **_kw: Any) -> None:  # noqa: ANN401
+        if server_id in self.cannot_store:
+            raise RuntimeError("the database is gone")
         self.rotated.append(server_id)
 
 
@@ -109,6 +112,25 @@ def _at_the_token_address(
 ) -> Callable[[httpx.Request], httpx.Response]:
     """A server whose lookup works and whose token address gives ``answer``."""
     return lambda request: answer(request) if request.method == "POST" else _healthy(request)
+
+
+def _describing(
+    *, metadata: str = "", server: str = "", token: str = ""
+) -> Callable[[httpx.Request], httpx.Response]:
+    """A server that is up and names one of these addresses in its description."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/mcp" and metadata:
+            challenge = f'Bearer resource_metadata="{metadata}"'
+            return httpx.Response(401, headers={"WWW-Authenticate": challenge})
+        if request.url.path == "/prm" and server:
+            return httpx.Response(200, json={"authorization_servers": [server]})
+        if request.url.path.startswith("/.well-known/") and token:
+            endpoints = {"authorization_endpoint": "https://a.example/", "token_endpoint": token}
+            return httpx.Response(200, json=endpoints)
+        return _healthy(request)
+
+    return answer
 
 
 def _no_longer_protected(_request: httpx.Request) -> httpx.Response:
@@ -195,6 +217,36 @@ async def test_a_refused_refresh_token_still_drops_the_connection(
     store = wire(refusing=_at_the_token_address(answer), healthy=_healthy)
     await _refresh()
     assert store.cleared == ["refusing"]
+    assert store.rotated == ["healthy"]
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        _describing(metadata="https://[broken"),
+        _describing(server="https://a.example:99999"),
+        _describing(server="https://a.example/\x01"),
+        _describing(token="https://a.example:port/token"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_address_stops_neither_the_turn_nor_the_others(
+    wire: Callable[..., _Store], broken: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    store = wire(broken=broken, healthy=_healthy)
+    await _refresh()
+    assert store.cleared == ["broken"]
+    assert store.rotated == ["healthy"]
+
+
+@pytest.mark.asyncio
+async def test_any_other_error_of_one_server_stops_neither_the_turn_nor_the_others(
+    wire: Callable[..., _Store],
+) -> None:
+    store = wire(odd=_healthy, healthy=_healthy)
+    store.cannot_store.add("odd")
+    await _refresh()
+    assert store.cleared == []
     assert store.rotated == ["healthy"]
 
 

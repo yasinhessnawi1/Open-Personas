@@ -257,7 +257,10 @@ async def refresh_persona_oauth_servers(
         if not s["refresh_token"]:
             # Near expiry but no refresh token — cannot refresh; leave for reconnect-on-401.
             continue
-        await _refresh_one(rls_engine=rls_engine, config=config, server=s)
+        try:
+            await _refresh_one(rls_engine=rls_engine, config=config, server=s)
+        except Exception as exc:  # noqa: BLE001 - one server never stops the others or the turn
+            _log.warning("mcp oauth refresh broke off ({kind})", kind=type(exc).__name__)
 
 
 async def reauthenticate_server(
