@@ -87,6 +87,8 @@ async def test_layout_and_summary_change_together_and_for_typed_chat_only(
     monkeypatch.delenv(_FLAG, raising=False)
     if value is not None:
         monkeypatch.setenv(_FLAG, value)
+    monkeypatch.setenv("PERSONA_CHAT_PROMPT_TOKENS", "9000")
     given = await _built(tmp_path, monkeypatch, spoken=spoken)
     assert given["cache_friendly_prompt"] is expected
+    assert given["prompt_tokens"] == (None if spoken else 9000)
     assert _summarises_in_steps(given["history_manager"]) is expected

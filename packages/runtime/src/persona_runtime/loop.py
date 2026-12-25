@@ -34,6 +34,7 @@ import contextlib
 import hashlib
 import json
 import os
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -45,7 +46,7 @@ from persona.autonomy import policy_for, resolve_autonomy
 from persona.backends.errors import EmptyCompletionError
 from persona.backends.multi_model import MultiModelChatBackend
 from persona.backends.types import reasoning_as_text
-from persona.errors import SkillCompositionDepthError, SkillCycleError
+from persona.errors import PersonaError, SkillCompositionDepthError, SkillCycleError
 from persona.logging import get_logger
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
 from persona.schema.conversation import ConversationMessage
@@ -224,23 +225,30 @@ _SUMMARISE_INSTRUCTION = (
 _NO_VISIBLE_TEXT_MARKER = "(No response was generated for this turn.)"
 
 
-def _backend_max_tokens(backend: ChatBackend, *, section_tokens: int = 0) -> int:
+def _backend_max_tokens(
+    backend: ChatBackend, *, section_tokens: int = 0, prompt_tokens: int | None = None
+) -> int:
     """Best-effort context budget for the prompt builder.
 
     The ``ChatBackend`` Protocol does not expose ``max_tokens`` (it's on the
     backend's ``BackendConfig``), so we read it opportunistically and fall back
     to a safe default. The prompt builder treats this as the whole-prompt window.
 
-    ``section_tokens`` is what the skill sections read this turn take up (Spec S4). It comes
-    on top of the default: the builder never drops skill text, so inside that limit every
-    section would push the memory and the earlier messages out. The skill budget
-    (``SKILL_TOTAL_TOKEN_BUDGET``) bounds it. A window a backend states is a real one and
-    is not raised.
+    ``section_tokens`` is what the skill sections read this turn take up (Spec S4), and what
+    the cache-friendly layout adds. It comes on top of the default: the builder never drops
+    skill text, so inside that limit every section would push the memory and the earlier
+    messages out. The skill budget (``SKILL_TOTAL_TOKEN_BUDGET``) bounds it. A window a
+    backend states is a real one and is not raised.
+
+    ``prompt_tokens`` is the operator's own size for the whole prompt, in place of the default.
+    A window that a backend states stays the upper bound.
     """
     value = getattr(backend, "max_tokens", None)
-    if isinstance(value, int) and value > 0:
-        return value
-    return DEFAULT_PROMPT_TOKENS + section_tokens
+    stated = value if isinstance(value, int) and value > 0 else None
+    if prompt_tokens is None:
+        return stated or DEFAULT_PROMPT_TOKENS + section_tokens
+    wanted = prompt_tokens + section_tokens
+    return wanted if stated is None else min(stated, wanted)
 
 
 _ROUTING_SUMMARY_AXES: tuple[str, ...] = ("cost", "quality", "latency")
@@ -697,6 +705,7 @@ class ConversationLoop:
         background_work_gate: Callable[[], str | None] | None = None,
         second_search_interpreter: SecondSearchInterpreter | None = None,
         cache_friendly_prompt: bool = False,
+        prompt_tokens: int | None = None,
     ) -> None:
         self._persona = persona
         self._stores = stores
@@ -772,6 +781,9 @@ class ConversationLoop:
         # Build the prompt for the provider's prompt cache (:mod:`.cache_friendly`). The
         # history manager must then summarise in steps, which whoever builds the loop sees to.
         self._cache_friendly_prompt = cache_friendly_prompt
+        # The size of the whole prompt. ``None``: :data:`DEFAULT_PROMPT_TOKENS`, or the window
+        # the backend states.
+        self._prompt_tokens = prompt_tokens
         # K4 (K4-D-3 / K4-D-X-surfacing-recency-seam): the per-category care text that
         # rides K3's surfacing slot for any injected wellbeing-tagged node. ``None`` (the
         # default) is the reserved no-op — the prompt renders no care text, byte-identical.
@@ -1629,8 +1641,9 @@ class ConversationLoop:
         # a provider miss / already-primary id ⇒ the tier backend is unchanged (fail-open).
         if decision.model_fallback_reason == "preferred_model":
             backend = self._front_preferred_backend(backend, decision.model)
-        max_tokens = _backend_max_tokens(backend)
-        # S4: the prompt tokens of the sections read this turn, their guard included.
+        max_tokens = _backend_max_tokens(backend, prompt_tokens=self._prompt_tokens)
+        # S4: the prompt tokens of the sections read this turn, their guard included, and of
+        # what the cache-friendly layout adds.
         section_tokens = 0
 
         # Mutable per-turn state for the generation sub-loop. ``tool_messages``
@@ -1725,6 +1738,39 @@ class ConversationLoop:
             closing_content = user_prompt_content
             closing_directive = safety_directive
             closing_name = user_name
+            # What the layout itself takes up is no room lost to memories and messages.
+            section_tokens = cache_layout.own_tokens
+            max_tokens = _backend_max_tokens(
+                backend, section_tokens=section_tokens, prompt_tokens=self._prompt_tokens
+            )
+            # Here every part of the prompt is known, and no gate can end the turn any more. A
+            # turn that made a summary already has the shortest history there is.
+            if not compacted and not self._builder.fits(
+                self._builder.build(
+                    self._persona,
+                    context,
+                    history,
+                    skill_index,
+                    user_prompt_content,
+                    max_tokens=sys.maxsize,
+                    document_context=document_context,
+                    graph_surfacing_guidance=self._graph_surfacing_guidance,
+                    safety_directive=safety_directive,
+                    user_name=user_name,
+                    cache_layout=cache_layout,
+                ),
+                max_tokens,
+            ):
+                try:
+                    history, compacted, compaction_rounds = await self._manage_history(
+                        conversation, early=True
+                    )
+                except PersonaError as exc:
+                    # The turn can go on without: the builder makes the prompt fit.
+                    _logger.warning(
+                        "early history summary failed error={error}", error=type(exc).__name__
+                    )
+                self._turn_compaction_rounds = compaction_rounds
 
         while True:
             prompt_messages = [
@@ -1877,7 +1923,9 @@ class ConversationLoop:
                                     matched_skill_content or ""
                                 )
                                 max_tokens = _backend_max_tokens(
-                                    backend, section_tokens=section_tokens
+                                    backend,
+                                    section_tokens=section_tokens,
+                                    prompt_tokens=self._prompt_tokens,
                                 )
                                 matched_skill_content = composed.content
                             if composed.record is not None:
@@ -2164,9 +2212,11 @@ class ConversationLoop:
             mcp_unavailable_requested=mcp_unavailable_requested,
         )
         self._last_turn_served = True
+        # Before the memory is written, so the memory of a turn is not older than its messages
+        # (:class:`~persona_runtime.retrieval.OwnChat` relies on it).
+        now = datetime.now(UTC)
         self._write_episodic(persona_id, user_message, assistant_text, conversation.conversation_id)
         self._turn_log_writer.write(turn_log)
-        now = datetime.now(UTC)
         # Persist the multimodal content when the turn carried images (so the
         # stored turn matches what the model saw); the API persistence boundary
         # collapses the list back to its text body + the images JSONB column.
@@ -2725,7 +2775,7 @@ class ConversationLoop:
         return replace(_priced_round(call.backend, usage, outcome.served), estimated=True)
 
     async def _manage_history(
-        self, conversation: Conversation
+        self, conversation: Conversation, *, early: bool = False
     ) -> tuple[list[ConversationMessage], bool, tuple[PricedRound, ...]]:
         """Run history management with the pre-computed-summary bridge (D-05-X).
 
@@ -2733,13 +2783,17 @@ class ConversationLoop:
         summary call's usage as a priced round (empty when nothing was summarised).
         The turn prices that round with its own (R9-299): the summary is a provider
         call made because this turn ran, so the owner of the turn pays for it.
+
+        ``early`` takes the next summary step now, for a prompt that has no room for the
+        messages that stand verbatim (:meth:`ConversationHistoryManager.boundary`).
         """
-        compacted = self._will_compact(conversation)
+        compacted = self._will_compact(conversation, early=early)
         precomputed: str | None = None
         compaction_rounds: tuple[PricedRound, ...] = ()
         if compacted:
-            boundary = self._history.boundary(conversation)
-            new_range = list(conversation.messages[conversation.compacted_up_to : boundary])
+            boundary = self._history.boundary(conversation, early=early)
+            start = self._history.first_to_summarise(conversation, boundary)
+            new_range = list(conversation.messages[start:boundary])
             precomputed, compaction_round = await self._summarise(new_range)
             compaction_rounds = (compaction_round,)
 
@@ -2747,15 +2801,16 @@ class ConversationLoop:
             # manage() only calls this when compacting; precomputed is set then.
             return precomputed or ""
 
-        history = self._history.manage(conversation, summariser=_assembler)
+        history = self._history.manage(conversation, summariser=_assembler, early=early)
         return history, compacted, compaction_rounds
 
-    def _will_compact(self, conversation: Conversation) -> bool:
+    def _will_compact(self, conversation: Conversation, *, early: bool = False) -> bool:
         """Replica of manage()'s 'will I summarise this turn?' decision (D-05-X).
 
         Cross-checked against the real manager in test_loop.py across K-1/K/K+1.
         """
-        return self._history.boundary(conversation) > conversation.compacted_up_to
+        boundary = self._history.boundary(conversation, early=early)
+        return boundary > conversation.compacted_up_to
 
     async def _summarise(self, messages: list[ConversationMessage]) -> tuple[str, PricedRound]:
         """Summarise an excerpt on the background tier (the one async summary call).

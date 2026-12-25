@@ -43,8 +43,10 @@ class ConversationHistoryManager:
             turn past ``compact_every``, so the history starts somewhere else each time.
             ``True`` waits until more than ``compact_every`` messages stand verbatim and
             then goes back to ``keep_recent``. In between the history only grows at its
-            end, which a provider's prompt cache needs, and no summary is made. Both read
-            and write the same two fields of the conversation, so a chat can change over.
+            end, which a provider's prompt cache needs, and no summary is made. An empty
+            summary then covers nothing: its messages stay verbatim and the next turn asks
+            again. Both read and write the same two fields of the conversation, so a chat
+            can change over.
 
     Raises:
         ValueError: ``compact_every <= 0`` or ``keep_recent <= 0`` or
@@ -80,25 +82,44 @@ class ConversationHistoryManager:
     def keep_recent(self) -> int:
         return self._keep_recent
 
-    def boundary(self, conversation: Conversation) -> int:
+    def boundary(self, conversation: Conversation, *, early: bool = False) -> int:
         """The index of the first message that stands verbatim in the next prompt.
 
         Past ``conversation.compacted_up_to`` it means that a summary is due first.
+
+        ``early`` takes the next step now, whatever stands verbatim: for a prompt that has no
+        room for it. Only with ``in_steps``.
         """
         turn_count = conversation.turn_count
-        if turn_count <= self._compact_every:
-            return 0
         latest = turn_count - self._keep_recent
         covered = conversation.compacted_up_to
-        # ``covered`` past ``latest``: messages were taken out of the chat since the summary.
+        if self._in_steps and early:
+            return max(latest, 0)
+        if turn_count <= self._compact_every:
+            # An early step can have covered some already. ``covered`` past ``latest``:
+            # messages were taken out since, and all that are left have room.
+            return covered if self._in_steps and covered <= latest else 0
         if self._in_steps and turn_count - covered <= self._compact_every:
             return min(covered, latest)
         return latest
+
+    def first_to_summarise(self, conversation: Conversation, boundary: int) -> int:
+        """The index of the first message the summary up to ``boundary`` has to read.
+
+        Usually the first one that no summary covers. ``in_steps``, while the summary covers
+        only the start of the chat, it is made anew from the first message: early steps are
+        small, and a paragraph for each would grow longer than one for all of them.
+        """
+        if self._in_steps and boundary <= self._compact_every:
+            return 0
+        return conversation.compacted_up_to
 
     def manage(
         self,
         conversation: Conversation,
         summariser: Callable[[list[ConversationMessage]], str],
+        *,
+        early: bool = False,
     ) -> list[ConversationMessage]:
         """Return the message list to put into the next prompt.
 
@@ -111,30 +132,33 @@ class ConversationHistoryManager:
             conversation: The live conversation, mutable.
             summariser: Function that turns a list of messages into a short
                 summary string. Called at most once per ``manage`` call.
+            early: Take the next step now (:meth:`boundary`).
 
         Returns:
             The messages the runtime should feed into the next prompt.
         """
-        if conversation.turn_count <= self._compact_every:
+        boundary = self.boundary(conversation, early=early)
+        if boundary == 0:
             return list(conversation.messages)
-
-        boundary = self.boundary(conversation)
 
         # Range we need to summarise: from where we last stopped, up to
         # ``boundary`` (exclusive). If we've already covered this range,
         # no new summary call is needed.
         already_covered = conversation.compacted_up_to
         if boundary > already_covered:
-            new_range = list(conversation.messages[already_covered:boundary])
+            start = self.first_to_summarise(conversation, boundary)
+            new_range = list(conversation.messages[start:boundary])
             self._log.info(
                 "compacting conversation conversation_id={cid} from={from_idx} to={to_idx}",
                 cid=conversation.conversation_id,
-                from_idx=already_covered,
+                from_idx=start,
                 to_idx=boundary,
             )
             new_segment = summariser(new_range)
+            if self._in_steps and not new_segment.strip():
+                return self._build_prompt_messages(conversation, already_covered)
             conversation.compacted_summary = _join_summaries(
-                conversation.compacted_summary, new_segment
+                conversation.compacted_summary if start == already_covered else "", new_segment
             )
             conversation.compacted_up_to = boundary
 

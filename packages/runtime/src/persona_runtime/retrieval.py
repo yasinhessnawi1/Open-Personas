@@ -81,17 +81,18 @@ class OwnChat:
 
     A turn is stored as one memory with the id of its conversation, but without its place in
     it. So a memory of this chat is taken for a turn that stands in the prompt when it opens
-    with the same words of the user and is not older than the message before them. When the same
-    words came twice, the memory of the earlier time is kept.
+    with the same words of the user and is not older than they are: a turn is stored when it
+    ends. When the same words came twice, the memory of the earlier time is kept. A memory
+    without an id can come from anywhere and is never taken for a turn of this chat.
 
     Attributes:
         conversation_id: The chat.
         standing: For each user message that stands verbatim in the prompt, its text and the
-            time of the message before it (``None`` for the first of the chat).
+            time.
     """
 
     conversation_id: str
-    standing: tuple[tuple[str, datetime | None], ...] = ()
+    standing: tuple[tuple[str, datetime], ...] = ()
 
     @classmethod
     def of(cls, conversation: Conversation, first_verbatim: int) -> OwnChat:
@@ -100,9 +101,9 @@ class OwnChat:
         return cls(
             conversation_id=conversation.conversation_id,
             standing=tuple(
-                (_text_of(messages[i]), messages[i - 1].created_at if i else None)
-                for i in range(first_verbatim, len(messages))
-                if messages[i].role == "user"
+                (_text_of(message), message.created_at)
+                for message in messages[first_verbatim:]
+                if message.role == "user"
             ),
         )
 
@@ -113,12 +114,11 @@ class OwnChat:
 
     def stands(self, chunk: PersonaChunk) -> bool:
         """Whether ``chunk`` is a turn of this chat that the prompt already holds verbatim."""
-        if chunk.metadata.get("conversation_id", self.conversation_id) != self.conversation_id:
+        if chunk.metadata.get("conversation_id") != self.conversation_id:
             return False
         return any(
-            chunk.text.startswith(f"USER: {text}\nASSISTANT: ")
-            and (before is None or chunk.created_at >= before)
-            for text, before in self.standing
+            chunk.text.startswith(f"USER: {text}\nASSISTANT: ") and chunk.created_at >= said_at
+            for text, said_at in self.standing
         )
 
 

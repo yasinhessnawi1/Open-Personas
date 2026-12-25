@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
 from _fakes import FakeStore  # type: ignore[import-not-found]
 from loguru import logger as _loguru_logger
+from persona.backends.errors import ProviderError
 from persona.backends.multi_model import MultiModelChatBackend
 from persona.backends.openai_compat import _message_to_openai
 from persona.backends.prompt_cache import read_cache_hints
@@ -23,10 +26,16 @@ from persona.history import ConversationHistoryManager
 from persona.schema.chunks import PersonaChunk
 from persona.schema.content import TextContent
 from persona.schema.conversation import Conversation, ConversationMessage
-from persona_runtime.cache_friendly import CacheFriendlyPromptSettings, opaque_session_id
+from persona_runtime.cache_friendly import (
+    CacheFriendlyPromptSettings,
+    ChatPromptSettings,
+    opaque_session_id,
+)
 from persona_runtime.images import TurnImage
-from persona_runtime.prompt import GraphContext
+from persona_runtime.loop import _backend_max_tokens
+from persona_runtime.prompt import GraphContext, PromptBuilder
 from persona_runtime.retrieval import OwnChat, retrieve_context
+from persona_runtime.safety_intercept import InterceptAction, InterceptVerdict
 from persona_runtime.second_search import ModelSecondSearchInterpreter
 from persona_runtime.unified_recall import UnifiedProjection
 from test_loop_per_round_pricing import (  # type: ignore[import-not-found]
@@ -35,6 +44,7 @@ from test_loop_per_round_pricing import (  # type: ignore[import-not-found]
 )
 from test_loop_side_call_pricing import (  # type: ignore[import-not-found]
     _DIAL_MESSAGE,
+    _SIDE_PROMPT,
     _DialVerbs,
     _logs,
     _loop,
@@ -61,18 +71,19 @@ _OLD = [
 class _Episodic(FakeStore):  # type: ignore[misc]
     """Finds the turns of this chat first, then other old memories for every message."""
 
-    def __init__(self) -> None:
+    def __init__(self, old: list[PersonaChunk] = _OLD) -> None:
         super().__init__()
+        self.old = old
         self.asks: list[tuple[str, int]] = []
         self.reinforced: list[list[str]] = []
 
     def query(self, persona_id: str, query: str, top_k: int, **filters: Any) -> list[PersonaChunk]:
         self.asks.append((query, top_k))
-        turn = 3 * len(self.asks) % len(_OLD)
-        return [*self._all[::-1], *_OLD[turn:], *_OLD[:turn]][:top_k]
+        turn = 3 * len(self.asks) % len(self.old)
+        return [*self._all[::-1], *self.old[turn:], *self.old[:turn]][:top_k]
 
     def recent(self, persona_id: str, limit: int) -> list[PersonaChunk]:
-        return [*self._all[::-1], *_OLD[::-1]][:limit]
+        return [*self._all[::-1], *self.old[::-1]][:limit]
 
     def reinforce(self, persona_id: str, chunk_ids: list[str]) -> None:
         self.reinforced.append(chunk_ids)
@@ -113,13 +124,15 @@ class _Chat:
         on: bool = True,
         script: list[object] | None = None,
         answer: _Answer | None = None,
+        small: _Tier | None = None,
         **extra: Any,
     ) -> None:
         self.answer = answer or _Answer(script or ["text"] * 40)
+        self.small = small or _Tier(self.answer)
         self.conversation = Conversation(conversation_id=name, persona_id="astrid")
         self.loop = _loop(
             MultiModelChatBackend([self.answer]),
-            small=_Tier(self.answer),
+            small=self.small,
             cache_friendly_prompt=on,
             **extra,
         )
@@ -213,7 +226,11 @@ async def test_the_forced_last_round_starts_like_the_others() -> None:
 
 
 def _memories(prompt: list[ConversationMessage]) -> list[str]:
-    return [line for line in _block(prompt).splitlines() if line.startswith("- USER: ")]
+    return [
+        line.partition(" ASSISTANT: ")[0]
+        for line in _block(prompt).splitlines()
+        if line.startswith("- USER: ")
+    ]
 
 
 async def test_eight_memories_at_every_length_and_none_that_stands_in_the_prompt() -> None:
@@ -255,7 +272,7 @@ async def test_switched_off_the_searches_are_the_old_ones() -> None:
     assert [k for _, k in chat.episodic.asks] == [8, 6, 4, 3, 3, 3, 3]
 
 
-def _own(chunk: str, *, day: int, chat: str | None = "c1") -> PersonaChunk:
+def _own(chunk: str, *, day: float, chat: str | None = "c1") -> PersonaChunk:
     metadata = {} if chat is None else {"conversation_id": chat}
     return PersonaChunk(
         id="x", text=chunk, metadata=metadata, created_at=_START + timedelta(days=day)
@@ -266,16 +283,16 @@ def _own(chunk: str, *, day: int, chat: str | None = "c1") -> PersonaChunk:
     ("chunk", "stands"),
     [
         (_own("USER: yes\nASSISTANT: Good.", day=5), True),
-        (_own("USER: yes\nASSISTANT: Good.", day=5, chat=None), True),
+        (_own("USER: yes\nASSISTANT: Good.", day=5, chat=None), False),
         (_own("USER: yes\nASSISTANT: Good.", day=5, chat="c2"), False),
-        (_own("USER: yes\nASSISTANT: Good.", day=1), False),  # an earlier "yes" of this chat
+        (_own("USER: yes\nASSISTANT: Good.", day=2.5), False),  # the turn before, same words
         (_own("USER: yes, but\nASSISTANT: Good.", day=5), False),
-        (_own("USER: first\nASSISTANT: Good.", day=0), False),  # summarised away
+        (_own("USER: yes\nASSISTANT: Good.", day=0), False),  # older than the chat
     ],
-    ids=["this chat", "no id", "other chat", "earlier time", "other words", "summarised"],
+    ids=["this chat", "no id", "other chat", "earlier time", "other words", "older"],
 )
 async def test_which_memory_stands_in_the_prompt(chunk: PersonaChunk, stands: bool) -> None:
-    said = ["first", "a", "yes", "b"]
+    said = ["yes", "a", "yes", "b"]
     messages = [
         ConversationMessage(
             role="assistant" if i % 2 else "user",
@@ -299,10 +316,309 @@ async def test_the_unified_recall_leaves_out_what_stands_and_nothing_else() -> N
         "q",
         history_turns=2,
         unified_recall=lambda _q: projection,
-        own_chat=OwnChat("c1", (("hi", None),)),
+        own_chat=OwnChat("c1", (("hi", _START),)),
     )
     assert [c.id for c in context.episodic] == ["old0", "old1"]
     assert context.episodic_recalled_ids == ("old0", "old1")
+
+
+async def test_a_turn_with_the_same_words_as_the_summarised_one_before_it_hides_only_itself() -> (
+    None
+):
+    """Rows of a stored chat carry the time their turn began, and the memory the time it ended."""
+
+    def said(text: str, day: float, role: str = "user") -> ConversationMessage:
+        return ConversationMessage(
+            role=role,  # type: ignore[arg-type]
+            content=text,
+            created_at=_START + timedelta(days=day),
+        )
+
+    messages = [
+        said("yes", 1),
+        said("A", 1, "assistant"),
+        said("yes", 2),
+        said("B", 2, "assistant"),
+    ]
+    conversation = Conversation(conversation_id="c1", persona_id="p", messages=messages)
+    own = OwnChat.of(conversation, 2)
+    assert not own.stands(_own("USER: yes\nASSISTANT: A", day=1.5))
+    assert own.stands(_own("USER: yes\nASSISTANT: B", day=2.5))
+
+
+async def test_turns_answered_twice_still_leave_eight_memories() -> None:
+    """Both answers of a turn are stored, so two hits per standing turn can fall away."""
+    chat = _Chat()
+    for n in range(1, 6):
+        await chat.say(f"message {n}")
+        [first] = chat.episodic.writes[-1]
+        chat.episodic._all.append(  # noqa: SLF001
+            _own(f"USER: message {n}\nASSISTANT: another answer", day=400).model_copy(
+                update={"id": f"again{n}", "created_at": first.created_at}
+            )
+        )
+    assert len(_memories(await chat.say("message 6"))) == 8
+
+
+async def test_the_order_of_worth_is_the_order_of_the_search_and_a_summary_takes_its_best() -> None:
+    gist = PersonaChunk(
+        id="gist", text="gist", created_at=_START, member_ids=("old1", "old9"), metadata={}
+    )
+
+    class _Gists(_Episodic):
+        def query(self, persona_id: str, query: str, top_k: int, **_: Any) -> list[PersonaChunk]:
+            return [_OLD[5], _OLD[1], _OLD[3], _OLD[9]]
+
+    def shown(_store: Any, _persona: str, found: list[PersonaChunk]) -> list[PersonaChunk]:
+        kept = [c for c in found if c.id not in gist.member_ids]
+        return sorted([gist, *kept], key=lambda c: c.created_at)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("persona_runtime.retrieval._resolve_display", shown)
+        context = retrieve_context(
+            {
+                **{k: FakeStore() for k in ("identity", "self_facts", "worldview")},
+                "episodic": _Gists(),
+            },
+            "p",
+            "q",
+            history_turns=2,
+            own_chat=OwnChat("c1"),
+        )
+    assert context.episodic_best_first == ("old5", "gist", "old3")
+
+
+# ----- the rounds after the first loop -----------------------------------------------------
+
+
+@pytest.mark.parametrize("last", ["forced", "refusal"])
+async def test_the_last_rounds_have_the_whole_prompt_of_the_first(
+    last: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Refuses(_Answer):
+        async def chat_stream(self, messages: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            self.prompts.append(list(messages))
+            refused = len(self.prompts) == 1
+            yield StreamChunk(delta="I'm sorry, but I can't echo." if refused else "Sure.")
+            yield StreamChunk(delta="", is_final=True)
+
+    monkeypatch.setenv("PERSONA_REFUSAL_RETRY_ENABLED", "true")
+    monkeypatch.setattr(
+        "persona_runtime.loop.classify_user_message",
+        lambda *_a, **_k: InterceptVerdict(
+            action=InterceptAction.SOFT, soft_directive="CARE DIRECTIVE"
+        ),
+    )
+    monkeypatch.setattr("persona_runtime.loop.detect_tool_refusals", lambda *_: ["echo"])
+    answer = _Answer(["tool", "tool", "text"]) if last == "forced" else _Refuses([])
+    answer.supports_vision = True
+    chat = _Chat(
+        answer=answer, tools=[_echo_tool], max_tool_rounds=1, user_name_provider=lambda: "Kim"
+    )
+    picture = TurnImage(
+        workspace_path="uploads/a.png", media_type="image/png", content_bytes=b"\x89PNG"
+    )
+    await chat.say("echo this", images=[picture])
+    first, *_, final = answer.prompts
+    assert len(answer.prompts) == (3 if last == "forced" else 2)
+    base = len(first)
+    assert [m.content for m in final[:base]] == [m.content for m in first]
+    assert "CARE DIRECTIVE" in _text(final[0])
+    assert read_cache_hints(final) == read_cache_hints(first) is not None
+    assert [b.type for b in final[base - 1].content] == ["text", "text", "image"]  # type: ignore[union-attr]
+
+
+async def test_counts_nobody_reported_stay_unreported() -> None:
+    chat = _Chat(script=["tool", "text"], tools=[_echo_tool])
+    await chat.say("use the tool")
+    usage = chat.said[-1].usage
+    assert usage is not None
+    assert usage.prompt_tokens
+    assert (usage.cached_tokens, usage.cache_write_tokens) == (None, None)
+
+
+# ----- a prompt with little room -----------------------------------------------------------
+
+
+class _Wordy(_Answer):
+    """Answers with ``A1``, ``A2`` and so on, each in front of ``words`` words."""
+
+    def __init__(self, words: int) -> None:
+        super().__init__([])
+        self.words = words
+
+    async def chat_stream(self, messages: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        self.prompts.append(list(messages))
+        yield StreamChunk(delta=f"A{len(self.prompts)}." + " word" * self.words)
+        yield StreamChunk(delta="", is_final=True)
+
+
+class _Summaries(_Tier):
+    """The small tier with a summary of its own words, or without one."""
+
+    reply = "SUMMARY" + " gist" * 60
+
+    async def chat(self, messages: Any, **kwargs: Any) -> Any:
+        response = await super().chat(messages)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return response.model_copy(update={"content": self.reply})
+
+
+class Kept(NamedTuple):
+    """What one prompt holds of what the persona knows."""
+
+    memories: int
+    facts: int
+    views: int
+    verbatim: int
+    summary: bool
+    #: The messages of the chat it tells of, verbatim or in the summary.
+    told: int
+    #: How many summaries the turn asked for.
+    calls: int
+    tokens: int
+
+
+def long_chat(words: int, *, on: bool, **extra: Any) -> _Chat:
+    """A chat with answers of ``words`` words and memories, facts and views to match."""
+    answer = _Wordy(words)
+    chat = _Chat(on=on, answer=answer, small=_Summaries(answer), **extra)
+    old = [
+        PersonaChunk(
+            id=f"old{i}",
+            text=f"USER: MEM{i}." + " word" * 30 + "\nASSISTANT:" + " word" * words,
+            metadata={"conversation_id": "another chat"},
+            created_at=_START + timedelta(days=i),
+        )
+        for i in range(40)
+    ]
+    chat.episodic.old = old
+    for store, name in (("self_facts", "FACT"), ("worldview", "VIEW")):
+        chat.loop._stores[store] = FakeStore(  # noqa: SLF001
+            query_results=[
+                PersonaChunk(id=f"{name}{i}", text=f"{name}{i}." + " word" * 20, created_at=_START)
+                for i in range(8)
+            ]
+        )
+    return chat
+
+
+async def kept_by_message(chat: _Chat, messages: int) -> list[Kept]:
+    small = chat.small
+    found: list[Kept] = []
+    for n in range(1, messages + 1):
+        calls = small.calls
+        prompt = await chat.say(f"Q{n}." + " word" * 30)
+        text = "\n".join(_text(m) for m in prompt)
+        history = [_text(m) for m in prompt[1:-1]]
+        summary = "SUMMARY" in text
+        verbatim = [h for h in history if h[0] in "QA"]
+        covered = chat.conversation.compacted_up_to if summary else 0
+        found.append(
+            Kept(
+                memories=len(set(re.findall(r"USER: (?:MEM|Q)\d+\.", text))),
+                facts=text.count("FACT"),
+                views=text.count("VIEW"),
+                verbatim=len(verbatim),
+                summary=summary,
+                told=covered + len(verbatim),
+                calls=small.calls - calls,
+                tokens=PromptBuilder._token_total(prompt),  # noqa: SLF001
+            )
+        )
+    return found
+
+
+@pytest.mark.parametrize("words", [100, 200, 300, 400, 450, 500, 550, 600])
+@pytest.mark.parametrize("room", [None, 16384])
+async def test_a_chat_never_keeps_less_than_with_the_usual_prompt(
+    words: int, room: int | None
+) -> None:
+    usual = await kept_by_message(long_chat(words, on=False, prompt_tokens=room), 16)
+    found = await kept_by_message(long_chat(words, on=True, prompt_tokens=room), 16)
+    for n, (off, on) in enumerate(zip(usual, found, strict=True), start=1):
+        assert on.told >= off.told, n
+        assert on.memories >= off.memories, n
+        assert on.facts >= off.facts, n
+        assert on.views >= off.views, n
+        assert on.summary >= off.summary, n
+        if off.summary:  # before that, messages can stand in the summary instead
+            assert on.verbatim >= off.verbatim, n
+        assert on.calls <= 1, n
+
+
+async def test_an_early_step_summarises_once_and_the_prefix_then_holds() -> None:
+    """Ten messages stand at message 6, and this prompt has room for nine."""
+    chat = long_chat(100, on=True, prompt_tokens=2620)
+    prompts = []
+    calls = []
+    for n in range(1, 9):
+        before = chat.small.calls
+        prompts.append(await chat.say(f"Q{n}." + " word" * 30))
+        calls.append(chat.small.calls - before)
+    step = 5
+    assert calls[: step + 1] == [0, 0, 0, 0, 0, 1]
+    # The step leaves five messages verbatim behind the summary.
+    assert len(prompts[step]) == 1 + 1 + 5 + 1
+    assert calls[step + 1] == 0
+    assert _wire(prompts[step + 1]).startswith(_wire(prompts[step][:-1])[:-1])
+
+
+async def test_the_price_of_an_early_summary_is_in_the_turn() -> None:
+    chat = long_chat(600, on=True)
+    small = chat.small
+    for n in range(1, 5):
+        calls = small.calls
+        await chat.say(f"Q{n}." + " word" * 30)
+        log = _logs(chat.loop)[-1]
+        assert log.history_compacted is (small.calls > calls)
+        assert log.prompt_tokens == (small.calls - calls) * _SIDE_PROMPT
+    assert small.calls
+
+
+@pytest.mark.parametrize("reply", ["", "  \n", ProviderError("down", context={})])
+async def test_without_a_summary_the_messages_stay_and_the_next_turn_asks_again(
+    reply: str | Exception,
+) -> None:
+    chat = long_chat(20, on=True, prompt_tokens=16384)
+    small = chat.small
+    for n in range(1, 7):
+        await chat.say(f"Q{n}.")
+    chat.loop._prompt_tokens = 1200  # no room any more, so an early step is due  # noqa: SLF001
+    small.reply = reply  # type: ignore[assignment]
+    del chat.conversation.messages[10:]
+    await chat.say("Q7.")
+    assert small.calls == 1
+    assert (chat.conversation.compacted_up_to, chat.conversation.compacted_summary) == (0, "")
+    small.reply = "SUMMARY"  # type: ignore[assignment]
+    await chat.say("Q8.")
+    assert small.calls == 2
+    assert chat.conversation.compacted_up_to == 7
+    assert chat.conversation.compacted_summary == "SUMMARY"
+
+
+async def test_an_empty_summary_of_a_due_step_loses_nothing() -> None:
+    chat = long_chat(1, on=True, prompt_tokens=16384)
+    chat.small.reply = ""  # type: ignore[assignment]
+    for n in range(1, 9):
+        prompt = await chat.say(f"Q{n}.")
+        assert [_text(m)[:3] for m in prompt[1:-1]] == [
+            f"{who}{i}." for i in range(1, n) for who in "QA"
+        ]
+    assert chat.small.calls == 2  # at 12 and at 14 messages
+
+
+@pytest.mark.parametrize(
+    ("stated", "wanted", "expected"),
+    [(None, None, 4096), (None, 9000, 9000), (8000, None, 8000), (8000, 9000, 8000)]
+    + [(8000, 5000, 5000)],
+)
+async def test_the_operators_size_counts_up_to_the_window_of_the_model(
+    stated: int | None, wanted: int | None, expected: int
+) -> None:
+    backend: Any = SimpleNamespace(max_tokens=stated)
+    assert _backend_max_tokens(backend, prompt_tokens=wanted) == expected
 
 
 # ----- the second search -----------------------------------------------------------------
@@ -468,3 +784,12 @@ async def test_the_switch_is_off_unless_set(monkeypatch: pytest.MonkeyPatch) -> 
     assert CacheFriendlyPromptSettings().enabled is False
     monkeypatch.setenv("PERSONA_CACHE_FRIENDLY_PROMPT_ENABLED", "true")
     assert CacheFriendlyPromptSettings().enabled is True
+
+
+async def test_the_size_of_the_prompt_is_the_old_one_unless_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PERSONA_CHAT_PROMPT_TOKENS", raising=False)
+    assert ChatPromptSettings().tokens is None
+    monkeypatch.setenv("PERSONA_CHAT_PROMPT_TOKENS", "16384")
+    assert ChatPromptSettings().tokens == 16384

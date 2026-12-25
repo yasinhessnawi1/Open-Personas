@@ -203,15 +203,11 @@ async def test_another_model_on_openrouter_gets_plain_text(stream: bool) -> None
 
 
 @both_paths
-async def test_anthropic_itself_gets_the_same_marker(stream: bool) -> None:
+async def test_anthropic_itself_gets_no_marker_as_its_price_is_not_known(stream: bool) -> None:
     marked, _ = await _ask_anthropic(_prompt(), stream=stream)
     plain, _ = await _ask_anthropic(_prompt(None), stream=stream)
-    assert marked["system"] == [
-        {"type": "text", "text": _STABLE, **_MARK},
-        {"type": "text", "text": _REST},
-    ]
-    assert plain["system"] == _STABLE + _REST
-    assert "session_id" not in str(marked)
+    assert marked == plain
+    assert marked["system"] == _STABLE + _REST
 
 
 # ----- the counts ------------------------------------------------------------------------

@@ -78,6 +78,29 @@ def test_changing_over_in_a_chat_loses_and_doubles_nothing(first: bool, change_a
         assert chat.everything(history) == [f"m{i}" for i in range(2 * turn)]
 
 
+def test_early_steps_at_the_start_make_one_summary_and_later_ones_add_to_it() -> None:
+    chat = _Chat()
+    manager = ConversationHistoryManager(in_steps=True)
+    for turns, segments in ((6, 1), (8, 1), (10, 1), (12, 1), (14, 1), (18, 2), (20, 3)):
+        chat.grow(turns - chat.conversation.turn_count)
+        history = manager.manage(
+            chat.conversation, lambda ms: " ".join(str(m.content) for m in ms), early=True
+        )
+        assert len(history) == 6
+        texts = [str(m.content) for m in history]
+        assert chat.everything(texts) == [f"m{i}" for i in range(turns)]
+        assert len(chat.conversation.compacted_summary.split("\n\n")) == segments
+        # Without ``early`` the next turn keeps to that step.
+        assert manager.boundary(chat.conversation) == turns - 5
+
+
+def test_early_changes_nothing_without_steps() -> None:
+    chat = _Chat()
+    chat.grow(8)
+    manager = ConversationHistoryManager()
+    assert manager.boundary(chat.conversation, early=True) == 0
+
+
 def test_when_messages_were_taken_out_the_newest_still_stand() -> None:
     """An edit far up can leave the summary covering more than the chat still has."""
     chat = _Chat()

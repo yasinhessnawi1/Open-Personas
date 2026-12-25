@@ -61,7 +61,7 @@ from persona.tools.mcp.client import disconnect_all
 from persona.tools.mcp.mirror import load_mirror_catalog
 from persona_runtime.agentic.loop import AgenticLoop
 from persona_runtime.agentic.pruner import ToolResultPruner
-from persona_runtime.cache_friendly import CacheFriendlyPromptSettings
+from persona_runtime.cache_friendly import CacheFriendlyPromptSettings, ChatPromptSettings
 from persona_runtime.errors import TierNotConfiguredError as RegistryTierNotConfiguredError
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
@@ -2322,11 +2322,7 @@ class RuntimeFactory:
         return self._plan_tier_selection()[0]
 
     async def build_conversation_loop(
-        self,
-        persona_id: str,
-        *,
-        second_memory_search: bool = True,
-        cache_friendly_prompt: bool = True,
+        self, persona_id: str, *, typed: bool = True
     ) -> ConversationLoop:
         """Construct the ConversationLoop for ``persona_id`` (KEYSTONE 1, T08).
 
@@ -2337,10 +2333,9 @@ class RuntimeFactory:
         The use_skill intercept appends to this list; the next
         ``code_execution`` dispatch drains it.
 
-        ``second_memory_search=False`` leaves the second memory search out whatever the setting
-        says. It is for typed chat, and a job that voice hands over runs on this loop too.
-        ``cache_friendly_prompt=False`` leaves out the prompt laid out for the provider's cache
-        in the same way.
+        ``typed=False`` is for a job that voice hands over, which runs on this loop too. It
+        leaves out what is for typed chat, whatever the settings say: the second memory search,
+        the prompt laid out for the provider's cache and the operator's prompt size.
         """
         persona = self._load_persona(persona_id)
         # Spec M4 (T5a): the free-tier no-paid-fallback gate — a FREE caller resolves the
@@ -2355,7 +2350,7 @@ class RuntimeFactory:
         from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
 
         parts = self._recall_parts(persona_id)
-        cache_friendly = cache_friendly_prompt and CacheFriendlyPromptSettings().enabled
+        cache_friendly = typed and CacheFriendlyPromptSettings().enabled
 
         recognizer, amendment_interpreter, steering_interpreter, reschedule_interpreter = (
             self._build_task_origination()
@@ -2455,10 +2450,9 @@ class RuntimeFactory:
             # R9-353: the contract and initiative confirms ask for a live worker before they
             # promise background work; ``None`` when the check is off (confirm as before).
             background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
-            second_search_interpreter=(
-                self._build_second_search_interpreter() if second_memory_search else None
-            ),
+            second_search_interpreter=(self._build_second_search_interpreter() if typed else None),
             cache_friendly_prompt=cache_friendly,
+            prompt_tokens=ChatPromptSettings().tokens if typed else None,
             # Last: it opens the persona's connections, which the loop closes. Nothing that
             # could still fail comes after it.
             toolbox=await self._build_toolbox(  # type: ignore[arg-type]

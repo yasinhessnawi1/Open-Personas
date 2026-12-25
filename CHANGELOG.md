@@ -53,9 +53,11 @@ Per-spec entries are added by the close-out phase of each spec.
   older messages are summarised in steps, so most of a prompt starts like the one before it and
   costs less. The persona brings up to 8 memories at every length of a chat, and none that repeat
   a message still in view; the second memory search then runs at every length too. OpenRouter gets an opaque id per chat to stay with one provider, and
-  Claude models get a cache marker. Typed chat only. Operators turn it on with
+  Claude models there get a cache marker. Typed chat only. Operators turn it on with
   `PERSONA_CACHE_FRIENDLY_PROMPT_ENABLED=true`. The log now shows how many prompt tokens of each
   answer came from a cache, with or without this setting.
+- **The size of a typed chat's prompt can be set.** `PERSONA_CHAT_PROMPT_TOKENS` says how many tokens
+  it may take, so a long chat can keep more memories and messages. Unset, it stays 4096.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.

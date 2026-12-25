@@ -694,7 +694,7 @@ class OpenAICompatibleBackend:
             "temperature": temperature,
         }
         if system_text:
-            kwargs["system"] = _anthropic_system(system_text, read_cache_hints(messages))
+            kwargs["system"] = system_text
         if stop:
             kwargs["stop_sequences"] = stop
         # Anthropic supports both nucleus (top_p) and top_k sampling.
@@ -746,7 +746,7 @@ class OpenAICompatibleBackend:
             "temperature": temperature,
         }
         if system_text:
-            kwargs["system"] = _anthropic_system(system_text, read_cache_hints(messages))
+            kwargs["system"] = system_text
         if stop:
             kwargs["stop_sequences"] = stop
         # Anthropic supports both nucleus (top_p) and top_k sampling.
@@ -889,7 +889,12 @@ class OpenAICompatibleBackend:
 
     @property
     def _takes_cache_marker(self) -> bool:
-        """Whether this OpenAI-shaped model caches only what a marker names (Claude models)."""
+        """Whether to mark the stable start: Claude models cache only what a marker names.
+
+        Only through OpenRouter, which reports the real cost of a call. Anthropic itself does
+        not, and charges its own prices for writing to the cache and reading from it, which
+        the model metadata does not hold. A marked call there could only be priced by guess.
+        """
         return self._provider == "openrouter" and self._model.startswith("anthropic/")
 
     async def _chat_openai(
@@ -1283,13 +1288,6 @@ def _cached_blocks(text: str, stable_chars: int) -> list[dict[str, Any]]:
     if rest := text[stable_chars:]:
         blocks.append({"type": "text", "text": rest})
     return blocks
-
-
-def _anthropic_system(
-    system_text: str, hints: PromptCacheHints | None
-) -> str | list[dict[str, Any]]:
-    """Anthropic's ``system`` field: plain text, or marked blocks when the prompt has hints."""
-    return system_text if hints is None else _cached_blocks(system_text, hints.stable_chars)
 
 
 def _with_cache_marker(
