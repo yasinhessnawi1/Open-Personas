@@ -484,6 +484,46 @@ def test_a_rerun_without_a_word_gives_the_old_rows_back(
     assert _rows_of(conv_id) == [("q1", False), ("Answer 1", False), *hidden]
 
 
+def test_a_live_rerun_taken_for_dead_takes_its_place_back_when_it_answers(
+    client: tuple[TestClient, str, str, _RecordingLoop],
+) -> None:
+    c, uid, persona_id, loop = client
+    conv_id = _new_conversation(c, uid, persona_id)
+    loop.reply = "Answer 1"
+    c.post(f"/v1/conversations/{conv_id}/messages", json={"content": "q1"}, headers=_auth(uid))
+    shown = c.get(f"/v1/conversations/{conv_id}", headers=_auth(uid)).json()["messages"]
+    question, answer = (str(m["id"]) for m in shown)
+
+    su = make_rls_engine(os.environ["DATABASE_URL"])
+    sink = MessagesTurnSink(su)
+    reply = sink.open_turn(
+        conversation_id=conv_id,
+        user_message="q2",
+        channel=None,
+        images=None,
+        edited_from=question,
+        replaces=(question, answer),
+    )
+    assert sink.heal_orphaned_running(conversation_id=conv_id) == reply
+    assert _rows_of(conv_id) == [("q1", False), ("Answer 1", False), ("q2", True), ("", True)]
+
+    sink.finalize(
+        conversation_id=conv_id,
+        assistant_message_id=reply,
+        conversation=Conversation(conversation_id=conv_id, persona_id=persona_id),
+        status="complete",
+        content="Answer 2",
+        events=[{"kind": "text", "delta": "Answer 2"}],
+    )
+    su.dispose()
+    assert _rows_of(conv_id) == [
+        ("q1", True),
+        ("Answer 1", True),
+        ("q2", False),
+        ("Answer 2", False),
+    ]
+
+
 # -- Edit -----------------------------------------------------------------------
 
 

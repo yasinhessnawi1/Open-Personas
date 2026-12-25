@@ -10,6 +10,7 @@ error path (partial persisted, error frame, no done, no bill).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 from datetime import UTC, datetime
@@ -826,6 +827,7 @@ class _BreaksOffLoop(_ScriptedLoop):
 
 
 _OLD = [("user", "Oslo"), ("assistant", "reply")]
+_CALLED: dict[str, object] = {"type": "tool_calling", "step": -1, "data": {}}
 
 
 @pytest.mark.parametrize("action", ["regenerate", "edit"])
@@ -836,7 +838,7 @@ async def test_a_rerun_that_fails_without_a_word_gives_the_old_answer_back(
     await _one_exchange(engine)
 
     for _ in range(2):  # a second failure gives back the same answer, not the first failure
-        handle = await _rerun(action, engine, _loop_builder(_RaisingLoop()))
+        handle = await _rerun(action, engine, _loop_builder(_BreaksOffLoop([])))
         events = _parse([f async for f in chat_service.stream_turn(handle)])
         await handle.task
 
@@ -857,11 +859,27 @@ async def test_a_rerun_that_breaks_off_halfway_keeps_its_text(
     assert _shown(engine) == [("user", asked), ("assistant", "half")]
 
 
-def _dead_rerun(engine: Engine, action: str) -> None:
+@pytest.mark.parametrize(("action", "asked"), [("regenerate", "Oslo"), ("edit", "Bergen")])
+@pytest.mark.parametrize("loop", [_BreaksOffLoop([], tool=True), _RaisingLoop()])
+@pytest.mark.asyncio
+async def test_a_rerun_that_used_a_tool_stays_so_the_tool_is_not_used_again(
+    engine: Engine, action: str, asked: str, loop: object
+) -> None:
+    """It may have made a paid picture or sent a mail, also when no result came."""
+    await _one_exchange(engine)
+
+    handle = await _rerun(action, engine, _loop_builder(loop))
+    await handle.task
+
+    assert _shown(engine) == [("user", asked), ("assistant", "")]
+
+
+def _dead_rerun(engine: Engine, action: str, *, used_a_tool: bool = False) -> None:
     """A Retry or an Edit whose process died before the first word."""
     question, answer = (str(r["id"]) for r in _rows(engine))
     edit = action == "edit"
-    MessagesTurnSink(engine).open_turn(
+    sink = MessagesTurnSink(engine)
+    reply = sink.open_turn(
         conversation_id=_CONV,
         user_message="Trondheim" if edit else "Oslo",
         channel=None,
@@ -870,6 +888,10 @@ def _dead_rerun(engine: Engine, action: str) -> None:
         edited_from=question if edit else None,
         replaces=(question, answer) if edit else (answer,),
     )
+    if used_a_tool:
+        sink.checkpoint(
+            conversation_id=_CONV, assistant_message_id=reply, content="", events=[_CALLED]
+        )
     assert _shown(engine) != _OLD
 
 
@@ -899,6 +921,62 @@ async def test_a_retry_or_edit_pressed_on_a_dead_rerun_is_about_the_old_rows(
 
     assert loop.read == [asked]
     assert _shown(engine) == [("user", asked), ("assistant", "new reply")]
+
+
+@pytest.mark.parametrize("end", ["the restart sweep", "the next message"])
+@pytest.mark.asyncio
+async def test_a_dead_rerun_that_used_a_tool_stays(engine: Engine, end: str) -> None:
+    await _one_exchange(engine)
+    _dead_rerun(engine, "edit", used_a_tool=True)
+
+    if end == "the restart sweep":
+        reconcile_in_flight_on_startup(engine=engine, long_op_instance="api")
+    else:
+        MessagesTurnSink(engine).heal_orphaned_running(conversation_id=_CONV)
+
+    assert _shown(engine) == [("user", "Trondheim"), ("assistant", "")]
+
+
+class _WaitingLoop(_ScriptedLoop):
+    """Says nothing until ``go`` is set."""
+
+    def __init__(self, deltas: list[str]) -> None:
+        super().__init__(deltas)
+        self.go = asyncio.Event()
+
+    async def turn(
+        self,
+        conversation: Conversation,
+        user_message: str,
+        on_event: Callable[[RunEvent], Awaitable[None]] | None = None,
+        **kwargs: object,
+    ) -> AsyncIterator[StreamChunk]:
+        await self.go.wait()
+        async for chunk in super().turn(conversation, user_message, on_event, **kwargs):
+            yield chunk
+
+
+@pytest.mark.parametrize(("action", "asked"), [("regenerate", "Oslo"), ("edit", "Bergen")])
+@pytest.mark.parametrize("words", [["new reply"], []])
+@pytest.mark.asyncio
+async def test_a_live_rerun_that_another_process_took_for_dead_is_shown_when_it_answers(
+    engine: Engine, action: str, asked: str, words: list[str]
+) -> None:
+    """The connectors run their own registry, so they end a turn of the api they do not know."""
+    await _one_exchange(engine)
+    loop = _WaitingLoop(words)
+    handle = await _rerun(action, engine, _loop_builder(loop))
+
+    sink = MessagesTurnSink(engine)  # a message from Telegram in the same conversation
+    await _run_turn(ChatTurnRegistry(sink=sink, rls_engine=engine), sink, engine, "hello")
+    later = [("user", "hello"), ("assistant", "reply")]
+    assert _shown(engine) == [*_OLD, *later]
+
+    loop.go.set()
+    await handle.task
+
+    answered = [("user", asked), ("assistant", "new reply")]
+    assert _shown(engine) == [*(answered if words else _OLD), *later]
 
 
 def test_a_dead_rerun_that_was_replaced_since_changes_nothing(engine: Engine) -> None:

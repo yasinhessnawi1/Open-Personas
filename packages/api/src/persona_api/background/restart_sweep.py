@@ -52,7 +52,7 @@ from sqlalchemy import update
 from persona_api.db.connection_bounds import lift_statement_timeout
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import runs as runs_t
-from persona_api.services.chat_turn_sink import undo_replacement
+from persona_api.services.chat_turn_sink import settle_replacement
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
@@ -104,11 +104,10 @@ def reconcile_in_flight_on_startup(
             update(messages_t)
             .where(messages_t.c.streaming_status == "running")
             .values(streaming_status="interrupted")
-            .returning(messages_t.c.id, messages_t.c.content)
+            .returning(messages_t.c.id)
         ).all()
         for message in interrupted:
-            if not message.content.strip():
-                undo_replacement(conn, message_id=message.id)
+            settle_replacement(conn, message_id=message.id)
         run_result = conn.execute(
             update(runs_t)
             .where(

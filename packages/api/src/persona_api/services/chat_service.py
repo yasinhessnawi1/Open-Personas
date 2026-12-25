@@ -1072,7 +1072,7 @@ async def regenerate_turn(
        tree/branch-history feature can still read it. A turn refused before it is
        saved (429 at the concurrency cap, a failed loop build) supersedes nothing,
        so the old answer stays (R9-429). One that fails later without any text gives
-       it back (:func:`~persona_api.services.chat_turn_sink.undo_replacement`).
+       it back (:func:`~persona_api.services.chat_turn_sink.settle_replacement`).
 
     Composes with the R9-022 self-heal: if the current tail happens to be an orphaned
     ``running`` row (a crashed process's leftover: the registry has NO entry for it, so
