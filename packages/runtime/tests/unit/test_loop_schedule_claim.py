@@ -25,8 +25,9 @@ from persona.backends import BackendConfig
 from persona.history import ConversationHistoryManager
 from persona.schema.conversation import Conversation, ConversationMessage
 from persona.schema.persona import Persona, PersonaIdentity
+from persona.schema.tools import ToolResult
 from persona.skills import SkillInjector, SkillScanner
-from persona.tools import Toolbox
+from persona.tools import AsyncTool, Toolbox, tool
 from persona_runtime.logging import MemoryTurnLogWriter
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
@@ -66,7 +67,10 @@ class _OrdinaryRecognizer:
 
 
 def _make_loop(
-    backend: ScriptedBackend, *, recognizer: _OrdinaryRecognizer | None = None
+    backend: ScriptedBackend,
+    *,
+    recognizer: _OrdinaryRecognizer | None = None,
+    tools: list[AsyncTool] | None = None,
 ) -> ConversationLoop:
     registry = TierRegistry(
         {
@@ -84,7 +88,7 @@ def _make_loop(
             "worldview": FakeStore(),
             "episodic": FakeStore(),
         },  # type: ignore[arg-type]
-        toolbox=Toolbox([], allow_list=None),
+        toolbox=Toolbox(tools or [], allow_list=None),
         skill_scanner=SkillScanner([]),
         skill_injector=SkillInjector(),
         scanned_skills=[],
@@ -210,3 +214,34 @@ async def test_real_confirm_path_still_voices_success_uncorrected() -> None:
     assert "I've set that up" in text  # the honest success voice still speaks
     assert _CORRECTION not in text  # and is never second-guessed by the net
     assert backend.chat_stream_calls == 0  # deterministic branch — no generation at all
+
+
+def _booking_tool(*, works: bool) -> AsyncTool:
+    @tool(name="schedule_book_once", description="Book one run.")
+    async def _book(goal: str, when: str) -> ToolResult:
+        content = f"Booked: {goal}, {when}" if works else "I could not read that time."
+        return ToolResult(tool_name="schedule_book_once", content=content, is_error=not works)
+
+    return _book
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    ["Done. I've scheduled it for 15:00 today.", "Jeg har lagt det inn i kalenderen din."],
+)
+@pytest.mark.parametrize("works", [True, False])
+async def test_a_real_booking_is_not_denied(reply: str, works: bool) -> None:  # noqa: FBT001
+    """R9-407: the persona booked it and then said in the same message that it had not."""
+    call = ScriptedRound(
+        tool_name="schedule_book_once", tool_args={"goal": "redraw the chart", "when": "in 1 hour"}
+    )
+    loop = _make_loop(
+        ScriptedBackend([call, ScriptedRound(text=reply)]), tools=[_booking_tool(works=works)]
+    )
+    conv = _conv()
+
+    chunks, _events = await _collect(loop, conv, "Can you redraw the chart an hour from now?")
+
+    assert (_CORRECTION in _streamed_text(chunks)) is not works
+    assert (_CORRECTION in conv.messages[-1].content) is not works

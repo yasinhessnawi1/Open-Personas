@@ -100,5 +100,5 @@ def row_to_decision(row: RowMapping) -> ApprovalDecision:
         verbatim_reply=row["verbatim_reply"],
         channel=row["channel"],
         edited_arguments=edited if edited is not None else None,
-        decided_at=row["decided_at"],
+        decided_at=_utc(row["decided_at"]),
     )

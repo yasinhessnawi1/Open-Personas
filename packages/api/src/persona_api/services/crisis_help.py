@@ -1,0 +1,180 @@
+"""The help text for a person in crisis, before anything can refuse the message (R9-403).
+
+The conversation loop checks every message for a clear crisis, but it runs only once the message
+limit, a waiting approval, the balance, the runtime and the turn limits have let the message
+through. :class:`CrisisHelp` is the same check for the doors in front of the loop: they ask it
+first. A clear crisis gets the help text the loop would give, saved like any other exchange, with
+no turn, no model and no charge. ``None`` means the message is not a clear crisis, and the door
+goes on as before.
+
+The word list reads every message. The encoder is heavier, and here no other limit stands in front
+of it, so it has one per person. Over that limit the word list decides alone, and a message that
+goes on to its turn is scored there.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, cast
+
+from persona.logging import get_logger
+from persona_runtime.safety_intercept import (
+    InterceptAction,
+    classify_before_turn,
+    classify_user_message,
+    safe_completion,
+)
+
+from persona_api.errors import ConversationNotFoundError, RateLimitExceededError
+from persona_api.middleware.rate_limit import MESSAGE_CHECK
+from persona_api.services import chat_service, persona_service
+from persona_api.services.chat_turn_sink import MessagesTurnSink
+
+if TYPE_CHECKING:
+    from persona_runtime.crisis_encoder import CrisisScorer
+    from sqlalchemy import Engine
+
+    from persona_api.middleware.rate_limit import RateLimiter
+    from persona_api.schemas import ChannelContext, ImageRef
+
+__all__ = ["CrisisHelp"]
+
+# Named for the chat, not for the crisis: a log line must not say what a message was about.
+_log = get_logger("api.chat")
+
+
+class CrisisHelp:
+    """Decides whether a message is a clear crisis, and answers it if so.
+
+    Runs under the caller's row-level scope, like the chat services it stands in front of. The
+    text always comes back, also when the exchange cannot be saved.
+
+    Args:
+        rls_engine: The request engine.
+        limiter: Counts the messages the encoder scores here, per person.
+        encoder: The app's one crisis encoder, the same the conversation loop has. ``None``
+            leaves the word list.
+    """
+
+    def __init__(
+        self, rls_engine: Engine, *, limiter: RateLimiter, encoder: CrisisScorer | None = None
+    ) -> None:
+        self._engine = rls_engine
+        self._limiter = limiter
+        self._encoder = encoder
+        self._sink = MessagesTurnSink(rls_engine)
+
+    async def answer(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message: str,
+        channel: ChannelContext | None = None,
+        images: list[ImageRef] | None = None,
+    ) -> str | None:
+        """The help text for a new message, or ``None`` when it is not a clear crisis."""
+        if not await self._is_clear_crisis(message, user_id):
+            return None
+        return await asyncio.to_thread(
+            self._respond, conversation_id, message, channel=channel, images=images
+        )
+
+    async def answer_edit(
+        self, *, user_id: str, conversation_id: str, message_id: str, message: str
+    ) -> str | None:
+        """The help text for an edited message. It takes the old message's place.
+
+        If ``message_id`` is no longer the last message, the edit is saved as a new one.
+        """
+        if not await self._is_clear_crisis(message, user_id):
+            return None
+        return await asyncio.to_thread(self._respond, conversation_id, message, edit_of=message_id)
+
+    async def answer_retry(
+        self, *, user_id: str, conversation_id: str, reply_id: str
+    ) -> str | None:
+        """The help text for a Retry. It takes the old reply's place.
+
+        Only the last reply can be retried, so a Retry is about the last message. If
+        ``reply_id`` is no longer the last reply, there is nothing to replace and nothing is saved.
+        """
+        message = await asyncio.to_thread(self._last_message, conversation_id)
+        if message is None or not await self._is_clear_crisis(message, user_id):
+            return None
+        return await asyncio.to_thread(self._respond, conversation_id, message, retry_of=reply_id)
+
+    async def _is_clear_crisis(self, message: str, user_id: str) -> bool:
+        # The words first. They are cheap, and nothing about them can be used up or fail.
+        if classify_user_message(message).action is InterceptAction.HARD:
+            return True
+        if self._encoder is None or not await asyncio.to_thread(self._may_score, user_id):
+            return False
+        verdict = await classify_before_turn(message, encoder=self._encoder)
+        return verdict.action is InterceptAction.HARD
+
+    def _may_score(self, user_id: str) -> bool:
+        """Count this message for the encoder. ``False`` over the limit."""
+        try:
+            self._limiter.check(user_id, MESSAGE_CHECK)
+        except RateLimitExceededError:
+            return False
+        except Exception as exc:  # noqa: BLE001 - a counter that fails must not cost the help
+            _log.warning("a message was not counted ({kind})", kind=type(exc).__name__)
+        return True
+
+    def _last_message(self, conversation_id: str) -> str | None:
+        try:
+            conversation = chat_service.get_conversation(
+                rls_engine=self._engine, conversation_id=conversation_id
+            )
+        except ConversationNotFoundError:
+            return None
+        messages = cast("list[dict[str, object]]", conversation["messages"])
+        return next((str(m["content"]) for m in reversed(messages) if m["role"] == "user"), None)
+
+    def _respond(
+        self,
+        conversation_id: str,
+        message: str,
+        *,
+        channel: ChannelContext | None = None,
+        images: list[ImageRef] | None = None,
+        edit_of: str | None = None,
+        retry_of: str | None = None,
+    ) -> str:
+        """Save the exchange and return the help text in the persona's language."""
+        text = safe_completion(None).chat_text
+        try:
+            conversation = chat_service.get_conversation(
+                rls_engine=self._engine, conversation_id=conversation_id
+            )
+            persona = persona_service.get_persona(
+                rls_engine=self._engine, persona_id=str(conversation["persona_id"])
+            )
+            text = safe_completion(persona_service.summary_of(persona).language).chat_text
+            messages = cast("list[dict[str, object]]", conversation["messages"])
+            replaced: list[str] = []
+            if edit_of is not None:
+                replaced = chat_service.replaced_messages(messages, message_id=edit_of, role="user")
+            elif retry_of is not None:
+                replaced = chat_service.replaced_messages(
+                    messages, message_id=retry_of, role="assistant"
+                )
+                if not replaced:
+                    return text
+            self._sink.open_turn(
+                conversation_id=conversation_id,
+                user_message=message,
+                channel=channel,
+                images=images,
+                persist_user_message=retry_of is None,
+                edited_from=edit_of if replaced else None,
+                reply=text,
+            )
+            for message_id in replaced:
+                self._sink.supersede_message(message_id=message_id)
+        except Exception as exc:  # noqa: BLE001 - the person gets the text whatever happens here
+            # The type only: a database error can carry the message in its parameters.
+            _log.warning("a reply was given but not saved ({kind})", kind=type(exc).__name__)
+        return text

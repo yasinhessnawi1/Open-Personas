@@ -2003,6 +2003,14 @@ approval_proposals = Table(
     # The remind-once marker (A3-D-2, T9): the sweep CASes it NULL→now so a 24h reminder fires
     # exactly once; status stays 'pending' (the one-pending index is undisturbed).
     Column("reminded_at", DateTime(timezone=True), nullable=True),
+    # Where the question was last asked (R9-406). A task without a conversation has its question
+    # in a new one, and the answer is given there. NULL: not asked yet, or that chat is deleted.
+    Column(
+        "asked_in_conversation_id",
+        Text,
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
     CheckConstraint(
         "status IN ('pending','approved','denied','modified','expired','consumed')",
         name="approval_proposals_status_valid",

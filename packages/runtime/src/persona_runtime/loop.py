@@ -61,6 +61,7 @@ from persona.skills import (
 )
 from persona.skills.composition import AdmissionResult, SkillCompositionState
 from persona.tools import format_tool_result
+from persona.tools.builtin.schedule_write import SCHEDULE_BOOK_ONCE_TOOL_NAME
 
 from persona_runtime.activity import dispatch_with_activity
 from persona_runtime.agentic.events import RunEvent
@@ -1401,7 +1402,13 @@ class ConversationLoop:
         # asked the turn ends here (the answer arrives as the next user turn);
         # when a signal is suppressed/gated a stated-assumption nudge is seeded
         # into the prompt (D-21-18); when nothing fires the turn is unchanged.
-        proactive = await self._decide_proactive_question(conversation, user_message, persona_id)
+        # R9-404: a person in distress is never met with a canned question. The model answers,
+        # with the care directive below.
+        proactive = (
+            await self._decide_proactive_question(conversation, user_message, persona_id)
+            if safety_verdict.action is InterceptAction.NONE
+            else None
+        )
         if proactive is not None and proactive.question is not None:
             q = proactive.question
             if on_event is not None:
@@ -1489,6 +1496,8 @@ class ConversationLoop:
         # Spec 24 (D-24-10): full per-skill activation records for the TurnLog.
         skills_invoked: list[SkillInvocation] = []
         tool_call_count = 0
+        # R9-407: the booking tool put something on the calendar this turn.
+        booked = False
         # Spec 27 T12: the mcp:<server>:<tool> names dispatched this turn.
         mcp_invocations: list[str] = []
         # Spec 25 T22 (§2.4): ORed across the turn's tool dispatches from each
@@ -1628,6 +1637,8 @@ class ConversationLoop:
                     with self._side_calls():
                         result = await self._dispatch(call, on_event=on_event)
                     tool_call_count += 1
+                    if call.name == SCHEDULE_BOOK_ONCE_TOOL_NAME and not result.is_error:
+                        booked = True
                     # Spec 27 T12: record MCP tool invocations for TurnLog telemetry.
                     if call.name.startswith("mcp:"):
                         mcp_invocations.append(call.name)
@@ -1890,14 +1901,14 @@ class ConversationLoop:
 
         # Spec A10 (A10-D-4): the confabulation safety net. Reaching this seam proves no
         # ``task_originated`` fired this turn (every creating branch early-returns before
-        # generation, and no chat tool can create a schedule) — the PRIMARY gate is that
-        # structural grounding. The detector only spots the claimed∧¬created mismatch: the
-        # model's free text voicing a new-schedule success it cannot have performed. On a
-        # hit, the LOOP appends the deterministic honest correction — streamed AND folded
-        # into ``assistant_text`` BEFORE write-back, so the persisted message, episodic
-        # write, and the synthesis tail all see the corrected text (the graph can never
-        # mint a confabulated "I scheduled it" fact from this turn).
-        claim_signal = detect_schedule_claim(assistant_text)
+        # generation), and ``booked`` says whether the one chat tool that can schedule did
+        # (R9-407). The PRIMARY gate is that structural grounding. The detector only spots
+        # the claimed∧¬created mismatch: the model's free text voicing a new-schedule success
+        # it cannot have performed. On a hit, the LOOP appends the deterministic honest
+        # correction, streamed AND folded into ``assistant_text`` BEFORE write-back, so the
+        # persisted message, episodic write, and the synthesis tail all see the corrected text
+        # (the graph can never mint a confabulated "I scheduled it" fact from this turn).
+        claim_signal = None if booked else detect_schedule_claim(assistant_text)
         if claim_signal is not None:
             correction = render_schedule_correction()
             yield _text_chunk(f"\n\n{correction}")

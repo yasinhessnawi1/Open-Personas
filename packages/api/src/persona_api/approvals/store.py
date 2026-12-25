@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 from persona.approvals import ActionProposal, ApprovalDecision, ProposalStatus
 from persona.errors import ApprovalNotFoundError
 from persona.logging import get_logger
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from persona_api.approvals.serde import (
@@ -42,6 +42,7 @@ from persona_api.approvals.serde import (
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import approval_decisions as decisions_t
 from persona_api.db.models import approval_proposals as proposals_t
+from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import tasks as tasks_t
 from persona_api.services import audit_service
 
@@ -176,25 +177,28 @@ class ApprovalStore:
             ).all()
         return frozenset(str(r[0]) for r in rows)
 
-    def get_pending_for_conversation(
+    def list_pending_for_conversation(
         self, owner_id: str, conversation_id: str
-    ) -> ActionProposal | None:
-        """The pending proposal for a conversation's waiting-on-user task (the A6 chat-twin reader).
+    ) -> list[ActionProposal]:
+        """The pending proposals that can be answered in this conversation, newest first.
 
-        Joins ``approval_proposals`` → ``tasks`` on ``task_id`` and scopes to the task tied to
-        ``conversation_id`` that is parked ``waiting(on_user)`` with a pending proposal (the shape a
-        gated leg leaves). RLS-scoped through both tables. No schema invariant forbids >1 task per
-        conversation, so the most recent proposal wins — the one the user is most plausibly replying
-        to (``state='waiting'`` / ``wait_kind='on_user'`` mirror ``TaskState.WAITING`` /
-        ``WaitKind.ON_USER``).
+        The A6 chat-twin reader. A proposal belongs to the conversation its question was asked in
+        (R9-406), or, for one asked before that was remembered, to its task's. The task is parked
+        ``waiting(on_user)`` (the shape a gated leg leaves; ``state='waiting'`` /
+        ``wait_kind='on_user'`` mirror ``TaskState.WAITING`` / ``WaitKind.ON_USER``). RLS-scoped
+        through both tables. No schema invariant forbids >1 task per conversation, so there can be
+        several: which one a reply is about is for the caller to say (R9-405).
         """
         with rls_connection(self._engine, owner_id) as conn:
-            row = (
+            rows = (
                 conn.execute(
                     select(proposals_t)
                     .select_from(proposals_t.join(tasks_t, proposals_t.c.task_id == tasks_t.c.id))
                     .where(
-                        tasks_t.c.conversation_id == conversation_id,
+                        func.coalesce(
+                            proposals_t.c.asked_in_conversation_id, tasks_t.c.conversation_id
+                        )
+                        == conversation_id,
                         proposals_t.c.status == ProposalStatus.PENDING.value,
                         tasks_t.c.state == "waiting",
                         tasks_t.c.wait_kind == "on_user",
@@ -202,9 +206,20 @@ class ApprovalStore:
                     .order_by(proposals_t.c.created_at.desc())
                 )
                 .mappings()
-                .first()
+                .all()
             )
-        return row_to_proposal(row) if row is not None else None
+        return [row_to_proposal(r) for r in rows]
+
+    def asked_in(self, owner_id: str, proposal_id: str) -> str | None:
+        """The conversation the question was asked in, or ``None`` if it was not or it is gone."""
+        with rls_connection(self._engine, owner_id) as conn:
+            # The join: a community database from before the column has it without a foreign key,
+            # so there the id outlives a deleted conversation.
+            return conn.execute(
+                select(conversations_t.c.id)
+                .join(proposals_t, proposals_t.c.asked_in_conversation_id == conversations_t.c.id)
+                .where(proposals_t.c.id == proposal_id)
+            ).scalar()
 
     def list_decisions(self, owner_id: str, proposal_id: str) -> list[ApprovalDecision]:
         """The append-only decisions for a proposal, oldest first (the audit trail)."""
@@ -250,6 +265,15 @@ class ApprovalStore:
             {"task_id": proposal.task_id, "status": proposal.status.value},
         )
         return proposal
+
+    def remember_asked_in(self, owner_id: str, proposal_id: str, conversation_id: str) -> None:
+        """Note the conversation the question was asked in, which is where it is answered."""
+        with rls_connection(self._engine, owner_id) as conn:
+            conn.execute(
+                update(proposals_t)
+                .where(proposals_t.c.id == proposal_id)
+                .values(asked_in_conversation_id=conversation_id)
+            )
 
     def transition_proposal(
         self,

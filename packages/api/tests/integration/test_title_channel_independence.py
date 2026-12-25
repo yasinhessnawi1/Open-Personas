@@ -96,7 +96,9 @@ class _ScriptedLoop:
 
 
 class _StubRuntimeFactory:
-    """The one thing the connector reply runner asks of the runtime: build a loop."""
+    """What the connector reply runner asks of the runtime: build a loop."""
+
+    crisis_encoder = None
 
     async def build_conversation_loop(self, _persona_id: str) -> _ScriptedLoop:
         return _ScriptedLoop()

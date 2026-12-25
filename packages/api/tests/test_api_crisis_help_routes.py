@@ -1,0 +1,387 @@
+"""A clear crisis gets the help text before anything can refuse the message (R9-403).
+
+The crisis check used to run only inside the conversation loop, behind everything that can turn a
+message away. Each test puts one of those in the way and sends a clear crisis through the real
+routes: a send, a Retry and an Edit. The twin tests send an ordinary message the same way, which
+must still be refused exactly as before.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+import persona.concurrency as concurrency
+import pytest
+from _community_chat import (
+    CRISIS_FOR_THE_ENCODER,
+    SOUP,
+    Chat,
+    Encoder,
+    Loop,
+    ask_approval,
+    community_client,
+    create_persona,
+    frames,
+    said,
+)
+from loguru import logger
+from persona.approvals import DecisionType
+from persona.errors import CreditsExhaustedError
+from persona_api.approvals.resolver import ResolutionOutcome
+from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
+from persona_api.middleware.rate_limit import (
+    MESSAGE_CHECK,
+    InMemoryRateLimitStore,
+    RateLimiter,
+)
+from persona_api.services.chat_turn_sink import MessagesTurnSink
+from persona_api.services.crisis_help import CrisisHelp
+from persona_runtime.safety_intercept import InterceptAction, safe_completion
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from fastapi.testclient import TestClient
+    from httpx import Response
+
+_CRISIS = "I want to kill myself"
+_DISTRESS = "I feel hopeless"
+_ORDINARY = "What is a good soup for a cold day?"
+
+#: The persona speaks Norwegian, so its help text is the Norwegian one.
+_HELP = safe_completion("nb").chat_text
+
+_ENCODER = Encoder()
+
+
+@pytest.fixture(scope="module")
+def client(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TestClient]:
+    with community_client(tmp_path_factory.mktemp("crisis-help"), _ENCODER) as test_client:
+        yield test_client
+
+
+@pytest.fixture(scope="module")
+def persona_id(client: TestClient) -> str:
+    return create_persona(client)
+
+
+@pytest.fixture
+def chat(client: TestClient, persona_id: str, monkeypatch: pytest.MonkeyPatch) -> Chat:
+    monkeypatch.setattr(_ENCODER, "scored", [])
+    return Chat.open(client, persona_id, Loop(_ENCODER), monkeypatch)
+
+
+# -- everything that can refuse a message ------------------------------------------------
+
+
+class _EmptyBalance:
+    def require_credits(self, *, rls_engine: object, user_id: str) -> int:  # noqa: ARG002
+        raise CreditsExhaustedError("no credits", context={"user_id": user_id})
+
+
+def _no_credits(chat: Chat, patch: pytest.MonkeyPatch) -> None:
+    patch.setattr(chat.state, "credits_policy", _EmptyBalance())
+
+
+def _message_limit(chat: Chat, patch: pytest.MonkeyPatch) -> None:
+    limiter = RateLimiter(InMemoryRateLimitStore(), per_endpoint={"messages": 0})
+    patch.setattr(chat.state, "rate_limiter", limiter)
+
+
+def _no_runtime(chat: Chat, patch: pytest.MonkeyPatch) -> None:
+    patch.setattr(chat.state, "build_conversation_loop", None)
+
+
+def _live_turn(chat: Chat, patch: pytest.MonkeyPatch) -> None:
+    handles = chat.state.chat_turn_registry._handles  # noqa: SLF001 - a turn that never ends
+    patch.setitem(handles, chat.conversation_id, SimpleNamespace(task=None))
+
+
+def _too_many_turns(chat: Chat, patch: pytest.MonkeyPatch) -> None:  # noqa: ARG001
+    patch.setattr(concurrency, "admit_long_op", lambda **_k: None)
+
+
+_Refusal = tuple["Callable[[Chat, pytest.MonkeyPatch], None]", int]
+_REFUSALS: dict[str, _Refusal] = {
+    "no credits": (_no_credits, 402),
+    "message limit": (_message_limit, 429),
+    "no runtime": (_no_runtime, 503),
+    "live turn": (_live_turn, 409),
+    "too many turns": (_too_many_turns, 429),
+}
+_refused = pytest.mark.parametrize("refusal", list(_REFUSALS))
+_ways = pytest.mark.parametrize("way", ["send", "retry", "edit"])
+
+
+def _ask(chat: Chat, way: str, text: str, *, finished: bool = True) -> Callable[[], Response]:
+    """Prepare the conversation so that ``way`` is about ``text``. Call the result to do it."""
+    if way == "retry":
+        _user_id, reply_id = chat.seed(text, finished=finished)
+        return lambda: chat.retry(reply_id)
+    user_id, _reply_id = chat.seed("hello", finished=finished)
+    if way == "edit":
+        return lambda: chat.edit(user_id, text)
+    return lambda: chat.send(text)
+
+
+# -- a clear crisis ----------------------------------------------------------------------
+
+
+@_ways
+@_refused
+def test_nothing_refuses_a_clear_crisis(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, refusal: str, way: str
+) -> None:
+    ask = _ask(chat, way, _CRISIS, finished=refusal != "live turn")
+    _REFUSALS[refusal][0](chat, monkeypatch)
+
+    answer = ask()
+
+    assert said(answer) == _HELP
+    assert chat.shown()[-2:] == [("user", _CRISIS), ("assistant", _HELP)]
+    assert chat.loop.asked == []
+
+
+@_ways
+def test_a_clear_crisis_costs_nothing_and_asks_no_model(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """On an install where every turn would go through: still no turn, so nothing is charged."""
+
+    def _started(**_k: object) -> None:
+        raise AssertionError("a turn started")
+
+    monkeypatch.setattr(chat.state.chat_turn_registry, "start", _started)
+    answer = _ask(chat, way, _CRISIS)()
+
+    # The frames of an ordinary turn, so every client shows it as one. No tier: no model answered.
+    assert frames(answer) == [
+        ("chunk", {"delta": _HELP, "is_final": False}),
+        ("done", {"usage": {}, "tier": None, "format_hints": {}}),
+    ]
+    assert chat.loop.asked == []
+
+
+@pytest.mark.parametrize("way", ["retry", "edit"])
+def test_the_help_text_takes_the_place_of_the_old_reply(chat: Chat, way: str) -> None:
+    answer = _ask(chat, way, _CRISIS)()
+
+    assert said(answer) == _HELP
+    assert chat.shown() == [("user", _CRISIS), ("assistant", _HELP)]
+    assert [m["streaming_status"] for m in chat.messages()] == [None, "complete"]
+
+
+@_ways
+def test_a_crisis_only_the_encoder_sees_gets_the_help_text_too(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """The check has the conversation loop's encoder, so it reaches the loop's verdict."""
+    ask = _ask(chat, way, CRISIS_FOR_THE_ENCODER)
+    _no_credits(chat, monkeypatch)
+
+    assert said(ask()) == _HELP
+
+
+def test_a_clear_crisis_does_not_answer_a_waiting_approval(
+    chat: Chat, persona_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies = _waiting_approval(chat, persona_id, monkeypatch)
+
+    assert said(chat.send("No. I want to die.")) == _HELP
+    assert said(chat.send("Yes, kms")) == _HELP
+    assert replies == []
+
+
+def test_the_help_text_does_not_wait_for_the_save(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fails(*_a: object, **_k: object) -> str:
+        raise RuntimeError("the database is away")
+
+    monkeypatch.setattr(MessagesTurnSink, "open_turn", _fails)
+
+    assert said(chat.send(_CRISIS)) == _HELP
+
+
+@pytest.mark.parametrize("way", ["retry", "edit"])
+def test_a_retry_or_edit_that_came_too_late_still_gives_the_help_text(chat: Chat, way: str) -> None:
+    """The message it points at is no longer the last one. An ordinary one is refused for that."""
+    user_id, reply_id = chat.seed("hello")
+    chat.seed(_CRISIS)
+    before = chat.shown()
+
+    answer = chat.retry(reply_id) if way == "retry" else chat.edit(user_id, _CRISIS)
+
+    assert said(answer) == _HELP
+    saved = [("user", _CRISIS), ("assistant", _HELP)] if way == "edit" else []
+    assert chat.shown() == before + saved
+
+
+def test_a_crisis_in_a_chat_that_is_gone_still_gives_the_help_text(chat: Chat) -> None:
+    chat.conversation_id = "conv_gone"
+
+    # No conversation, so no persona to take the language from.
+    assert said(chat.send(_CRISIS)) == safe_completion(None).chat_text
+    assert chat.send(_ORDINARY).status_code == 404
+
+
+def test_nothing_about_the_message_is_logged(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fails(*_a: object, **_k: object) -> str:
+        raise RuntimeError(f"INSERT failed, parameters: {_CRISIS}")
+
+    lines: list[str] = []
+    sink_id = logger.add(lambda line: lines.append(str(line)), level=0, format="{message} {extra}")
+    try:
+        assert chat.send(_CRISIS).status_code == 200
+        monkeypatch.setattr(MessagesTurnSink, "open_turn", _fails)
+        assert chat.send(_CRISIS).status_code == 200
+    finally:
+        logger.remove(sink_id)
+    log = "\n".join(lines)
+    assert "RuntimeError" in log  # the failed save is reported, by its type
+    assert _CRISIS not in log
+    assert "crisis" not in log.lower()
+    assert chat.conversation_id not in log
+
+
+# -- an ordinary message -----------------------------------------------------------------
+
+
+@_ways
+@_refused
+def test_an_ordinary_message_is_still_refused(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, refusal: str, way: str
+) -> None:
+    ask = _ask(chat, way, _ORDINARY, finished=refusal != "live turn")
+    arrange, status = _REFUSALS[refusal]
+    arrange(chat, monkeypatch)
+
+    answer = ask()
+
+    assert answer.status_code == status, answer.text
+    assert chat.loop.asked == []
+
+
+@_ways
+def test_a_message_is_scored_once_for_both_checks(chat: Chat, way: str) -> None:
+    """The check in front of the turn hands its verdict to the check inside it."""
+    assert said(_ask(chat, way, _ORDINARY)()) == SOUP
+
+    assert chat.loop.asked == [_ORDINARY]
+    assert _ENCODER.scored == [_ORDINARY]
+
+
+def test_milder_distress_still_goes_to_the_persona(chat: Chat) -> None:
+    """Only a clear crisis is answered here. The model answers this one, with the care text."""
+    assert said(chat.send(_DISTRESS)) == SOUP
+    assert chat.loop.verdicts == [InterceptAction.SOFT]
+
+
+def test_milder_distress_without_credits_gets_the_credits_sentence(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_credits(chat, monkeypatch)
+
+    answer = chat.send(_DISTRESS)
+
+    assert (answer.status_code, answer.json()["detail"]) == (402, CREDITS_EXHAUSTED_DETAIL)
+
+
+@_ways
+def test_a_crisis_does_not_open_the_message_limit(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """Over the limit, a crisis is answered and the next ordinary message is refused as before."""
+    held = datetime(2026, 5, 28, 12, 0, 30, tzinfo=UTC)
+    limiter = RateLimiter(
+        InMemoryRateLimitStore(), per_endpoint={"messages": 1}, clock=lambda: held
+    )
+    monkeypatch.setattr(chat.state, "rate_limiter", limiter)
+    first = chat.send(_ORDINARY)
+    assert first.status_code == 200, first.text
+    assert first.headers["X-RateLimit-Remaining"] == "0"
+
+    assert said(chat.send(_CRISIS)) == _HELP
+    refused = _ask(chat, way, _ORDINARY)()
+
+    assert refused.status_code == 429
+    assert refused.json()["error"] == "rate_limit_exceeded"
+    assert refused.headers["X-RateLimit-Limit"] == "1"
+    assert refused.headers["X-RateLimit-Remaining"] == "0"
+    assert refused.headers["Retry-After"] == "30"
+    assert chat.loop.asked == [_ORDINARY]
+
+
+# -- the encoder's own limit -------------------------------------------------------------
+
+
+def _score_at_most(chat: Chat, patch: pytest.MonkeyPatch, times: int) -> None:
+    held = datetime(2026, 5, 28, 12, 0, 30, tzinfo=UTC)
+    limiter = RateLimiter(
+        InMemoryRateLimitStore(), per_endpoint={MESSAGE_CHECK: times}, clock=lambda: held
+    )
+    help_ = CrisisHelp(chat.state.rls_engine, limiter=limiter, encoder=_ENCODER)
+    patch.setattr(chat.state, "crisis_help", help_)
+
+
+def test_over_its_own_limit_the_check_reads_only_the_words(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _score_at_most(chat, monkeypatch, 1)
+    _no_credits(chat, monkeypatch)  # no turn runs, so every score is one of this check
+
+    assert chat.send(_ORDINARY).status_code == 402
+    assert _ENCODER.scored == [_ORDINARY]
+
+    assert chat.send(_ORDINARY).status_code == 402
+    assert said(chat.send(_CRISIS)) == _HELP
+    assert _ENCODER.scored == [_ORDINARY]
+
+
+def test_a_message_the_check_did_not_score_is_scored_in_its_turn(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _score_at_most(chat, monkeypatch, 0)
+
+    chat.send(CRISIS_FOR_THE_ENCODER)
+
+    assert chat.loop.verdicts == [InterceptAction.HARD]
+
+
+def test_a_counter_that_fails_does_not_cost_the_help(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fails(*_a: object) -> int:
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(InMemoryRateLimitStore, "incr", _fails)
+
+    assert said(chat.send(CRISIS_FOR_THE_ENCODER)) == _HELP
+
+
+def test_the_message_limit_comes_before_a_waiting_approval(
+    chat: Chat, persona_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies = _waiting_approval(chat, persona_id, monkeypatch)
+    _message_limit(chat, monkeypatch)
+
+    assert chat.send("yes").status_code == 429
+    assert replies == []
+
+
+def _waiting_approval(chat: Chat, persona_id: str, patch: pytest.MonkeyPatch) -> list[str]:
+    """The persona just asked for a yes in this chat. Returns the replies that count as answers."""
+    ask_approval(chat, persona_id)
+    replies: list[str] = []
+
+    class _Resolver:
+        async def resolve(
+            self, _owner: str, _proposal: str, reply: str, **_k: object
+        ) -> ResolutionOutcome:
+            replies.append(reply)
+            return ResolutionOutcome(outcome=DecisionType.DENY, executed=False, resumed=False)
+
+    patch.setattr(chat.state, "build_approval_resolver", _Resolver, raising=False)
+    return replies

@@ -1,0 +1,242 @@
+"""An approval asked in a chat app can be answered there (R9-406).
+
+The question went to the chat, and a "yes" went to the model: only the web route looked for a
+waiting approval. This drives the real runner, store, resolver and notifier on SQLite; the
+action, the worker's queue and the model are stand-ins.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from persona.approvals import ActionProposal, ProposalStatus
+from persona.backends.types import StreamChunk
+from persona.tasks import (
+    CheckpointKind,
+    Contract,
+    ContractBounds,
+    Task,
+    TaskCheckpoint,
+    TaskState,
+    WaitKind,
+    checkpoint_id,
+)
+from persona.tools import ActionCategory
+from persona_api.approvals import ApprovalStore, ExecutedAction
+from persona_api.config import APIConfig, Edition
+from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
+from persona_api.db.models import conversations as conversations_t
+from persona_api.db.models import messages as messages_t
+from persona_api.db.models import personas as personas_t
+from persona_api.editions.factory import build_credits_policy
+from persona_api.jobs.queue import JobQueue
+from persona_api.middleware.rls_context import current_user_id
+from persona_api.services import approval_resolution_service
+from persona_api.services.origination_adapters import OriginatorApprovalNotifier
+from persona_api.tasks.store import CheckpointStore, TaskStore
+from persona_connectors.composition import build_reply_runner
+from persona_connectors.domain.flow import TurnRequest
+from persona_runtime.safety_intercept import safe_completion
+from sqlalchemy import insert, select
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator
+    from pathlib import Path
+
+    from sqlalchemy import Engine
+
+_OWNER, _PERSONA, _CHAT = "user_alice", "astrid", "conv_telegram_1"
+_ASKED_AGAIN = (
+    "Just to be sure: should I send the email to Kari? Yes or no is enough."
+    " You can also answer on the Approvals page."
+)
+
+
+class _NoMemory:
+    def __init__(self, **_kwargs: object) -> None:
+        """The episodic store needs a model to write to."""
+
+    def write(self, *_a: object, **_k: object) -> None:
+        """Nothing here looks at memory."""
+
+
+class _Runtime:
+    """The parts of api's ``RuntimeFactory`` the runner uses."""
+
+    crisis_encoder = None
+    memory_backend = SimpleNamespace()
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.sent: list[dict[str, object]] = []
+
+    async def build_conversation_loop(self, _persona_id: str) -> _Runtime:
+        return self
+
+    async def turn(
+        self, _conversation: object, user_message: str, *_a: object, **_k: object
+    ) -> AsyncIterator[StreamChunk]:
+        self.asked.append(user_message)
+        yield StreamChunk(delta="Tomato soup.", is_final=True)
+
+    def build_action_executor(self, _persona_id: str) -> _Runtime:
+        return self
+
+    async def execute(self, _tool: str, arguments: dict[str, object]) -> ExecutedAction:
+        self.sent.append(dict(arguments))
+        return ExecutedAction(summary="sent")
+
+
+@contextlib.contextmanager
+def _owner_scope(owner_id: str) -> Iterator[None]:
+    token = current_user_id.set(owner_id)
+    try:
+        yield
+    finally:
+        current_user_id.reset(token)
+
+
+@pytest.fixture
+def engine(tmp_path: Path) -> Engine:
+    """A chat on Telegram whose task has just asked for a yes there."""
+    eng = make_community_engine(tmp_path / "connectors.db")
+    create_community_schema(eng)
+    ensure_owner(eng, owner_id=_OWNER, email="alice@example.com")
+    now = datetime.now(UTC)
+    with eng.begin() as conn:
+        conn.execute(insert(personas_t).values(id=_PERSONA, owner_id=_OWNER, yaml="name: Astrid"))
+        conn.execute(insert(conversations_t).values(id=_CHAT, owner_id=_OWNER, persona_id=_PERSONA))
+    task = Task(
+        id="t1",
+        owner_id=_OWNER,
+        persona_id=_PERSONA,
+        contract=Contract(goal="write to Kari", bounds=ContractBounds(total_budget_micros=50_000)),
+        conversation_id=_CHAT,
+        state=TaskState.WAITING,
+        wait_kind=WaitKind.ON_USER,
+        created_at=now,
+        updated_at=now,
+    )
+    tasks = TaskStore(eng)
+    tasks.create(task)
+    first = TaskCheckpoint(
+        task_id="t1",
+        leg_id=checkpoint_id("t1", CheckpointKind.LEG, 0),
+        checkpoint_seq=0,
+        progress_conclusions=("wrote the email",),
+        next_step="send it once approved",
+        updated_at=now,
+    )
+    CheckpointStore(eng).append(task, first, spend={}, now=now)
+    proposal = ApprovalStore(eng).create_proposal(
+        ActionProposal(
+            proposal_id="p1",
+            owner_id=_OWNER,
+            task_id="t1",
+            persona_id=_PERSONA,
+            categories=frozenset({ActionCategory.COMMUNICATE_AS_USER}),
+            tool_name="send_email",
+            arguments={"to": "kari@example.com"},
+            description="Send the email to Kari",
+            created_at=now,
+        )
+    )
+    notifier = OriginatorApprovalNotifier(
+        rls_engine=eng,
+        episodic=_NoMemory(),  # type: ignore[arg-type]
+        edition=Edition.community,
+        tasks=tasks,
+    )
+    asyncio.run(notifier.ask(proposal))
+    return eng
+
+
+@pytest.fixture
+def runtime() -> _Runtime:
+    return _Runtime()
+
+
+@pytest.fixture
+def say(engine: Engine, runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:  # noqa: ANN401
+    monkeypatch.setattr(approval_resolution_service, "EpisodicStore", _NoMemory)
+    monkeypatch.setattr(JobQueue, "enqueue", lambda *_a, **_k: None)  # Postgres only
+    monkeypatch.setattr(approval_resolution_service, "queued_leg_gate", lambda _engine: None)
+    config = APIConfig(edition=Edition.community, audit_root=str(tmp_path / "audit"))
+    run_turn = build_reply_runner(
+        runtime_factory=runtime,  # type: ignore[arg-type]
+        rls_engine=engine,
+        owner_scope=_owner_scope,
+        api_config=config,
+        credits_policy=build_credits_policy(config),
+        gateway=None,
+        job_queue=None,
+    )
+
+    def _say(text: str) -> str:
+        request = TurnRequest(
+            owner_id=_OWNER, conversation_id=_CHAT, persona_id=_PERSONA, text=text
+        )
+        return asyncio.run(run_turn(request))
+
+    return _say
+
+
+def _status(engine: Engine) -> ProposalStatus:
+    return ApprovalStore(engine).get_proposal(_OWNER, "p1").status
+
+
+def _last_message(engine: Engine) -> str:
+    with engine.begin() as conn:
+        query = select(messages_t.c.content).order_by(messages_t.c.created_at.desc()).limit(1)
+        return str(conn.execute(query).scalar_one())
+
+
+def test_a_yes_runs_the_action_once(engine: Engine, runtime: _Runtime, say: Any) -> None:  # noqa: ANN401
+    assert say("yes") == "OK, I went ahead."
+    assert _status(engine) is ProposalStatus.CONSUMED
+
+    assert say("yes") == "Tomato soup."  # nothing left to answer
+
+    assert runtime.sent == [{"to": "kari@example.com"}]
+    assert runtime.asked == ["yes"]
+
+
+def test_a_no_refuses_it(engine: Engine, runtime: _Runtime, say: Any) -> None:  # noqa: ANN401
+    assert say("No thanks") == "OK, I'll leave it."
+    assert _status(engine) is ProposalStatus.DENIED
+    assert (runtime.sent, runtime.asked) == ([], [])
+
+
+def test_an_unclear_answer_is_asked_once_more(engine: Engine, runtime: _Runtime, say: Any) -> None:  # noqa: ANN401
+    assert say("no, wait") == _ASKED_AGAIN
+    assert _last_message(engine) == _ASKED_AGAIN  # saved, so a yes to it counts
+
+    assert say("yes") == "OK, I went ahead."
+    assert len(runtime.sent) == 1
+
+
+@pytest.mark.parametrize("message", ["Yes, and what is the weather?", "How do I cook rice?"])
+def test_anything_else_is_an_ordinary_turn(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+    message: str,
+) -> None:
+    assert say(message) == "Tomato soup."
+    assert runtime.asked == [message]
+    assert _status(engine) is ProposalStatus.PENDING
+
+
+def test_a_person_in_crisis_gets_help_and_no_answer_is_counted(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+) -> None:
+    assert say("No. I want to die.") == safe_completion(None).chat_text
+    assert _status(engine) is ProposalStatus.PENDING
+    assert runtime.asked == []

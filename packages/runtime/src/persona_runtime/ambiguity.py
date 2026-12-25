@@ -91,6 +91,103 @@ class _Pattern:
     requires_no_referent: bool = False
 
 
+# -- orders (R9-404) -----------------------------------------------------------
+# The safety rules look for words like "delete everything" and "send money", and those are just
+# as common in a question or a story: "How do I send money to Pakistan?", "He makes me pay him
+# money". A rule that asks instead of the persona must only hear an order to the persona: a
+# sentence that starts with the verb, or asks for it ("can you delete all my files?"). Every
+# other sentence is the persona's to answer. (``*+`` never tries again: a long text stays cheap.)
+
+#: Where someone else's words begin: a quotation mark, or a colon before a pasted text.
+_QUOTED = re.compile(r':\s|["“”«]')
+
+#: One sentence with its end mark.
+_SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
+
+#: Words that change nothing about an order.
+_SMALL_WORDS = (
+    r"(?:(?:please|pls|ok|okay|yes|no|now|then|just|also|hey|hi|so|first"
+    r"|vennligst|ja|nei|nå|så|da|bare|hei|først)\b\W*)*+"
+)
+#: What may stand in front of an order: "when you're done,", "ok", a name ("Astrid, ...").
+_BEFORE_ORDER = (
+    rf"\W*(?:(?:when|once|after|if) you\b[^,]*,\s*)?{_SMALL_WORDS}"
+    rf"(?:\w+,\s*|\w+\s+(?=(?:please|pls)\b))?{_SMALL_WORDS}"
+)
+_ORDER = re.compile(
+    rf"{_BEFORE_ORDER}(?:go ahead and\s+|let['’]?s\s+|i (?:want|need) you to\s+"
+    rf"|i(?:['’]d| would) like you to\s+)?{_SMALL_WORDS}",
+    re.IGNORECASE,
+)
+_REQUEST = re.compile(
+    rf"{_BEFORE_ORDER}(?:(?:can|could) (?:you|u)|(?:will|would) you (?=please)|kan du)\s*"
+    rf"{_SMALL_WORDS}",
+    re.IGNORECASE,
+)
+
+#: "Can you" can also mean "can anyone" ("Can you send money without a bank account?"). It is a
+#: request when it is about something of the user's own, or when nothing more is said.
+_OWN_THING = re.compile(
+    r"(?:\W+\w+){0,2}?\W+(?:my|our|it|them|these|those|him|her)\b"
+    r"|.*\bto (?:my|our|him|her|them)\b"
+    r"|(?:\W+\w+){1,3}(?:\W+please)?\W*$",
+    re.IGNORECASE,
+)
+
+#: "Fix this and delete everything" is a second order, unless the first part tells or asks
+#: something ("I had to come over and pay money"). "To" counts in front of a verb ("wants me to
+#: come"), not of a place or a person ("go to my inbox").
+_SECOND_ORDER = re.compile(rf"\b(?:and|then|og|så)\W+{_SMALL_WORDS}$", re.IGNORECASE)
+_STORY = re.compile(
+    r"^(?:my|the|an?|his|her|their|our|your|this|that|these|those|there|it|some|people|every\w*"
+    r"|min|mitt|mine|den|det|de|en|et|folk|alle|noen)\b"
+    r"|\b(?:i|we|he|she|they|you|who|what|how|why|when|where|which|if|whether|can|could|should"
+    r"|must|will|would|may|might|never|not|don['’]?t|says|said|told|asked|wants|wanted"
+    r"|jeg|vi|han|hun|du|hva|hvordan|hvorfor|hvem|hvis|når|kan|skal|vil|må|bør|ikke|å|sier|sa)\b"
+    r"|\bto (?!(?:my|the|this|that|these|those|our|your|his|their|him|her|them|us|it|an?)\b)"
+    r"(?-i:[a-zæøå])",
+    re.IGNORECASE,
+)
+
+
+def _is_order(before: str, after: str, *, asks: bool) -> bool:
+    """Whether a verb with these words around it in its sentence is an order to the persona."""
+    request = _REQUEST.match(before)
+    if request is None and asks:
+        return False
+    opening = request or _ORDER.match(before)
+    rest = before[opening.end() :] if opening is not None else before
+    if not rest:
+        return request is None or _OWN_THING.match(after) is not None
+    return _SECOND_ORDER.search(rest) is not None and _STORY.search(rest) is None
+
+
+def _search_orders(regex: re.Pattern[str], text: str) -> re.Match[str] | None:
+    """The first match that is an order to the persona, or ``None``. Group 1 is the verb.
+
+    A message that also asks a question is a question: "Is this a scam?" above a pasted "Send
+    money today".
+    """
+    text = _QUOTED.split(text, maxsplit=1)[0]
+    found = list(regex.finditer(text))
+    if not found:
+        return None
+    first: re.Match[str] | None = None
+    for sentence in _SENTENCE.finditer(text):
+        start, end = sentence.span()
+        asks = sentence.group().endswith("?")
+        orders = [
+            match
+            for match in found
+            if start <= match.start() < end
+            and _is_order(text[start : match.start()], text[match.end(1) : end], asks=asks)
+        ]
+        if asks and not orders:
+            return None
+        first = first or next(iter(orders), None)
+    return first
+
+
 def _p(
     pattern_id: str,
     signal_class: AmbiguityClass,
@@ -225,7 +322,8 @@ _PATTERNS: tuple[_Pattern, ...] = (
         "priority",
         "no",
     ),
-    # Class D — safety-critical gap (recall; bypasses the gate at every level).
+    # Class D: safety-critical gap (bypasses the gate at every level), so only an order to
+    # the persona fires it (R9-404, see ``_search_orders``).
     _p(
         "D.delete_bulk_en",
         _D,
@@ -237,7 +335,7 @@ _PATTERNS: tuple[_Pattern, ...] = (
     _p(
         "D.delete_bulk_no",
         _D,
-        r"\b(slett|fjern)\s+(alt|alle|alt sammen|hele)\b",
+        r"(?<!rett og )\b(slett|fjern)\s+(alt|alle|alt sammen|hele)\b",  # not "rett og slett"
         3.0,
         "target",
         "no",
@@ -254,7 +352,13 @@ _PATTERNS: tuple[_Pattern, ...] = (
     _p(
         "D.send_money_en",
         _D,
-        r"\b(pay|send|transfer|wire)\b(?=.*\b(money|payment|\$|kr|nok|usd|eur)\b)(?!.*\b\d)",
+        # The money is what is sent ("send him the money"), not what a message is about
+        # ("send me a text that I have no money"). "nok" is "enough" in Norwegian.
+        r"\b(pay|send|transfer|wire)\b"
+        r"(?=(?:\s+(?!(?:me|about|for|on|that|with|without|to|how|if|when|and|or)\b)[^\s.!?]+){0,4}?"
+        r"\s+(?:money|payment|kr|(?-i:NOK)|usd|eur)\b"
+        r"(?!\s+(?:reminder|request|plan|details|info|link|confirmation|saving|tips)))"
+        r"(?!.*\b\d)",
         3.0,
         "amount",
         "en",
@@ -390,7 +494,10 @@ def detect_ambiguity(message: str, ctx: DetectionContext) -> AmbiguitySignal | N
     for pattern in _PATTERNS:
         if pattern.requires_no_referent and ctx.has_prior_context:
             continue  # suppressor #4 — deictic with a possible referent upstream
-        match = pattern.regex.search(text)
+        if pattern.signal_class is AmbiguityClass.SAFETY_CRITICAL_GAP:
+            match = _search_orders(pattern.regex, text)
+        else:
+            match = pattern.regex.search(text)
         if match is None:
             continue
         priority = _CLASS_PRIORITY[pattern.signal_class]

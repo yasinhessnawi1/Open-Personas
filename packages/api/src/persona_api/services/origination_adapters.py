@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 import yaml as _yaml
@@ -43,6 +44,7 @@ from persona.stores.episodic import EpisodicStore
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from persona_api.approvals.store import ApprovalStore
 from persona_api.db.models import personas as personas_t
 from persona_api.services.origination import OriginationRecorder
 from persona_api.services.origination_delivery import build_origination_router
@@ -71,6 +73,7 @@ __all__ = [
     "OriginatorUpdateSender",
     "ScheduleCreatorAdapter",
     "TaskCreatorAdapter",
+    "is_approval_question",
     "make_persona_tag_resolver",
     "render_approval_message",
     "render_failure_account",
@@ -92,6 +95,7 @@ async def _originate_on_conversation(
     now: datetime,
     sessions: LiveSessionRegistry | None = None,
     channels: ChannelDeliverers | None = None,
+    on_saved: Callable[[str], None] | None = None,
 ) -> None:
     """Originate one persona message on ``conversation_id`` via the real C0 composition.
 
@@ -108,8 +112,12 @@ async def _originate_on_conversation(
 
     ``channels`` carries the connector channels the composition root bound. ``None`` is web only,
     which is the pre-R9-120 behaviour and stays the behaviour of any root that binds nothing.
+
+    ``on_saved`` is told which conversation the message was saved in.
     """
-    recorder = OriginationRecorder(rls_engine=engine, episodic_store=episodic, edition=edition)
+    recorder = OriginationRecorder(
+        rls_engine=engine, episodic_store=episodic, edition=edition, on_saved=on_saved
+    )
     router = build_origination_router(rls_engine=engine, sessions=sessions, channels=channels)
     originator = Originator(recorder=recorder, deliverer=router)
     await originator.originate(
@@ -288,6 +296,31 @@ class OriginatorFailureNotifier:
         )
 
 
+#: How each question of the approval loop begins. ``is_approval_question`` knows it by this, so
+#: what follows (how to answer) can be reworded while a question is open.
+_APPROVAL_QUESTIONS = {
+    "ask": "I'd like to {do}",
+    "reconfirm": "I've updated it. I'd now {do}",
+    "clarify": "Just to be sure: should I {do}",
+    "remind": "Still holding on this one: I'd like to {do}",
+}
+
+#: Once the chat has moved on, a yes there is about something else: this is the place that stays.
+_ELSEWHERE = "You can also answer on the Approvals page."
+
+
+def _what_to_do(proposal: ActionProposal) -> str:
+    """The action as the end of a sentence that starts with "I'd like to"."""
+    d = proposal.description
+    return (d[0].lower() + d[1:]) if d else f"run {proposal.tool_name}"
+
+
+def is_approval_question(text: str, proposal: ActionProposal) -> bool:
+    """Whether ``text`` is this proposal's question, in any of the ways it is asked."""
+    do = _what_to_do(proposal)
+    return text.startswith(tuple(q.format(do=do) for q in _APPROVAL_QUESTIONS.values()))
+
+
 def render_approval_message(kind: str, proposal: ActionProposal) -> str:
     """Render an approval-loop C0 line deterministically (no model) from the proposal (A6 T-seam).
 
@@ -302,18 +335,17 @@ def render_approval_message(kind: str, proposal: ActionProposal) -> str:
     stopped being a dead end: it reported the closed door and offered nothing, which is the
     one shape the failure-account rule already forbids everywhere else.
     """
-    d = proposal.description
-    desc = (d[0].lower() + d[1:]) if d else f"run {proposal.tool_name}"
-    lines = {
-        "ask": f"I'd like to {desc}. Yes to go ahead, no to skip it, or tell me what to change.",
-        "reconfirm": f"I've updated it. I'd now {desc}. Yes to go ahead, or no to leave it.",
-        "clarify": f"Just to be sure: should I {desc}? Yes or no is enough.",
-        "remind": f"Still holding on this one: I'd like to {desc}. Yes or no whenever you can.",
-        "expired": (
-            f"The request to {desc} expired, so I didn't do it. Ask me again whenever you like."
-        ),
+    do = _what_to_do(proposal)
+    if kind == "expired":
+        return f"The request to {do} expired, so I didn't do it. Ask me again whenever you like."
+    how_to_answer = {
+        "ask": f". Yes to go ahead, no to skip it, or tell me what to change. {_ELSEWHERE}",
+        "reconfirm": f". Yes to go ahead, or no to leave it. {_ELSEWHERE}",
+        "clarify": f"? Yes or no is enough. {_ELSEWHERE}",
+        "remind": f". Yes or no whenever you can. {_ELSEWHERE}",
     }
-    return lines.get(kind, lines["ask"])
+    kind = kind if kind in how_to_answer else "ask"
+    return _APPROVAL_QUESTIONS[kind].format(do=do) + how_to_answer[kind]
 
 
 class OriginatorApprovalNotifier:
@@ -321,9 +353,10 @@ class OriginatorApprovalNotifier:
     clarify/remind/expired on the task's conversation, via the real :class:`Originator`.
 
     Satisfies the resolver's ``ApprovalNotifier`` Protocol (each method takes only the proposal),
-    so it resolves the persona tag (from ``proposal.persona_id``) and the conversation
-    (``Task.conversation_id`` for ``proposal.task_id``) itself. Deterministic render (no model) —
-    the same honest-template approach as :class:`OriginatorFailureNotifier`. A deleted persona
+    so it resolves the persona tag (from ``proposal.persona_id``) and the conversation (where it
+    was asked before, else the task's) itself, and remembers where it asked (R9-406).
+    Deterministic render (no model), the same honest-template approach as
+    :class:`OriginatorFailureNotifier`. A deleted persona
     (no tag) is a graceful no-op (nothing to voice); a task with no conversation starts a fresh one
     (the :class:`Originator` handles ``conversation_id=None``).
     """
@@ -363,10 +396,12 @@ class OriginatorApprovalNotifier:
         if tag is None:  # deleted persona → nothing to voice
             _logger.info("approval notify skipped (no persona tag)", persona_id=proposal.persona_id)
             return
-        try:
-            conversation_id = self._tasks.get(proposal.owner_id, proposal.task_id).conversation_id
-        except TaskNotFoundError:
-            conversation_id = None
+        approvals = ApprovalStore(self._engine)
+        conversation_id = approvals.asked_in(proposal.owner_id, proposal.proposal_id)
+        if conversation_id is None:
+            with contextlib.suppress(TaskNotFoundError):
+                task = self._tasks.get(proposal.owner_id, proposal.task_id)
+                conversation_id = task.conversation_id
         await _originate_on_conversation(
             engine=self._engine,
             episodic=self._episodic,
@@ -377,6 +412,7 @@ class OriginatorApprovalNotifier:
             conversation_id=conversation_id or "",
             now=datetime.now(UTC),
             channels=self._channels,
+            on_saved=partial(approvals.remember_asked_in, proposal.owner_id, proposal.proposal_id),
         )
 
 

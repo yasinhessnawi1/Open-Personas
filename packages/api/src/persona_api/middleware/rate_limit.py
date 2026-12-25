@@ -28,16 +28,25 @@ from persona_api.errors import RateLimitExceededError
 if TYPE_CHECKING:
     from sqlalchemy import Engine
 
+    from persona_api.config import APIConfig
+
 __all__ = [
+    "MESSAGE_CHECK",
     "InMemoryRateLimitStore",
     "PostgresRateLimitStore",
     "RateLimitDecision",
     "RateLimitStore",
     "RateLimiter",
+    "build_rate_limiter",
+    "enforce_rate_limit",
     "rate_limit",
 ]
 
 _WINDOW_SECONDS = 60
+
+#: Messages scored by the crisis encoder in front of a turn (R9-403). Its own key: that check comes
+#: before the ``messages`` limit, and only the scoring stops here, never the message.
+MESSAGE_CHECK = "message_check"
 
 
 @runtime_checkable
@@ -168,6 +177,42 @@ class RateLimiter:
         return RateLimitDecision(limit=limit, remaining=remaining, reset_epoch=reset_epoch)
 
 
+def build_rate_limiter(
+    config: APIConfig, engine: Engine | None, *, per_endpoint: dict[str, int] | None = None
+) -> RateLimiter:
+    """The §6 limiter: Postgres-backed when an engine exists + configured, else in-memory.
+
+    One builder for every process that takes messages, so they have the same limits, and on
+    Postgres count in the same buckets. ``per_endpoint`` adds limits of a surface's own.
+    """
+    limits = {
+        "messages": config.rate_limit_messages,
+        MESSAGE_CHECK: 3 * config.rate_limit_messages,
+        "runs": config.rate_limit_runs,
+        "author": config.rate_limit_author,
+        **(per_endpoint or {}),
+    }
+    store: RateLimitStore
+    if config.rate_limit_backend == "postgres" and engine is not None:
+        store = PostgresRateLimitStore(engine)
+    else:
+        store = InMemoryRateLimitStore()
+    return RateLimiter(store, default_limit=config.rate_limit_default, per_endpoint=limits)
+
+
+def enforce_rate_limit(request: Request, user_id: str, endpoint_key: str) -> RateLimitDecision:
+    """Count this request against ``endpoint_key``, or refuse it (429) over the limit.
+
+    For a route that has to look at the request first: a person in crisis is answered over
+    the message limit too (R9-403). Every other route uses :func:`rate_limit`.
+    """
+    limiter: RateLimiter = request.app.state.rate_limiter
+    decision = limiter.check(user_id, endpoint_key)
+    # A route that returns its OWN StreamingResponse copies the headers on from here.
+    request.state.rate_limit_decision = decision
+    return decision
+
+
 def rate_limit(endpoint_key: str) -> Callable[..., Awaitable[None]]:
     """Build a FastAPI dependency that enforces the limit for ``endpoint_key``.
 
@@ -186,14 +231,11 @@ def rate_limit(endpoint_key: str) -> Callable[..., Awaitable[None]]:
         response: Response,
         user: AuthenticatedUser = Depends(get_current_user),
     ) -> None:
-        limiter: RateLimiter = request.app.state.rate_limiter
-        decision = limiter.check(user.id, endpoint_key)
+        decision = enforce_rate_limit(request, user.id, endpoint_key)
         # For normal (JSON) responses, headers on the injected Response merge into
         # the final response. For a route that returns its OWN StreamingResponse,
-        # they DON'T (FastAPI doesn't merge into a route-constructed Response) —
-        # so also stash the decision; the streaming route copies the headers on.
+        # they DON'T (FastAPI doesn't merge into a route-constructed Response).
         for key, value in decision.headers().items():
             response.headers[key] = value
-        request.state.rate_limit_decision = decision
 
     return _dep

@@ -69,6 +69,7 @@ class MessagesTurnSink:
         persist_user_message: bool = True,
         edited_from: str | None = None,
         replaces: tuple[str, ...] = (),
+        reply: str | None = None,
     ) -> str:
         """Persist the user message + an in-progress assistant row at turn START.
 
@@ -102,6 +103,10 @@ class MessagesTurnSink:
           every reader that filters ``superseded_at IS NULL`` (the model prompt, the web
           listing, the list preview). R9-429: this happens in the transaction that opens
           the turn, so the old answer is hidden only when a new one is on its way.
+
+        ``reply`` is the whole answer when no turn will run: the help text for a person in
+        crisis (R9-403). The assistant row is then ``complete`` from the start, so it never
+        takes the one-active-turn slot and a turn still streaming does not stand in its way.
 
         Raises ``IntegrityError`` if a turn is already streaming for this
         conversation (the partial unique index, D-P1-one-active-turn), and
@@ -153,10 +158,10 @@ class MessagesTurnSink:
                     id=assistant_id,
                     conversation_id=conversation_id,
                     role="assistant",
-                    content="",
+                    content=reply or "",
                     created_at=now + timedelta(microseconds=1),
-                    streaming_status="running",
-                    stream_events=[],
+                    streaming_status="running" if reply is None else "complete",
+                    stream_events=[{"kind": "text", "delta": reply}] if reply else [],
                 )
             )
             conn.execute(

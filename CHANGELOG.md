@@ -441,6 +441,31 @@ Per-spec entries are added by the close-out phase of each spec.
   stored persona cannot be read while combining, the page tries again by itself instead of
   showing the conflict message, and an edit undone before it was saved shows as saved. No
   migration, and nothing you pay changes.
+- **A person in a crisis always gets the help text (R9-403).** A clear crisis message is now
+  answered before anything else can turn it down: an empty balance, the message limit, a
+  waiting approval, a reply that is still being written, or a server without a model. The same
+  holds for Retry and Edit. The answer is saved in the chat and never costs anything. The text
+  itself is unchanged.
+- **Words like "delete everything" or "send money" no longer stop an ordinary question
+  (R9-404).** "How do I send money to Pakistan?" now gets an answer from the persona instead of
+  a set question about how to proceed. Only an order to the persona is still checked first, and
+  a person who sounds in distress gets the persona's own careful answer. A "kms" that
+  clearly means kilometres or AWS KMS no longer brings up the crisis help text.
+- **Only a clear answer to the question decides an approval in chat (R9-405).** When a persona
+  asks for a yes, the reply counts only right after that question, and only when the whole
+  message is a decision. Before, "ok thanks" about something else could carry out the action,
+  and two ordinary questions could refuse it. Anything else is now an ordinary message and the
+  approval stays open. When an answer is unclear, the persona's "Just to be sure" shows at once
+  instead of after a reload, and on SQLite the answer to it no longer fails.
+- **You can answer an approval in the chat it was asked in (R9-406).** A task from the calendar
+  or the New task dialog asks in a new chat, and a yes there did nothing. It now counts, also
+  after a reminder. A yes or no works in Telegram and the other connected chat apps too, and
+  every question names the Approvals page as the other place to answer. Migration
+  `074_approval_asked_in` adds one empty column. A self-hosted SQLite database adds it by itself.
+- **A persona no longer denies a booking it just made (R9-407).** After putting something on
+  your calendar it could add "I haven't actually created a schedule just now" to the same
+  message. That correction now appears only when nothing was booked. In Norwegian it also no
+  longer follows ordinary replies about documents and lists.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker

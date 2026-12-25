@@ -3,8 +3,9 @@
 Drives the pre-turn detection helper (`_maybe_resolve_pending_approval`) against a real DB with a
 stub resolution service, so the seam's routing is proven without running a model turn:
 
-- a **cued** reply (deterministic) + a **pending approval** on the conversation → routed to
+- a **cued** reply (deterministic) right after the question of a **pending approval** → routed to
   `resolve(channel="chat")`, the user's reply persisted, a minimal resolution SSE returned;
+- the same reply once the persona has said something else → `None` (R9-405);
 - a **non-cued** reply → `None` (the caller runs a normal turn; the proposal stays pending);
 - a **cued** reply with **nothing pending** → `None`.
 
@@ -28,6 +29,7 @@ from persona_api.approvals.resolver import ResolutionOutcome
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.routes.conversations import _maybe_resolve_pending_approval
 from persona_api.services.chat_turn_sink import MessagesTurnSink
+from persona_api.services.origination_adapters import render_approval_message
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
@@ -59,7 +61,7 @@ def _seed_pending(su: Engine, app_engine: Engine) -> None:
                 f"state, wait_kind) VALUES ('t','u','p',{_CONTRACT}::jsonb,'c','waiting','on_user')"
             )
         )
-    ApprovalStore(app_engine).create_proposal(
+    proposal = ApprovalStore(app_engine).create_proposal(
         ActionProposal(
             proposal_id="pid",
             owner_id="u",
@@ -72,6 +74,18 @@ def _seed_pending(su: Engine, app_engine: Engine) -> None:
             created_at=datetime.now(UTC),
         )
     )
+    _persona_says(su, render_approval_message("ask", proposal))
+
+
+def _persona_says(su: Engine, content: str) -> None:
+    with su.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO messages (id, conversation_id, role, content, created_at) "
+                "VALUES (:id, 'c', 'assistant', :content, :now)"
+            ),
+            {"id": f"m-{content[:20]}", "content": content, "now": datetime.now(UTC)},
+        )
 
 
 class _StubService:
@@ -144,7 +158,26 @@ async def test_non_cued_reply_falls_through_to_normal_turn(
 
     assert resp is None  # a normal chat turn runs; the proposal stays pending
     assert service.calls == []
-    assert ApprovalStore(app_engine).get_pending_for_conversation("u", "c") is not None
+    assert len(ApprovalStore(app_engine).list_pending_for_conversation("u", "c")) == 1
+
+
+async def test_cued_reply_to_something_else_falls_through(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    _seed_pending(migrated_engine, app_engine)
+    _persona_says(migrated_engine, "It is raining in Bergen. Shall I show tomorrow too?")
+    service = _StubService()
+
+    resp = await _maybe_resolve_pending_approval(
+        _request(app_engine, service),
+        owner_id="u",
+        conversation_id="c",
+        reply="yes please",  # type: ignore[arg-type]
+    )
+
+    assert resp is None
+    assert service.calls == []
+    assert len(ApprovalStore(app_engine).list_pending_for_conversation("u", "c")) == 1
 
 
 async def test_cued_reply_with_nothing_pending_falls_through(
