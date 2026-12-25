@@ -21,9 +21,9 @@ lets the work queue as before and logs one warning: the check must never be the 
 working system refuses work.
 
 R9-469: on SQLite there is nothing to check. No worker can run there, so the answer is always
-"no worker", and the sentence says which database to use instead of "try again later". Two
+"no worker", and the sentence says which database to use instead of "try again later". Three
 routes ask only that, before they store anything (:func:`require_worker_database`): handing a
-task to a persona and turning an answer into a file.
+task to a persona, turning an answer into a file and making a schedule (R9-476).
 
 R9-358: one more door reads the same check, the other way round. An approval answered in the
 web chat or on the inbox card runs the approved action and queues the task's next leg; that

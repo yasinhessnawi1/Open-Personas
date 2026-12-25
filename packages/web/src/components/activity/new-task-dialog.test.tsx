@@ -73,6 +73,29 @@ describe("NewTaskDialog (R11-B2)", () => {
     expect(start).toBeEnabled();
   });
 
+  it("shows why a task for later was refused and keeps the goal (R9-476)", async () => {
+    createSchedule.mockRejectedValueOnce(
+      Object.assign(new Error("Background work needs a Postgres database."), {
+        code: "background_work_unavailable",
+      }),
+    );
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: /new task/i }));
+    await fillGoalAndPersona("Kai");
+    fireEvent.change(screen.getByLabelText("When (optional)"), {
+      target: { value: "2027-01-05T09:30" },
+    });
+    const later = screen.getByRole("button", { name: /schedule for later/i });
+    await waitFor(() => expect(later).toBeEnabled());
+    fireEvent.click(later);
+    expect(
+      await screen.findByText("Background work needs a Postgres database."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("What should get done?")).toHaveValue(
+      "Summarise the papers",
+    );
+  });
+
   it("previews the hand-off in plain words once ready (kit preview line)", async () => {
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: /new task/i }));

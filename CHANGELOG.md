@@ -602,10 +602,14 @@ Per-spec entries are added by the close-out phase of each spec.
 - **On SQLite, the app says that background work needs Postgres (R9-469).** Nothing runs
   background jobs on a self-hosted SQLite install, but handing a task to a persona or turning an
   answer into a file looked started and stayed that way for ever. Both are now refused before
-  anything is saved, and so are a task or booking you agree on in chat. You are told what to
-  do: set `PERSONA_COMMUNITY_DB_MODE=auto` and restart, and the app brings its own Postgres and
-  moves your data. Memory and title jobs are no longer queued on SQLite, and any that are still
+  anything is saved, and so are a task or booking you agree on in chat, and resuming, picking
+  up, answering or retrying a task from before. You are told what to do: set
+  `PERSONA_COMMUNITY_DB_MODE=auto` and restart, and the app brings its own Postgres and moves
+  your data. Memory and title jobs are no longer queued on SQLite, and any that are still
   there stay behind when you move, so they do not all run on your model key at once.
+- **A schedule on SQLite is refused instead of never running (R9-476).** The calendar took a
+  routine, and the New task dialog a task for later, on a self-hosted install where nothing could
+  ever run them. Both now show the same sentence about Postgres and keep what you typed.
 - **Moving an old community install to the managed database no longer fails on Windows
   because a file was still held for a moment (R9-332).** Once everything is imported, the
   old SQLite file and Chroma folder are renamed to `*.migrated-<time>`. They are closed

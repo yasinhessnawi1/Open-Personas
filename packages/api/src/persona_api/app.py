@@ -69,7 +69,7 @@ from persona_api.editions import (
 )
 from persona_api.errors import register_exception_handlers
 from persona_api.jobs import JobQueue
-from persona_api.jobs.queue import upkeep_queue
+from persona_api.jobs.queue import upkeep_queue, worker_can_take_jobs
 from persona_api.mcp.fly import HttpxFlyMachinesClient
 from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
@@ -128,6 +128,7 @@ from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
 from persona_api.services.verb_service_composition import build_conversational_verb_services
+from persona_api.services.worker_gate import TASK_LEG_WORK, worker_gate
 from persona_api.storage import build_file_storage
 
 if TYPE_CHECKING:
@@ -356,6 +357,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # (``avatar_queue_available``), in-request BackgroundTasks otherwise.
     _dispatch_engine = admin_engine if admin_engine is not None else rls_engine
     app.state.job_queue = JobQueue(_dispatch_engine) if _dispatch_engine is not None else None
+    # R9-469: on SQLite no worker ever runs a task's next step, so resume, pickup, reply and
+    # retry on a task an older version accepted answer with the sentence and queue nothing.
+    if rls_engine is not None and not worker_can_take_jobs(rls_engine):
+        app.state.task_leg_gate = worker_gate(rls_engine, TASK_LEG_WORK)
     app.state.audit_root = Path(config.audit_root)
     # Audit loggers (R5-D-2). Postgres-backed (multi-worker-safe
     # store_audit_events / tool_audit_events) when PERSONA_API_AUDIT_BACKEND=postgres
