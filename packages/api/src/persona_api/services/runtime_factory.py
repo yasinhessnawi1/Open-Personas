@@ -63,6 +63,7 @@ from persona_runtime.agentic.loop import AgenticLoop
 from persona_runtime.agentic.pruner import ToolResultPruner
 from persona_runtime.cache_friendly import CacheFriendlyPromptSettings, ChatPromptSettings
 from persona_runtime.errors import TierNotConfiguredError as RegistryTierNotConfiguredError
+from persona_runtime.kept_background import make_background_reader
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.routing import (
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
     from persona_runtime.crisis_encoder import CrisisScorer
     from persona_runtime.graph_selection import GatingContext
     from persona_runtime.initiative.verbs import InitiativeVerbInterpreter
+    from persona_runtime.kept_background import BackgroundReader
     from persona_runtime.logging import TurnLogWriter
     from persona_runtime.prompt import GraphContext, GraphRecency
     from persona_runtime.second_search import SecondSearchInterpreter
@@ -588,6 +590,17 @@ class RuntimeFactory:
             return block.text if block is not None else None
 
         return provider
+
+    def _build_background_reader(self, persona_id: str) -> BackgroundReader:
+        """Reads what earlier messages brought (:mod:`persona_runtime.kept_background`)."""
+        from persona_api.middleware.rls_context import current_user_id
+
+        return make_background_reader(
+            backend=self._memory_backend_for(),
+            persona_id=persona_id,
+            graph_store=self._graph_store,
+            owner_provider=current_user_id.get,
+        )
 
     def _build_unified_recall(
         self, persona_id: str, *, account_wide: bool = True
@@ -2452,6 +2465,9 @@ class RuntimeFactory:
             background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
             second_search_interpreter=(self._build_second_search_interpreter() if typed else None),
             cache_friendly_prompt=cache_friendly,
+            background_reader=(
+                self._build_background_reader(persona_id) if cache_friendly else None
+            ),
             prompt_tokens=ChatPromptSettings().tokens if typed else None,
             # Last: it opens the persona's connections, which the loop closes. Nothing that
             # could still fail comes after it.

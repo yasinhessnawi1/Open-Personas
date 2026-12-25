@@ -49,9 +49,10 @@ Per-spec entries are added by the close-out phase of each spec.
   while a chat has fewer than 5 earlier messages, and not together with the unified recall. Operators turn it on with
   `PERSONA_MEMORY_SECOND_SEARCH_ENABLED=true`.
 - **Chat prompts can be laid out so the provider reuses them. Off by default.** What the persona
-  recalls then stands in front of the latest message, not in the middle of its instructions, and
-  older messages are summarised in steps, so most of a prompt starts like the one before it and
-  costs less. The persona brings up to 8 memories at every length of a chat, and none that repeat
+  recalls then stands in front of the message it was recalled for, not in the middle of its
+  instructions, and stays there, so each memory is brought into a chat once. Older messages are
+  summarised in steps. So most of a prompt starts like the one before it and costs less. A
+  memory that is deleted or corrected is gone from the next prompt. The persona brings up to 8 memories at every length of a chat, and none that repeat
   a message still in view; the second memory search then runs at every length too. OpenRouter gets an opaque id per chat to stay with one provider, and
   Claude models there get a cache marker. Typed chat only. Operators turn it on with
   `PERSONA_CACHE_FRIENDLY_PROMPT_ENABLED=true`. The log now shows how many prompt tokens of each

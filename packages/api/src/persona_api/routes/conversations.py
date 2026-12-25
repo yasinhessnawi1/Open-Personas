@@ -55,6 +55,7 @@ from persona_api.services import (
     worker_gate,
 )
 from persona_api.services.approval_reply import answer_approval
+from persona_api.services.message_metadata import channel_for_client
 from persona_api.services.origination_adapters import approvals_page_url
 
 if TYPE_CHECKING:
@@ -131,7 +132,7 @@ def _message_view(m: dict[str, Any]) -> MessageView:
         role=str(m["role"]),
         content=str(m["content"]),
         created_at=m["created_at"],
-        channel=m.get("channel"),
+        channel=channel_for_client(m.get("channel")),
         # Spec 35 D-35-2: persisted routing tier for the per-message chip.
         tier_used=cast("str | None", m.get("tier_used")),
         # Spec P3 (P3-D-2): project the persisted ordered rich event log
