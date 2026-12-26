@@ -81,6 +81,17 @@ it("keeps a person made here while others are tried", () => {
   expect(seen).toHaveBeenLastCalledWith(mine);
 });
 
+it("never drops the face the persona came with", () => {
+  const mine = { ...PEOPLE[0], face: PEOPLE[0].face.map((v) => -v) };
+  render(<Picker start={{ figure: "human", look: mine }} />);
+  for (let i = 0; i < 9; i++) press("New face");
+  expect(screen.getAllByRole("button", { name: /^Your person/ })).toHaveLength(
+    6,
+  );
+  press("Your person 1");
+  expect(seen).toHaveBeenLastCalledWith({ figure: "human", look: mine });
+});
+
 it("offers the first person only to a persona that has her", () => {
   const { unmount } = render(<Picker start={{ figure: "oak" }} />);
   expect(screen.queryByRole("button", { name: "Person" })).toBeNull();

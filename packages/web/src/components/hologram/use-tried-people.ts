@@ -7,7 +7,8 @@ import {
   sameLook,
 } from "@/lib/hologram/look";
 
-/** Tiles for the newest faces; more would push the list off the screen. */
+/** Tiles for the first face, which may be the persona's own, and the newest;
+ * more would push the list off the screen. */
 const KEPT = 6;
 
 export interface TriedPeople {
@@ -36,7 +37,11 @@ export function useTriedPeople(value: Hologram | null): TriedPeople {
       const at = tried.own.findIndex((known) => sameFace(known, look));
       const own =
         at < 0
-          ? [...tried.own, look].slice(-KEPT)
+          ? [
+              ...tried.own.slice(0, 1),
+              ...tried.own.slice(1).slice(2 - KEPT),
+              look,
+            ]
           : tried.own.map((known, i) => (i === at ? look : known));
       setTried({ ...tried, own });
     }
