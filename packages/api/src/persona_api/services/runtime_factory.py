@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from persona.audit import AuditLogger, JSONLAuditLogger
+from persona.backends import MultiModelChatBackend
 from persona.backends.errors import ProviderError, TierNotConfiguredError
 from persona.backends.metadata import (
     ChainedModelMetadataResolver,
@@ -70,6 +71,7 @@ from persona_runtime.routing import (
     FirstTokenLatencyTracker,
     IntelligentRouter,
     PolicyRouter,
+    canonical_model_id,
     tier_for,
 )
 from persona_runtime.turn_preparer import TurnPreparer
@@ -161,13 +163,30 @@ class _RecallParts:
     core_block_provider: Callable[[], str | None] | None
 
 
-def _keeps_prompts(backend: ChatBackend) -> bool:
-    """Whether the provider of ``backend`` can reuse the start of a prompt.
+def _keeps_prompts(
+    backend: ChatBackend,
+    preferred_model: str | None,
+    passthrough: Callable[[str], ChatBackend | None] | None,
+) -> bool:
+    """Whether the model that answers this persona can reuse the start of a prompt.
 
     Anthropic itself does so only for a marked prompt, and none is marked there, as its cache
     prices are not known (``OpenAICompatibleBackend._takes_cache_marker``).
+
+    The model is the one that ``ConversationLoop._front_preferred_backend`` puts first. Not
+    seen here: a turn that intelligent routing, a missing tool ability or a failed call gives
+    to another model. That is known only after the memories and the history of the turn were
+    chosen for a layout, and a chat that changes its layout loses the cache of both. Such a
+    turn is answered as well as any, without the discount.
     """
-    return backend.provider_name != "anthropic"
+    chosen = (preferred_model or "").strip()
+    if not chosen or passthrough is None:
+        return backend.provider_name != "anthropic"
+    subs = backend.backends if isinstance(backend, MultiModelChatBackend) else [backend]
+    for sub in subs:
+        if canonical_model_id(sub.provider_name, sub.model_name) == chosen:
+            return sub.provider_name != "anthropic"
+    return (passthrough(chosen) or backend).provider_name != "anthropic"
 
 
 class RuntimeFactory:
@@ -2375,7 +2394,11 @@ class RuntimeFactory:
         cache_friendly = (
             typed
             and CacheFriendlyPromptSettings().enabled
-            and _keeps_prompts(chat_tier_registry.get(tier_for("chat")))
+            and _keeps_prompts(
+                chat_tier_registry.get(tier_for("chat", pin=persona.routing.tier_for_generation)),
+                persona.routing.preferred_model,
+                chat_preferred_provider,
+            )
         )
 
         recognizer, amendment_interpreter, steering_interpreter, reschedule_interpreter = (

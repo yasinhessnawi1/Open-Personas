@@ -8,8 +8,14 @@ every message.
 from __future__ import annotations
 
 import re
+import unicodedata
+from bisect import bisect_right
+from typing import TYPE_CHECKING
 
 from persona.skills import count_tokens
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 __all__ = ["ANSWER_TOKENS", "CUT_MARK", "NEW_MEMORIES", "QUESTION_TOKENS", "short_memory"]
 
@@ -26,7 +32,15 @@ ANSWER_TOKENS = 600
 CUT_MARK = "[...]"
 
 _USER, _ANSWER = "USER: ", "\nASSISTANT: "
-_SENTENCE_END = re.compile(r"(?<=[.!?\u3002])\s+|\n+")
+# Latin, Arabic, Urdu and Hindi marks end a sentence before a space; Chinese and Japanese ones
+# (the ideographic and the full-width marks) need none. Closing quotes belong to the sentence.
+_SENTENCE_END = re.compile(
+    r"[.!?\u061f\u06d4\u0964\u0965][\"')\]\u2019\u201d]*(?=\s)"
+    r"|[\u3002\uff01\uff1f\uff61][\"')\u2019\u201d\u300d\u300f\uff09]*"
+    r"|(?=\n)"
+)
+_JOINER = "\u200d"
+_VIRAMA = 9  # the combining class of the sign that joins two consonants, as in Hindi
 
 
 def short_memory(text: str) -> str:
@@ -38,20 +52,52 @@ def short_memory(text: str) -> str:
 
 
 def _cut(text: str, limit: int) -> str:
+    """``text`` in ``limit`` tokens, cut at the best place that keeps at least half of them."""
     if count_tokens(text) <= limit:
         return text
-    ends = [m.start() for m in _SENTENCE_END.finditer(text)]
-    # One sentence that is too long is cut between words, and one word anywhere.
-    ends = ends if ends and _fits(text, ends[0], limit) else []
-    ends = ends or [m.start() for m in re.finditer(r"\s+", text)]
-    if not ends or not _fits(text, ends[0], limit):
-        ends = list(range(1, len(text)))
-    low, high = 0, len(ends) - 1
-    while low < high:
-        middle = (low + high + 1) // 2
-        low, high = (middle, high) if _fits(text, ends[middle], limit) else (low, middle - 1)
-    return f"{text[: ends[low]].rstrip()} {CUT_MARK}"
+    kept = ""
+    for places in (_sentence_ends, _word_ends, _character_ends):
+        kept = _longest(text, places(text), limit)
+        if count_tokens(kept) >= limit // 2:
+            break
+    return f"{kept.rstrip()} {CUT_MARK}"
 
 
-def _fits(text: str, end: int, limit: int) -> bool:
-    return count_tokens(text[:end]) <= limit
+def _longest(text: str, ends: Sequence[int], limit: int) -> str:
+    """The longest start of ``text`` up to one of ``ends`` that fits; empty when none does."""
+    fit = bisect_right(ends, limit, key=lambda end: count_tokens(text[:end]))
+    return text[: ends[fit - 1]] if fit else ""
+
+
+def _sentence_ends(text: str) -> list[int]:
+    return [m.end() for m in _SENTENCE_END.finditer(text)]
+
+
+def _word_ends(text: str) -> list[int]:
+    return [m.start() for m in re.finditer(r"\s+", text)]
+
+
+def _character_ends(text: str) -> list[int]:
+    """Every place between two characters as a reader sees them."""
+    flags = 0  # how many halves of flags stand right before the place
+    ends = []
+    for i in range(1, len(text)):
+        before, after = text[i - 1], text[i]
+        flags = flags + 1 if _is_flag_half(before) else 0
+        joined = before == _JOINER or unicodedata.combining(before) == _VIRAMA
+        if not (joined or _belongs_to_the_last(after) or (flags % 2 and _is_flag_half(after))):
+            ends.append(i)
+    return ends
+
+
+def _belongs_to_the_last(char: str) -> bool:
+    """Whether ``char`` is an accent, a vowel sign, a joiner, a skin tone or half a surrogate."""
+    return (
+        unicodedata.category(char) in {"Mn", "Mc", "Me", "Cs"}
+        or char == _JOINER
+        or "\U0001f3fb" <= char <= "\U0001f3ff"
+    )
+
+
+def _is_flag_half(char: str) -> bool:
+    return "\U0001f1e6" <= char <= "\U0001f1ff"

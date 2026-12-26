@@ -267,10 +267,15 @@ def new_for(context: RetrievedContext, layout: CacheFriendlyLayout) -> Retrieved
     return new.model_copy(update={"episodic": [c for c in new.episodic if c.id in kept]})
 
 
-def recalled_in(context: RetrievedContext, layout: CacheFriendlyLayout) -> RetrievedContext:
-    """``context`` with only the memories that the prompt holds, for their reinforcement."""
-    given = {c.id for c in new_for(context, layout).episodic}
-    given |= {i for o in layout.openings for i in o.ids}
+def recalled_in(
+    context: RetrievedContext, layout: CacheFriendlyLayout, prompt: Sequence[ConversationMessage]
+) -> RetrievedContext:
+    """``context`` with only the memories that ``prompt`` holds, for their reinforcement."""
+    record = Brought.read(brought_in(prompt)) or Brought(code=layout.nonce)
+    given = {
+        *record.episodic,
+        *(i for o in layout.openings if o.code in record.stands for i in o.ids),
+    }
     left_out = [c for c in context.episodic if c.id not in given]
     ids = {i for c in left_out for i in (c.id, *(c.member_ids or ()))}
     return context.model_copy(

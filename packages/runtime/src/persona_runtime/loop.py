@@ -1855,8 +1855,8 @@ class ConversationLoop:
                 self._turn_compaction_rounds = compaction_rounds
             if compacted:
                 cache_layout = cache_layout.model_copy(update={"new_memories": None})
-            reinforce_recalled(self._stores, persona_id, recalled_in(context, cache_layout))
 
+        to_reinforce = cache_layout is not None
         while True:
             prompt_messages = [
                 *self._builder.build(
@@ -1876,6 +1876,11 @@ class ConversationLoop:
                 *tool_messages,
             ]
             brought = brought_in(prompt_messages)
+            if cache_layout is not None and to_reinforce:  # once a turn
+                to_reinforce = False
+                reinforce_recalled(
+                    self._stores, persona_id, recalled_in(context, cache_layout, prompt_messages)
+                )
             outcome = _RoundOutcome()
             # Signal "the model is generating this round" so the chat surface can
             # show a working indicator during the gap BEFORE any text or tool

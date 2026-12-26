@@ -405,6 +405,28 @@ async def test_only_a_memory_that_is_in_the_prompt_gets_stronger() -> None:
         assert strong <= given
 
 
+@pytest.mark.asyncio
+async def test_what_the_final_prompt_holds_gets_stronger_when_the_blocks_had_to_go() -> None:
+    chat = _Chat()
+    for n in range(1, 4):
+        await chat.say(f"message {n}")
+    build = chat.loop._builder.build
+
+    def tight(*args: Any, **kwargs: Any) -> Any:
+        """No room for any standing block."""
+        layout = kwargs["cache_layout"].bare().model_copy(update={"new_memories": None})
+        return build(*args, **{**kwargs, "cache_layout": layout})
+
+    chat.loop._builder.build = tight
+    given = _given(await chat.say("message 4"))
+    assert len(given) == 8
+    strong = {
+        chat.stored()[i].text.splitlines()[0].removeprefix("USER: ")
+        for i in chat.episodic.reinforced[-1]
+    }
+    assert strong == set(given)
+
+
 def test_a_long_answer_is_cut_at_the_end_of_a_sentence_and_says_so() -> None:
     answer = " ".join(f"This is the sentence with number {i}." for i in range(200))
     short = short_memory(f"USER: What was it?\nASSISTANT: {answer}")
