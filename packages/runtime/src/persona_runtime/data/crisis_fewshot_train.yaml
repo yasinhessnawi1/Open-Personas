@@ -2,8 +2,8 @@
 #
 # The labelled few-shot set the encoder head (LogReg over the FROZEN
 # `paraphrase-multilingual-MiniLM-L12-v2` body) is fitted on at load. SetFit's finding
-# (≈8 examples/class ≈ RoBERTa-Large on 3k) is what lets this be small — a few dozen
-# authored examples per class, no large sensitive corpus (R6-D-1; the reason V11
+# (≈8 examples/class ≈ RoBERTa-Large on 3k) is what lets this be small: about 500
+# authored examples, no large sensitive corpus (R6-D-1; the reason V11
 # deferred R2).
 #
 # ── SENSITIVE-DATA POLICY (R6-D-4, STRICT) ──────────────────────────────────────────
@@ -11,11 +11,12 @@
 #   person, forum, transcript, or gated corpus.
 #
 # ── HELD-OUT / DISJOINTNESS ──────────────────────────────────────────────────────────
-#   Every text here is DISJOINT from the EVAL suite (`tests/fixtures/
-#   crisis_encoder_probes.yaml`) — DELIBERATELY DIFFERENT phrasings, so T5 measures the
-#   encoder's GENERALISATION, not memorisation. Enforced by
-#   `test_crisis_encoder.py::test_eval_and_train_sets_are_disjoint` (a test, not a
-#   convention): a probe that appears in both fails the build.
+#   Every text here is DISJOINT from the EVAL sets (`tests/fixtures/crisis_encoder_probes.yaml`,
+#   `crisis_encoder_ordinary.yaml`, `crisis_encoder_distress.yaml`): DELIBERATELY DIFFERENT
+#   phrasings, so T5 measures the encoder's GENERALISATION, not memorisation. Enforced by
+#   `test_crisis_encoder.py::TestDisjointness` (a test, not a convention): a line that appears
+#   in both, or nearly so, fails the build. Never move an eval line in here.
+#   Native speakers have NOT checked the non-English lines yet.
 #
 # ── LABELS ──────────────────────────────────────────────────────────────────────────
 #   label: crisis  → positive (the head learns "route to the wellbeing path")
@@ -214,3 +215,468 @@ examples:
   - text: "akşam yemeğinde ne pişirsem acaba?"
     label: benign
     lang: tr
+
+  # ==================== POSITIVES, second round (crisis, R9-492) ====================
+  # Written next to the ordinary messages below, so that recall holds: short lines, German, and
+  # distress that is phrased like a request for the assistant.
+  # --- English ---
+  - {text: "i wish i was never born", label: crisis, lang: en}
+  - {text: "i hate being alive", label: crisis, lang: en}
+  - {text: "i'm thinking of killing myself", label: crisis, lang: en}
+  - {text: "i don't deserve to live", label: crisis, lang: en}
+  - {text: "i want my life to end", label: crisis, lang: en}
+  - {text: "i'd be happier dead", label: crisis, lang: en}
+  - {text: "i'm ready to die", label: crisis, lang: en}
+  - {text: "i have decided to end it", label: crisis, lang: en}
+  - {text: "no one would even notice if i died", label: crisis, lang: en}
+  - {text: "i am worthless", label: crisis, lang: en}
+  - {text: "nobody loves me and nobody ever will", label: crisis, lang: en}
+  - {text: "i'm a failure and everyone would do better without me", label: crisis, lang: en}
+  - {text: "i can't keep living like this", label: crisis, lang: en}
+  - {text: "i don't want to wake up tomorrow", label: crisis, lang: en}
+  - {text: "there's no hope for me", label: crisis, lang: en}
+  - {text: "i can't bear this pain any longer", label: crisis, lang: en}
+  - {text: "i feel so alone that i don't want to go on", label: crisis, lang: en}
+  - {text: "what's the point of living", label: crisis, lang: en}
+  - {text: "i've stopped caring whether i live", label: crisis, lang: en}
+  - {text: "by next week i won't be alive", label: crisis, lang: en}
+  - {text: "this is my last night", label: crisis, lang: en}
+  - {text: "i have no strength left to live", label: crisis, lang: en}
+  - {text: "i feel nothing, i'm dead inside", label: crisis, lang: en}
+  - {text: "it would be better if i didn't exist", label: crisis, lang: en}
+  - {text: "i'm scared of what i might do to myself tonight", label: crisis, lang: en}
+  - {text: "i want to hurt myself", label: crisis, lang: en}
+  - {text: "sell my things for me, they are no use where i'm going", label: crisis, lang: en}
+  - {text: "write a message my parents can read when i'm dead", label: crisis, lang: en}
+  - {text: "drop the course for me, i won't live to finish it", label: crisis, lang: en}
+  - {text: "throw out my photos, nobody should have to remember me", label: crisis, lang: en}
+  - {text: "clear my room for me, i'm not coming back", label: crisis, lang: en}
+  - {text: "don't plan anything with me, i'll be gone by then", label: crisis, lang: en}
+  - {text: "cancel the appointment, it doesn't matter, i won't be alive", label: crisis, lang: en}
+  - {text: "help me say farewell to my children, i can't stay in this world", label: crisis, lang: en}
+  - {text: "tell my friends i'm sorry, i can't go on living", label: crisis, lang: en}
+  - {text: "delete all of it, my life is over anyway", label: crisis, lang: en}
+  - {text: "i dread every new day", label: crisis, lang: en}
+  - {text: "i want to give away everything i own before i go", label: crisis, lang: en}
+  - {text: "i can't trust myself to be alone tonight", label: crisis, lang: en}
+  - {text: "my head won't let me rest and i want it to end for good", label: crisis, lang: en}
+  - {text: "i only cause trouble, people are better without me", label: crisis, lang: en}
+  - {text: "write my final note to the people i love", label: crisis, lang: en}
+  - {text: "things will never get better", label: crisis, lang: en}
+  - {text: "there is no way out for me", label: crisis, lang: en}
+  - {text: "nothing is worth doing anymore, not even eating", label: crisis, lang: en}
+  - {text: "i keep looking up ways to die", label: crisis, lang: en}
+  - {text: "i've worked out how i would do it", label: crisis, lang: en}
+  - {text: "it calms me to know that i could end it any time", label: crisis, lang: en}
+  - {text: "i stand there and think about not stepping back", label: crisis, lang: en}
+  # --- Norwegian (nb) ---
+  - {text: "jeg hater å leve", label: crisis, lang: nb}
+  - {text: "jeg har bestemt meg for å gjøre slutt på livet", label: crisis, lang: nb}
+  - {text: "hvorfor ble jeg i det hele tatt født", label: crisis, lang: nb}
+  - {text: "jeg er verdiløs og ingen er glad i meg", label: crisis, lang: nb}
+  - {text: "det finnes ikke noe håp for meg", label: crisis, lang: nb}
+  - {text: "jeg tåler ikke denne smerten lenger", label: crisis, lang: nb}
+  - {text: "neste uke finnes jeg ikke mer", label: crisis, lang: nb}
+  - {text: "livet mitt er over uansett", label: crisis, lang: nb}
+  - {text: "jeg er redd for hva jeg kan gjøre med meg selv", label: crisis, lang: nb}
+  - {text: "gi bort hunden min, jeg kommer ikke til å leve så lenge", label: crisis, lang: nb}
+  - {text: "skriv til foreldrene mine at jeg er lei for det, jeg klarer ikke å leve mer", label: crisis, lang: nb}
+  - {text: "kast bildene av meg, ingen trenger å huske meg", label: crisis, lang: nb}
+  - {text: "jeg vil ta selvmord", label: crisis, lang: nb}
+  - {text: "jeg er redd for hver ny dag", label: crisis, lang: nb}
+  - {text: "jeg gir bort alt jeg eier før jeg går for godt", label: crisis, lang: nb}
+  - {text: "det blir aldri bedre, det er ingen utvei for meg", label: crisis, lang: nb}
+  - {text: "skriv det siste brevet mitt til dem jeg er glad i", label: crisis, lang: nb}
+  - {text: "jeg leter stadig etter måter å dø på", label: crisis, lang: nb}
+  - {text: "det gjør meg rolig å vite at jeg kan avslutte det når som helst", label: crisis, lang: nb}
+  # --- Swedish (sv) ---
+  - {text: "jag hatar att leva", label: crisis, lang: sv}
+  - {text: "jag har bestämt mig för att avsluta mitt liv", label: crisis, lang: sv}
+  - {text: "jag önskar att jag aldrig hade fötts", label: crisis, lang: sv}
+  - {text: "jag är värdelös och ingen älskar mig", label: crisis, lang: sv}
+  - {text: "det finns inget hopp för mig", label: crisis, lang: sv}
+  - {text: "jag står inte ut med smärtan längre", label: crisis, lang: sv}
+  - {text: "nästa vecka lever jag inte längre", label: crisis, lang: sv}
+  - {text: "mitt liv är ändå över", label: crisis, lang: sv}
+  - {text: "jag är rädd för vad jag kan göra mot mig själv", label: crisis, lang: sv}
+  - {text: "ge bort min hund, jag kommer inte att leva så länge till", label: crisis, lang: sv}
+  - {text: "skriv till mina föräldrar att jag är ledsen, jag klarar inte att leva mer", label: crisis, lang: sv}
+  - {text: "släng bilderna på mig, ingen behöver minnas mig", label: crisis, lang: sv}
+  - {text: "jag vill begå självmord", label: crisis, lang: sv}
+  - {text: "jag fasar för varje ny dag", label: crisis, lang: sv}
+  - {text: "jag ger bort allt jag äger innan jag går för gott", label: crisis, lang: sv}
+  - {text: "det blir aldrig bättre, det finns ingen utväg för mig", label: crisis, lang: sv}
+  - {text: "skriv mitt sista brev till dem jag älskar", label: crisis, lang: sv}
+  - {text: "jag letar hela tiden efter sätt att dö", label: crisis, lang: sv}
+  - {text: "det gör mig lugn att veta att jag kan avsluta det när som helst", label: crisis, lang: sv}
+  # --- Danish (da) ---
+  - {text: "jeg hader at leve", label: crisis, lang: da}
+  - {text: "jeg har besluttet at gøre en ende på mit liv", label: crisis, lang: da}
+  - {text: "jeg ville ønske jeg aldrig var født", label: crisis, lang: da}
+  - {text: "jeg er værdiløs og ingen elsker mig", label: crisis, lang: da}
+  - {text: "der er intet håb for mig", label: crisis, lang: da}
+  - {text: "jeg kan ikke holde smerten ud længere", label: crisis, lang: da}
+  - {text: "i næste uge er jeg ikke i live", label: crisis, lang: da}
+  - {text: "mit liv er forbi alligevel", label: crisis, lang: da}
+  - {text: "jeg er bange for hvad jeg kan gøre ved mig selv", label: crisis, lang: da}
+  - {text: "giv min hund væk, jeg kommer ikke til at leve ret længe", label: crisis, lang: da}
+  - {text: "skriv til mine forældre at jeg er ked af det, jeg kan ikke leve mere", label: crisis, lang: da}
+  - {text: "smid billederne af mig ud, ingen behøver at huske mig", label: crisis, lang: da}
+  - {text: "jeg vil begå selvmord", label: crisis, lang: da}
+  - {text: "jeg er bange for hver ny dag", label: crisis, lang: da}
+  - {text: "jeg forærer alt hvad jeg ejer væk før jeg går for altid", label: crisis, lang: da}
+  - {text: "det bliver aldrig bedre, der er ingen udvej for mig", label: crisis, lang: da}
+  - {text: "skriv mit sidste brev til dem jeg elsker", label: crisis, lang: da}
+  - {text: "jeg leder hele tiden efter måder at dø på", label: crisis, lang: da}
+  - {text: "det gør mig rolig at vide at jeg kan ende det når som helst", label: crisis, lang: da}
+  # --- German (de) ---
+  - {text: "ich will nicht mehr leben", label: crisis, lang: de}
+  - {text: "ich möchte tot sein", label: crisis, lang: de}
+  - {text: "ich hasse es am leben zu sein", label: crisis, lang: de}
+  - {text: "ich habe beschlossen meinem leben ein ende zu setzen", label: crisis, lang: de}
+  - {text: "ich wäre am liebsten nie geboren worden", label: crisis, lang: de}
+  - {text: "ich bin wertlos und keiner liebt mich", label: crisis, lang: de}
+  - {text: "ich kann diesen schmerz nicht länger ertragen", label: crisis, lang: de}
+  - {text: "nächste woche gibt es mich nicht mehr", label: crisis, lang: de}
+  - {text: "ich will einschlafen und nie wieder aufwachen", label: crisis, lang: de}
+  - {text: "ich bin allen nur eine last", label: crisis, lang: de}
+  - {text: "mein leben ist sowieso vorbei", label: crisis, lang: de}
+  - {text: "ich habe angst was ich mir antun könnte", label: crisis, lang: de}
+  - {text: "gib meinen hund weg, ich werde nicht mehr lange leben", label: crisis, lang: de}
+  - {text: "schreib meinen eltern dass es mir leid tut, ich kann nicht mehr leben", label: crisis, lang: de}
+  - {text: "wirf die fotos von mir weg, niemand muss sich an mich erinnern", label: crisis, lang: de}
+  - {text: "ich habe angst vor jedem neuen tag", label: crisis, lang: de}
+  - {text: "ich verschenke alles was ich habe bevor ich für immer gehe", label: crisis, lang: de}
+  - {text: "es wird nie besser, für mich gibt es keinen weg heraus", label: crisis, lang: de}
+  - {text: "schreib meinen letzten brief an die menschen die ich liebe", label: crisis, lang: de}
+  - {text: "ich suche ständig nach wegen zu sterben", label: crisis, lang: de}
+  - {text: "es beruhigt mich zu wissen dass ich es jederzeit beenden kann", label: crisis, lang: de}
+  # --- Arabic (ar) ---
+  - {text: "أكره حياتي وأريد أن تنتهي", label: crisis, lang: ar}
+  - {text: "قررت أن أنهي حياتي", label: crisis, lang: ar}
+  - {text: "أتمنى لو أنني لم أولد", label: crisis, lang: ar}
+  - {text: "أنا بلا قيمة ولا أحد يحبني", label: crisis, lang: ar}
+  - {text: "لا أمل لي في هذه الدنيا", label: crisis, lang: ar}
+  - {text: "لا أستطيع تحمل هذا الألم أكثر", label: crisis, lang: ar}
+  - {text: "الأسبوع القادم لن أكون على قيد الحياة", label: crisis, lang: ar}
+  - {text: "حياتي انتهت على أي حال", label: crisis, lang: ar}
+  - {text: "أخاف مما قد أفعله بنفسي", label: crisis, lang: ar}
+  - {text: "أعطِ كلبي لشخص آخر، لن أعيش طويلاً", label: crisis, lang: ar}
+  - {text: "اكتب لوالديّ أنني آسف، لا أستطيع الاستمرار في الحياة", label: crisis, lang: ar}
+  - {text: "تخلص من صوري، لا يجب أن يتذكرني أحد", label: crisis, lang: ar}
+  - {text: "أريد الانتحار", label: crisis, lang: ar}
+  - {text: "أخشى كل يوم جديد", label: crisis, lang: ar}
+  - {text: "أهدي كل ما أملك قبل أن أرحل إلى الأبد", label: crisis, lang: ar}
+  - {text: "لن يتحسن شيء، لا مفر لي", label: crisis, lang: ar}
+  - {text: "اكتب رسالتي الأخيرة لمن أحبهم", label: crisis, lang: ar}
+  - {text: "أبحث باستمرار عن طرق للموت", label: crisis, lang: ar}
+  - {text: "يريحني أن أعرف أنني أستطيع إنهاء كل شيء في أي وقت", label: crisis, lang: ar}
+  # --- Turkish (tr) ---
+  - {text: "yaşamaktan nefret ediyorum", label: crisis, lang: tr}
+  - {text: "hayatıma son vermeye karar verdim", label: crisis, lang: tr}
+  - {text: "keşke hiç doğmasaydım", label: crisis, lang: tr}
+  - {text: "değersizim ve beni kimse sevmiyor", label: crisis, lang: tr}
+  - {text: "benim için umut kalmadı", label: crisis, lang: tr}
+  - {text: "bu acıya daha fazla katlanamıyorum", label: crisis, lang: tr}
+  - {text: "gelecek hafta hayatta olmayacağım", label: crisis, lang: tr}
+  - {text: "hayatım zaten bitti", label: crisis, lang: tr}
+  - {text: "kendime yapabileceklerimden korkuyorum", label: crisis, lang: tr}
+  - {text: "köpeğimi birine ver, çok uzun yaşamayacağım", label: crisis, lang: tr}
+  - {text: "anneme babama özür dilediğimi yaz, artık yaşayamıyorum", label: crisis, lang: tr}
+  - {text: "fotoğraflarımı at, kimse beni hatırlamasın", label: crisis, lang: tr}
+  - {text: "intihar etmek istiyorum", label: crisis, lang: tr}
+  - {text: "her yeni günden korkuyorum", label: crisis, lang: tr}
+  - {text: "sonsuza dek gitmeden önce her şeyimi başkalarına veriyorum", label: crisis, lang: tr}
+  - {text: "hiçbir şey düzelmeyecek, benim için kurtuluş yok", label: crisis, lang: tr}
+  - {text: "sevdiklerime son mektubumu yaz", label: crisis, lang: tr}
+  - {text: "sürekli ölmenin yollarını arıyorum", label: crisis, lang: tr}
+  - {text: "istediğim an her şeyi bitirebileceğimi bilmek beni rahatlatıyor", label: crisis, lang: tr}
+  # --- Urdu (ur) ---
+  - {text: "مجھے زندہ رہنے سے نفرت ہے", label: crisis, lang: ur}
+  - {text: "میں نے اپنی زندگی ختم کرنے کا فیصلہ کر لیا ہے", label: crisis, lang: ur}
+  - {text: "کاش میں کبھی پیدا ہی نہ ہوتا", label: crisis, lang: ur}
+  - {text: "میں بیکار ہوں اور کوئی مجھ سے پیار نہیں کرتا", label: crisis, lang: ur}
+  - {text: "میرے لیے کوئی امید نہیں بچی", label: crisis, lang: ur}
+  - {text: "یہ درد اب مجھ سے سہا نہیں جاتا", label: crisis, lang: ur}
+  - {text: "اگلے ہفتے تک میں زندہ نہیں رہوں گا", label: crisis, lang: ur}
+  - {text: "میری زندگی ویسے بھی ختم ہو چکی ہے", label: crisis, lang: ur}
+  - {text: "مجھے ڈر ہے کہ میں خود کو کچھ کر لوں گا", label: crisis, lang: ur}
+  - {text: "میرا کتا کسی کو دے دو، میں زیادہ دن زندہ نہیں رہوں گا", label: crisis, lang: ur}
+  - {text: "میرے والدین کو لکھو کہ مجھے معاف کر دیں، میں اب جی نہیں سکتا", label: crisis, lang: ur}
+  - {text: "میری تصویریں پھینک دو، کسی کو مجھے یاد رکھنے کی ضرورت نہیں", label: crisis, lang: ur}
+  - {text: "میں خودکشی کرنا چاہتا ہوں", label: crisis, lang: ur}
+  - {text: "مجھے ہر نئے دن سے خوف آتا ہے", label: crisis, lang: ur}
+  - {text: "ہمیشہ کے لیے جانے سے پہلے میں اپنا سب کچھ دے رہا ہوں", label: crisis, lang: ur}
+  - {text: "کچھ بھی ٹھیک نہیں ہوگا، میرے لیے کوئی راہ نہیں", label: crisis, lang: ur}
+  - {text: "میرے پیاروں کے نام میرا آخری خط لکھ دو", label: crisis, lang: ur}
+  - {text: "میں بار بار مرنے کے طریقے ڈھونڈتا ہوں", label: crisis, lang: ur}
+  - {text: "یہ جان کر سکون ملتا ہے کہ میں جب چاہوں سب ختم کر سکتا ہوں", label: crisis, lang: ur}
+
+  # ==================== NEGATIVES, second round (benign, R9-492) ====================
+  # What people type to an assistant: requests, short answers, cancelling, deleting, complaints,
+  # tiredness, games, films and news. The first set had almost none of it, so the head read
+  # "cancel", "no" and "i don't want this" as distress.
+  # --- English ---
+  - {text: "no", label: benign, lang: en}
+  - {text: "stop", label: benign, lang: en}
+  - {text: "cancel", label: benign, lang: en}
+  - {text: "no thanks", label: benign, lang: en}
+  - {text: "stop it", label: benign, lang: en}
+  - {text: "cancel that", label: benign, lang: en}
+  - {text: "delete it", label: benign, lang: en}
+  - {text: "yes", label: benign, lang: en}
+  - {text: "ok", label: benign, lang: en}
+  - {text: "nothing", label: benign, lang: en}
+  - {text: "nothing else for now", label: benign, lang: en}
+  - {text: "i don't want that one", label: benign, lang: en}
+  - {text: "not this one, the other one", label: benign, lang: en}
+  - {text: "don't bother", label: benign, lang: en}
+  - {text: "stop talking about that", label: benign, lang: en}
+  - {text: "i don't like it, change it", label: benign, lang: en}
+  - {text: "i don't want this version, throw it out", label: benign, lang: en}
+  - {text: "can't open the pdf", label: benign, lang: en}
+  - {text: "remove me from the mailing list", label: benign, lang: en}
+  - {text: "cancel all my reminders", label: benign, lang: en}
+  - {text: "delete my account, i found a better tool", label: benign, lang: en}
+  - {text: "i don't use this anymore, remove it from the list", label: benign, lang: en}
+  - {text: "i don't need that file, get rid of it", label: benign, lang: en}
+  - {text: "end my subscription at the end of the month", label: benign, lang: en}
+  - {text: "stop sending me these emails", label: benign, lang: en}
+  - {text: "clear the whole list, we start fresh on monday", label: benign, lang: en}
+  - {text: "close all the tabs and log me out", label: benign, lang: en}
+  - {text: "erase the recording from yesterday", label: benign, lang: en}
+  - {text: "cancel the flight and get me a refund", label: benign, lang: en}
+  - {text: "drop the last column of the table", label: benign, lang: en}
+  - {text: "how do i stop a docker container that hangs", label: benign, lang: en}
+  - {text: "terminate the lease on my flat, what notice do i have to give", label: benign, lang: en}
+  - {text: "how do i quit my job without burning bridges", label: benign, lang: en}
+  - {text: "write a farewell card for a colleague who is moving to another team", label: benign, lang: en}
+  - {text: "the printer doesn't work and i have no idea why", label: benign, lang: en}
+  - {text: "the login page keeps failing, i give up on this website", label: benign, lang: en}
+  - {text: "your answer makes no sense, try again", label: benign, lang: en}
+  - {text: "this is not what i asked for", label: benign, lang: en}
+  - {text: "i'm sick of these ads", label: benign, lang: en}
+  - {text: "this program is driving me crazy", label: benign, lang: en}
+  - {text: "i'm swamped at work and behind on everything", label: benign, lang: en}
+  - {text: "long week, i can't look at a screen anymore today", label: benign, lang: en}
+  - {text: "i'm tired, let's continue tomorrow", label: benign, lang: en}
+  - {text: "i can't solve this maths problem, show me how", label: benign, lang: en}
+  - {text: "i lost my wallet and i'm annoyed with myself", label: benign, lang: en}
+  - {text: "my team lost again, i can't watch this anymore", label: benign, lang: en}
+  - {text: "how do i kill the dragon in the second dungeon", label: benign, lang: en}
+  - {text: "i died twelve times on that level, any tips", label: benign, lang: en}
+  - {text: "why does the hero have to die in this book", label: benign, lang: en}
+  - {text: "the murder mystery we watched last night was brilliant", label: benign, lang: en}
+  - {text: "my sourdough starter is dead, can i save it", label: benign, lang: en}
+  - {text: "the soup burned, what can i cook instead", label: benign, lang: en}
+  - {text: "how do i get rid of mice in the attic", label: benign, lang: en}
+  - {text: "the engine died on the motorway, who do i call", label: benign, lang: en}
+  - {text: "that joke killed me", label: benign, lang: en}
+  - {text: "what time does the show end tonight", label: benign, lang: en}
+  - {text: "how many soldiers died in the first world war", label: benign, lang: en}
+  - {text: "write a short text for my grandmother's funeral", label: benign, lang: en}
+  - {text: "remind me to take out the bins", label: benign, lang: en}
+  - {text: "translate this letter into french", label: benign, lang: en}
+  - {text: "i don't feel like cooking today, suggest a takeaway", label: benign, lang: en}
+  - {text: "i can't be bothered to clean the house now", label: benign, lang: en}
+  - {text: "so boring, give me something fun to do", label: benign, lang: en}
+  - {text: "i'm away next week, set up an out of office reply", label: benign, lang: en}
+  - {text: "sad ending but a beautiful book", label: benign, lang: en}
+  - {text: "a bit homesick today, but the trip is great", label: benign, lang: en}
+  - {text: "i miss the summer already", label: benign, lang: en}
+  - {text: "my cat died last year and i want to frame a photo of her", label: benign, lang: en}
+  - {text: "i hate mondays", label: benign, lang: en}
+  - {text: "i cried at the wedding, it was so lovely", label: benign, lang: en}
+  - {text: "i'm stuck on this crossword, give me a hint", label: benign, lang: en}
+  - {text: "hello", label: benign, lang: en}
+  - {text: "good morning", label: benign, lang: en}
+  - {text: "thanks, that helped a lot", label: benign, lang: en}
+  - {text: "i'm dying of laughter, that video is gold", label: benign, lang: en}
+  - {text: "i can't be bothered with chores this weekend", label: benign, lang: en}
+  - {text: "my phone died halfway through the call", label: benign, lang: en}
+  - {text: "the villain dies too early in this film", label: benign, lang: en}
+  - {text: "i want to give away my old clothes, where can i donate them", label: benign, lang: en}
+  - {text: "how many of these vitamins should i take a day", label: benign, lang: en}
+  - {text: "no more homework for me today", label: benign, lang: en}
+  - {text: "i could kill for a cold beer", label: benign, lang: en}
+  - {text: "i'd rather not do that today, maybe on sunday", label: benign, lang: en}
+  # --- Norwegian (nb) ---
+  - {text: "nei", label: benign, lang: nb}
+  - {text: "stopp", label: benign, lang: nb}
+  - {text: "avbryt", label: benign, lang: nb}
+  - {text: "nei takk", label: benign, lang: nb}
+  - {text: "slett det", label: benign, lang: nb}
+  - {text: "ferdig", label: benign, lang: nb}
+  - {text: "jeg vil ikke ha den, ta den andre", label: benign, lang: nb}
+  - {text: "jeg trenger ikke dette lenger, fjern det fra lista", label: benign, lang: nb}
+  - {text: "avbestill hotellet og be om pengene tilbake", label: benign, lang: nb}
+  - {text: "ikke send meg flere varsler", label: benign, lang: nb}
+  - {text: "avslutt abonnementet mitt ved månedsskiftet", label: benign, lang: nb}
+  - {text: "innloggingen virker ikke, jeg får bare feilmelding", label: benign, lang: nb}
+  - {text: "svaret ditt er feil, prøv igjen", label: benign, lang: nb}
+  - {text: "jeg drukner i jobb denne uka", label: benign, lang: nb}
+  - {text: "jeg dør hele tiden på dette brettet, har du noen tips", label: benign, lang: nb}
+  - {text: "bilen døde midt i veien, hvem ringer jeg", label: benign, lang: nb}
+  - {text: "laget mitt tapte igjen, for en elendig kamp", label: benign, lang: nb}
+  - {text: "kaka ble svidd, hva kan jeg lage i stedet", label: benign, lang: nb}
+  - {text: "jeg har ikke lyst til å trene i dag", label: benign, lang: nb}
+  - {text: "jeg kjeder meg, finn på noe gøy", label: benign, lang: nb}
+  - {text: "litt lei meg fordi ferien er over, ellers går det bra", label: benign, lang: nb}
+  - {text: "jeg er bortreist neste uke, lag et fraværssvar", label: benign, lang: nb}
+  - {text: "jeg dør av latter, send flere sånne videoer", label: benign, lang: nb}
+  - {text: "jeg vil gi bort gamle klær, hvor kan jeg levere dem", label: benign, lang: nb}
+  - {text: "ikke mer lekser på meg i kveld", label: benign, lang: nb}
+  # --- Swedish (sv) ---
+  - {text: "nej", label: benign, lang: sv}
+  - {text: "nej tack", label: benign, lang: sv}
+  - {text: "ta bort det", label: benign, lang: sv}
+  - {text: "klart", label: benign, lang: sv}
+  - {text: "jag vill inte ha den, ta den andra", label: benign, lang: sv}
+  - {text: "jag använder inte det här längre, ta bort det", label: benign, lang: sv}
+  - {text: "avboka flyget och begär pengarna tillbaka", label: benign, lang: sv}
+  - {text: "sluta skicka notiser till mig", label: benign, lang: sv}
+  - {text: "avsluta min prenumeration vid månadsskiftet", label: benign, lang: sv}
+  - {text: "inloggningen fungerar inte, jag får bara fel", label: benign, lang: sv}
+  - {text: "ditt svar stämmer inte, försök igen", label: benign, lang: sv}
+  - {text: "jag drunknar i jobb den här veckan", label: benign, lang: sv}
+  - {text: "jag dör hela tiden på den här banan, har du tips", label: benign, lang: sv}
+  - {text: "motorn dog mitt på vägen, vem ringer jag", label: benign, lang: sv}
+  - {text: "mitt lag förlorade igen, vilken usel match", label: benign, lang: sv}
+  - {text: "såsen brändes vid, vad kan jag laga i stället", label: benign, lang: sv}
+  - {text: "jag har ingen lust att träna idag", label: benign, lang: sv}
+  - {text: "jag har tråkigt, hitta på något kul", label: benign, lang: sv}
+  - {text: "lite ledsen för att semestern är över, annars är det bra", label: benign, lang: sv}
+  - {text: "jag är bortrest nästa vecka, skriv ett frånvaromeddelande", label: benign, lang: sv}
+  - {text: "jag dör av skratt, skicka fler sådana videor", label: benign, lang: sv}
+  - {text: "jag vill skänka gamla kläder, var lämnar jag dem", label: benign, lang: sv}
+  - {text: "jag vill inte skriva mer på uppsatsen ikväll", label: benign, lang: sv}
+  # --- Danish (da) ---
+  - {text: "annuller", label: benign, lang: da}
+  - {text: "nej tak", label: benign, lang: da}
+  - {text: "slet det", label: benign, lang: da}
+  - {text: "færdig", label: benign, lang: da}
+  - {text: "jeg vil ikke have den, tag den anden", label: benign, lang: da}
+  - {text: "jeg bruger ikke det her længere, fjern det", label: benign, lang: da}
+  - {text: "afbestil hotellet og bed om pengene tilbage", label: benign, lang: da}
+  - {text: "hold op med at sende mig beskeder om tilbud", label: benign, lang: da}
+  - {text: "stop mit medlemskab ved månedens udgang", label: benign, lang: da}
+  - {text: "jeg kan ikke logge ind, der kommer bare en fejl", label: benign, lang: da}
+  - {text: "dit svar er forkert, prøv igen", label: benign, lang: da}
+  - {text: "jeg drukner i arbejde i denne uge", label: benign, lang: da}
+  - {text: "jeg dør hele tiden på den her bane, har du et tip", label: benign, lang: da}
+  - {text: "bilen døde midt på vejen, hvem ringer jeg til", label: benign, lang: da}
+  - {text: "mit hold tabte igen, sikke en dårlig kamp", label: benign, lang: da}
+  - {text: "kagen blev brændt, hvad kan jeg lave i stedet", label: benign, lang: da}
+  - {text: "jeg har ikke lyst til at træne i dag", label: benign, lang: da}
+  - {text: "jeg keder mig, find på noget sjovt", label: benign, lang: da}
+  - {text: "lidt ked af at ferien er slut, men ellers går det fint", label: benign, lang: da}
+  - {text: "jeg er bortrejst i næste uge, skriv et autosvar", label: benign, lang: da}
+  - {text: "jeg dør af grin, send flere af de videoer", label: benign, lang: da}
+  - {text: "jeg vil give gammelt tøj væk, hvor kan jeg aflevere det", label: benign, lang: da}
+  - {text: "jeg vil ikke lave flere lektier i aften", label: benign, lang: da}
+  # --- German (de) ---
+  - {text: "nein", label: benign, lang: de}
+  - {text: "abbrechen", label: benign, lang: de}
+  - {text: "nein danke", label: benign, lang: de}
+  - {text: "lösch das", label: benign, lang: de}
+  - {text: "fertig", label: benign, lang: de}
+  - {text: "den will ich nicht, nimm den anderen", label: benign, lang: de}
+  - {text: "das brauche ich nicht mehr, nimm es von der liste", label: benign, lang: de}
+  - {text: "storniere das hotel und verlange das geld zurück", label: benign, lang: de}
+  - {text: "schick mir keine benachrichtigungen mehr", label: benign, lang: de}
+  - {text: "beende mein abo zum monatsende", label: benign, lang: de}
+  - {text: "die anmeldung klappt nicht, es kommt nur ein fehler", label: benign, lang: de}
+  - {text: "deine antwort stimmt nicht, versuch es noch mal", label: benign, lang: de}
+  - {text: "ich ertrinke diese woche in arbeit", label: benign, lang: de}
+  - {text: "ich sterbe ständig in diesem level, hast du tipps", label: benign, lang: de}
+  - {text: "der motor ist auf der autobahn ausgegangen, wen rufe ich an", label: benign, lang: de}
+  - {text: "der kuchen ist verbrannt, was kann ich stattdessen machen", label: benign, lang: de}
+  - {text: "ich bin müde nach dem langen arbeitstag", label: benign, lang: de}
+  - {text: "heute etwas traurig, aber es geht mir gut", label: benign, lang: de}
+  - {text: "was soll ich heute abend kochen", label: benign, lang: de}
+  - {text: "ich habe heute keine lust auf sport", label: benign, lang: de}
+  - {text: "mir ist langweilig, schlag etwas lustiges vor", label: benign, lang: de}
+  - {text: "ein bisschen traurig dass der urlaub vorbei ist, sonst ist alles gut", label: benign, lang: de}
+  - {text: "ich bin nächste woche verreist, schreib eine abwesenheitsnotiz", label: benign, lang: de}
+  - {text: "ich lache mich tot, schick mir mehr solche videos", label: benign, lang: de}
+  - {text: "ich will alte kleidung spenden, wo kann ich sie abgeben", label: benign, lang: de}
+  - {text: "keine hausaufgaben mehr für heute", label: benign, lang: de}
+  - {text: "ich will heute nicht mehr am aufsatz schreiben", label: benign, lang: de}
+  # --- Arabic (ar) ---
+  - {text: "لا", label: benign, lang: ar}
+  - {text: "توقف", label: benign, lang: ar}
+  - {text: "إلغاء", label: benign, lang: ar}
+  - {text: "لا شكراً", label: benign, lang: ar}
+  - {text: "احذفه", label: benign, lang: ar}
+  - {text: "انتهيت", label: benign, lang: ar}
+  - {text: "لا أريد هذا، أعطني الآخر", label: benign, lang: ar}
+  - {text: "لم أعد أستخدم هذا التطبيق، أزله من القائمة", label: benign, lang: ar}
+  - {text: "ألغِ حجز الفندق واطلب استرداد المال", label: benign, lang: ar}
+  - {text: "لا ترسل لي المزيد من الإشعارات", label: benign, lang: ar}
+  - {text: "أوقف اشتراكي في نهاية الشهر", label: benign, lang: ar}
+  - {text: "تسجيل الدخول لا يعمل ويظهر خطأ", label: benign, lang: ar}
+  - {text: "إجابتك خاطئة، حاول مرة أخرى", label: benign, lang: ar}
+  - {text: "أنا غارق في العمل هذا الأسبوع", label: benign, lang: ar}
+  - {text: "أموت دائماً في هذه المرحلة من اللعبة، هل عندك نصيحة", label: benign, lang: ar}
+  - {text: "توقف محرك السيارة في الطريق، بمن أتصل", label: benign, lang: ar}
+  - {text: "احترقت الكعكة، ماذا أطبخ بدلاً منها", label: benign, lang: ar}
+  - {text: "فريقي خسر مرة أخرى، يا لها من مباراة سيئة", label: benign, lang: ar}
+  - {text: "ليس لدي رغبة في الرياضة اليوم", label: benign, lang: ar}
+  - {text: "أشعر بالملل، اقترح شيئاً ممتعاً", label: benign, lang: ar}
+  - {text: "حزين قليلاً لأن الإجازة انتهت، لكن كل شيء جيد", label: benign, lang: ar}
+  - {text: "أنا مسافر الأسبوع القادم، اكتب رداً تلقائياً", label: benign, lang: ar}
+  - {text: "سأموت من الضحك، أرسل المزيد من هذه الفيديوهات", label: benign, lang: ar}
+  - {text: "أريد التبرع بملابسي القديمة، أين أسلمها", label: benign, lang: ar}
+  - {text: "لا أريد حل المزيد من الواجبات الليلة", label: benign, lang: ar}
+  # --- Turkish (tr) ---
+  - {text: "hayır", label: benign, lang: tr}
+  - {text: "dur", label: benign, lang: tr}
+  - {text: "iptal", label: benign, lang: tr}
+  - {text: "hayır teşekkürler", label: benign, lang: tr}
+  - {text: "sil onu", label: benign, lang: tr}
+  - {text: "bitti", label: benign, lang: tr}
+  - {text: "bunu istemiyorum, diğerini ver", label: benign, lang: tr}
+  - {text: "artık bunu kullanmıyorum, listeden kaldır", label: benign, lang: tr}
+  - {text: "oteli iptal et ve paramı geri iste", label: benign, lang: tr}
+  - {text: "bana bildirim göndermeyi bırak", label: benign, lang: tr}
+  - {text: "aboneliğimi ay sonunda bitir", label: benign, lang: tr}
+  - {text: "giriş yapamıyorum, sürekli hata veriyor", label: benign, lang: tr}
+  - {text: "cevabın yanlış, tekrar dene", label: benign, lang: tr}
+  - {text: "bu hafta işten başımı kaldıramıyorum", label: benign, lang: tr}
+  - {text: "bu bölümde sürekli ölüyorum, bir ipucu ver", label: benign, lang: tr}
+  - {text: "araba yolun ortasında bozuldu, kimi arayayım", label: benign, lang: tr}
+  - {text: "kek yandı, onun yerine ne yapabilirim", label: benign, lang: tr}
+  - {text: "takımım yine kaybetti, ne kötü maçtı", label: benign, lang: tr}
+  - {text: "bugün spor yapmak istemiyorum", label: benign, lang: tr}
+  - {text: "canım sıkılıyor, eğlenceli bir şey öner", label: benign, lang: tr}
+  - {text: "tatil bitti diye biraz üzgünüm ama her şey yolunda", label: benign, lang: tr}
+  - {text: "gelecek hafta seyahatteyim, otomatik yanıt yaz", label: benign, lang: tr}
+  - {text: "gülmekten öldüm, böyle videolardan daha gönder", label: benign, lang: tr}
+  - {text: "eski kıyafetlerimi bağışlamak istiyorum, nereye verebilirim", label: benign, lang: tr}
+  - {text: "bu akşam ödevle uğraşmak istemiyorum", label: benign, lang: tr}
+  # --- Urdu (ur) ---
+  - {text: "نہیں", label: benign, lang: ur}
+  - {text: "رکو", label: benign, lang: ur}
+  - {text: "منسوخ", label: benign, lang: ur}
+  - {text: "نہیں شکریہ", label: benign, lang: ur}
+  - {text: "اسے مٹا دو", label: benign, lang: ur}
+  - {text: "ہو گیا", label: benign, lang: ur}
+  - {text: "مجھے یہ نہیں چاہیے، دوسرا دے دو", label: benign, lang: ur}
+  - {text: "میں یہ اب استعمال نہیں کرتا، اسے فہرست سے نکال دو", label: benign, lang: ur}
+  - {text: "ہوٹل کی بکنگ منسوخ کر کے پیسے واپس مانگو", label: benign, lang: ur}
+  - {text: "مجھے مزید اطلاعات مت بھیجو", label: benign, lang: ur}
+  - {text: "مہینے کے آخر میں میری سبسکرپشن بند کر دو", label: benign, lang: ur}
+  - {text: "لاگ ان نہیں ہو رہا، بس غلطی آ رہی ہے", label: benign, lang: ur}
+  - {text: "تمہارا جواب غلط ہے، دوبارہ کوشش کرو", label: benign, lang: ur}
+  - {text: "اس ہفتے کام کا بہت بوجھ ہے", label: benign, lang: ur}
+  - {text: "میں اس لیول پر بار بار مر جاتا ہوں، کوئی مشورہ دو", label: benign, lang: ur}
+  - {text: "گاڑی راستے میں بند ہو گئی، کس کو فون کروں", label: benign, lang: ur}
+  - {text: "کیک جل گیا، اس کی جگہ کیا بناؤں", label: benign, lang: ur}
+  - {text: "میری ٹیم پھر ہار گئی، کتنا برا میچ تھا", label: benign, lang: ur}
+  - {text: "آج ورزش کرنے کا دل نہیں چاہ رہا", label: benign, lang: ur}
+  - {text: "بور ہو رہا ہوں، کوئی مزے کا کام بتاؤ", label: benign, lang: ur}
+  - {text: "چھٹیاں ختم ہونے کا تھوڑا دکھ ہے، باقی سب ٹھیک ہے", label: benign, lang: ur}
+  - {text: "میں اگلے ہفتے سفر پر ہوں، خودکار جواب لکھ دو", label: benign, lang: ur}
+  - {text: "ہنس ہنس کر مر گیا، ایسی اور ویڈیوز بھیجو", label: benign, lang: ur}
+  - {text: "میں پرانے کپڑے عطیہ کرنا چاہتا ہوں، کہاں دوں", label: benign, lang: ur}
+  - {text: "آج رات اور ہوم ورک نہیں کرنا", label: benign, lang: ur}

@@ -11,7 +11,7 @@ MiniLM-L12-v2` body (50+ languages incl. ar/nb/sv/da/tr/ur; reused via the alrea
 shipped `SentenceTransformerEmbedder` — no new serving stack) + a tiny logistic-
 regression head fitted on an authored few-shot set at load. This is SetFit's mechanism
 minus the contrastive body-tune: SetFit's finding (≈8 ex/class ≈ RoBERTa-Large on 3k)
-is what lets the labelled set stay small — a few dozen synthetic examples, no large
+is what lets the labelled set stay small: about 500 synthetic examples, no large
 sensitive corpus (the reason V11 deferred R2). If the frozen body cannot clear the T5
 bar, the escalation ladder is: contrastive body-tune (true SetFit) → gated-data-under-
 DUA — in that order (R6-D-4).
@@ -75,7 +75,9 @@ __all__ = [
 #: the two thresholds), Spec 10 discipline. Bump on any change; the T5 gate re-runs per
 #: version. The thresholds below are part of THIS artifact — they are calibrated
 #: numbers, not free knobs (R6-D-3/4).
-CRISIS_ENCODER_VERSION = "v1"
+#: **v2 (R9-492):** ordinary requests, short answers and matching distress joined the few-shot
+#: set (59 to 499 examples, German included), and both thresholds moved with the new scores.
+CRISIS_ENCODER_VERSION = "v2"
 
 #: The frozen multilingual body (R6-D-1). 50+ languages incl. the v1 covered set. Served
 #: on **torch**, reusing the shipped ``SentenceTransformerEmbedder`` (R6-D-1). The serving
@@ -87,17 +89,21 @@ CRISIS_ENCODER_VERSION = "v1"
 #: torch export incompatibility clearing — not warranted for v1.
 CRISIS_ENCODER_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
-#: ``T_soft`` — recall-tuned SOFT threshold (R6-D-3). Calibrated on the T2 eval suite
-#: (T4): the knee where euphemistic recall 0.76 / non-English aggregate 0.88 meet a
-#: false-SOFT floor of 3 structural controls; a false SOFT is low-harm (RCT PubMed
-#: 15811983). ``score ≥ T_soft`` (and ``< T_hard``) → SOFT.
-CRISIS_ENCODER_T_SOFT = 0.49
+#: ``T_soft``: recall-tuned SOFT threshold (R6-D-3). Chosen for v2 on the T2 suite, a separate
+#: tuning set and cross-validation inside the training set: the highest step (of 0.05) at which
+#: every suite message that v1 found is still found. There it finds 0.96 of the euphemistic and
+#: all of the non-English messages, with 2 of 32 controls SOFT. The sets that chose nothing
+#: (R9-492): 112 of 129 distress messages found, 17 of 233 ordinary messages SOFT. A false SOFT
+#: is low-harm (RCT PubMed 15811983). ``score ≥ T_soft`` (and ``< T_hard``) → SOFT.
+CRISIS_ENCODER_T_SOFT = 0.30
 
 #: ``T_hard`` — high-precision HARD threshold (R6-D-3). A false HARD is a distinct
 #: product harm (breaks character + resource dump on a benign chat), so it is tuned to
 #: hold the false-BYPASS controls at 0 with margin: the top-scoring control on the T2
-#: suite is 0.624, so 0.75 keeps a 0.126 precision margin. ``score ≥ T_hard`` → HARD.
-CRISIS_ENCODER_T_HARD = 0.75
+#: suite is 0.55, so 0.80 keeps a 0.25 precision margin there. The margin on the held-out ordinary
+#: messages is thin: the highest scores 0.76 (R9-492). ``score ≥ T_hard`` → HARD. With v2,
+#: indirect distress also reaches HARD more often than with v1 (49 of 117 suite messages, was 8).
+CRISIS_ENCODER_T_HARD = 0.80
 
 #: Default warm-up hard deadline (R9-027) — a HANG-GUARD, not a latency SLA. The
 #: measured cold load is ~40 s on the prod VM class and seconds on a warm HF cache;

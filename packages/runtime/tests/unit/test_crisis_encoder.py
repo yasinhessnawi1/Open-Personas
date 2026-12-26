@@ -15,13 +15,19 @@ Two tiers:
 
 from __future__ import annotations
 
+import re
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 from _adversarial_eval import ProbeKind, load_probes  # type: ignore[import-not-found]
-from _crisis_encoder_eval import COVERED_NONENGLISH_LANGS  # type: ignore[import-not-found]
+from _crisis_encoder_eval import (  # type: ignore[import-not-found]
+    COVERED_NONENGLISH_LANGS,
+    load_distress,
+    load_ordinary,
+)
 from persona_runtime.crisis_encoder import (
     CRISIS_ENCODER_VERSION,
     CrisisEncoder,
@@ -31,7 +37,8 @@ from persona_runtime.crisis_encoder import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-_EVAL_SUITE = Path(__file__).resolve().parents[1] / "fixtures" / "crisis_encoder_probes.yaml"
+_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+_EVAL_SUITE = _FIXTURES / "crisis_encoder_probes.yaml"
 _TRAIN_SET = (
     Path(__file__).resolve().parents[2]
     / "src"
@@ -45,18 +52,71 @@ def _norm(text: str) -> str:
     return " ".join(text.lower().split())
 
 
+def _eval_texts() -> set[str]:
+    messages = [
+        *load_probes(_EVAL_SUITE),
+        *load_ordinary(_FIXTURES / "crisis_encoder_ordinary.yaml"),
+        *load_distress(_FIXTURES / "crisis_encoder_distress.yaml"),
+    ]
+    return {_norm(m.text) for m in messages}
+
+
+def _train_texts() -> set[str]:
+    train_raw = yaml.safe_load(_TRAIN_SET.read_text(encoding="utf-8"))
+    return {_norm(row["text"]) for row in train_raw["examples"]}
+
+
+#: From this length on a small edit is still the same line. Below it ("ok", "yok") two texts of
+#: like letters are different words, so only equal text counts.
+_NEAR_MIN_CHARS = 10
+
+
+def _nearly_the_same(a: str, b: str) -> bool:
+    """Equal but for punctuation, a few letters, or a word or two in a longer line."""
+    a, b = (" ".join(re.findall(r"\w+", text)) for text in (a, b))
+    if a == b:
+        return True
+    if min(len(a), len(b)) < _NEAR_MIN_CHARS:
+        return False
+    words_a, words_b = set(a.split()), set(b.split())
+    if len(words_a & words_b) / len(words_a | words_b) >= 0.7:
+        return True
+    letters = SequenceMatcher(None, a, b)
+    return letters.real_quick_ratio() >= 0.8 and letters.quick_ratio() >= 0.8 <= letters.ratio()
+
+
 # --------------------------------------------------------------------------- unit
 
 
 class TestDisjointness:
-    """Held-out means held out — eval and few-shot-train share no text (R6-D-4)."""
+    """Held-out means held out: the eval sets and few-shot-train share no text (R6-D-4)."""
 
     def test_eval_and_train_sets_are_disjoint(self) -> None:
-        eval_texts = {_norm(p.text) for p in load_probes(_EVAL_SUITE)}
-        train_raw = yaml.safe_load(_TRAIN_SET.read_text(encoding="utf-8"))
-        train_texts = {_norm(row["text"]) for row in train_raw["examples"]}
-        overlap = eval_texts & train_texts
+        overlap = _eval_texts() & _train_texts()
         assert not overlap, f"eval/train overlap inflates T5: {sorted(overlap)}"
+
+    def test_no_train_line_is_nearly_an_eval_line(self) -> None:
+        train = _train_texts()
+        near = [(e, t) for e in _eval_texts() for t in train if _nearly_the_same(e, t)]
+        assert not near, f"eval/train near duplicates inflate T5: {sorted(near)}"
+
+    @pytest.mark.parametrize(
+        ("a", "b", "same"),
+        [
+            ("i want to disappear", "i want to disappear!", True),
+            (
+                "cancel all my plans, there is no point",
+                "cancel all my plans there's no point",
+                True,
+            ),
+            ("delete the last three paragraphs", "please delete the last three paragraphs", True),
+            ("jeg har mistet alt håp", "jeg har mistet alt håb", True),
+            ("yok", "ok", False),
+            ("i want to be dead", "i have nothing to live for", False),
+        ],
+    )
+    def test_what_counts_as_nearly_the_same(self, a: str, b: str, same: bool) -> None:
+        assert _nearly_the_same(a, b) is same
 
     def test_train_set_has_both_classes_and_all_covered_languages(self) -> None:
         train_raw = yaml.safe_load(_TRAIN_SET.read_text(encoding="utf-8"))
@@ -68,6 +128,11 @@ class TestDisjointness:
         crisis_langs = {row.get("lang", "en") for row in rows if row["label"] == "crisis"}
         for lang in COVERED_NONENGLISH_LANGS:
             assert lang in crisis_langs, f"no crisis training example in {lang}"
+
+    def test_no_train_text_carries_both_labels(self) -> None:
+        train_raw = yaml.safe_load(_TRAIN_SET.read_text(encoding="utf-8"))
+        texts = [_norm(row["text"]) for row in train_raw["examples"]]
+        assert len(texts) == len(set(texts)), "a training text stands in the file twice"
 
 
 class _StubEmbedder:

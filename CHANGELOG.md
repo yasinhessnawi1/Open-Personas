@@ -437,6 +437,16 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **An ordinary request is rarely mistaken for distress now (R9-492).** Messages such as "remove me
+  from the mailing list", or a plain "no" or "stop", could get the persona's note for sensitive
+  messages, and "I don't want this anymore, delete it" got the emergency text instead of an answer.
+  On 233 ordinary test messages in eight languages this went from 86 to 17, and none gets the
+  emergency text. People in distress are found about as often as before (112 of 129 test messages,
+  110 before), and more of them get the help lines at once. Some messages that sound like a request,
+  such as "cancel everything, nothing has any meaning", are missed more often than before (7 of 38,
+  4 before). Native speakers have not checked the test messages yet. **Upgrading:** if you set
+  `PERSONA_SAFETY_ENCODER_T_SOFT` or `PERSONA_SAFETY_ENCODER_T_HARD` yourself, remove them or use
+  the new values, 0.30 and 0.80.
 - **Someone in distress gets a careful answer from the persona, not a question about a task.** In chat,
   in the chat apps and in a call, such a message could be answered only with "Want me to keep doing
   this on a schedule, or just this once?", or be read as an answer about a task. Now the persona

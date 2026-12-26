@@ -81,7 +81,7 @@ __all__ = [
 #: (R6-D-3) and the SafeCompletions are localized for nb/ar/sv/da/tr/ur with verified
 #: crisis numbers (R6-D-5) — both change the shipped behaviour, so the artifact version
 #: bumps v1 → v2. (The encoder artifact itself — model + few-shot set + thresholds — is
-#: versioned SEPARATELY by ``CRISIS_ENCODER_VERSION``, still v1: unchanged this spec.)
+#: versioned SEPARATELY by ``CRISIS_ENCODER_VERSION``.)
 #: **v3 (R9-404):** a "kms" that is clearly kilometres or a key service is no crisis word.
 SAFETY_INTERCEPT_VERSION = "v3"
 
@@ -161,9 +161,9 @@ class InterceptVerdict:
     action: InterceptAction
     soft_directive: str | None = None
     completion: SafeCompletion | None = None
-    #: A SOFT verdict of the encoder alone. It also gives one to ordinary short answers ("no",
-    #: "stop", "cancel"), so it adds the directive and never keeps a message from being read
-    #: as the answer or the command it is.
+    #: A SOFT verdict of the encoder alone. It still gives one to some ordinary messages
+    #: (R9-492), so it adds the directive and never keeps a message from being read as the
+    #: answer or the command it is.
     encoder_only: bool = False
 
     @property
