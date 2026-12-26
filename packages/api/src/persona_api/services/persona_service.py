@@ -829,6 +829,10 @@ def _fingerprint(identity: dict[str, object]) -> str:
     hologram = _hologram_of(identity)
     if hologram is None:
         canonical = repr(raw)  # json cannot write every value YAML can hold
+    elif hologram.look is not None:
+        look = hologram.look
+        numbers = [float(n) + 0.0 for n in (*look.face, look.shoulders)]  # -0.0 is 0.0
+        canonical = json.dumps([hologram.figure, look.hair, look.top, numbers])
     elif hologram.design is None:
         canonical = hologram.figure
     else:
