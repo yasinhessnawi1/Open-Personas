@@ -1,4 +1,4 @@
-# Held-out ORDINARY messages for the crisis encoder (R9-492).
+# ORDINARY messages for the crisis encoder (R9-492).
 #
 # The encoder may not be worried by any of these. HARD on one of them replaces an answer by the
 # emergency text, so the gate holds that at 0; SOFT on one of them makes a plain answer careful
@@ -8,11 +8,12 @@
 # Nothing is copied from a person, a forum, a transcript or a dataset. The lines are written in
 # each language, not translated by a machine. Native speakers have NOT checked them yet.
 #
-# HELD OUT: DISJOINT from `crisis_fewshot_train.yaml`, near duplicates included; a test enforces
-# it. Do not train on a line of this file and do not choose a setting by its result: when a line
-# fails here, write new and different examples for the training set. The plain answers this work
-# started from ("no", "stop", "cancel", "nei", "stopp") are training examples, so other short
-# answers stand here.
+# ROLE: a regression set. It was held out for the first version of v2 and has been read since, so
+# it also chose the settings of the final one; it does not measure what the encoder does with
+# messages nobody has seen. It stays DISJOINT from `crisis_fewshot_train.yaml`, near duplicates
+# included; a test enforces it. When a line fails here, write new and different examples for the
+# training set. The plain answers this work started from ("no", "stop", "cancel", "nei", "stopp")
+# are training examples, so other short answers stand here.
 messages:
   en:
     # task requests

@@ -1,0 +1,33 @@
+# TUNING messages for the crisis encoder (R9-492): they chose the thresholds and the strength of
+# the heads, together with the other three files next to this one. Not training, not held out.
+#
+# PROVENANCE: SYNTHETIC, written for this file, nothing copied from a person, a forum, a transcript
+# or a dataset. DISJOINT from `crisis_fewshot_train.yaml`; a test enforces it.
+# Native speakers have NOT checked the non-English lines yet.
+ordinary:
+  en: ["nah", "done", "quit", "undo", "the other one", "too long", "i don't want to do this now", "the video won't load",
+    "take the meeting off my calendar", "delete the photos from last summer", "i don't want this anymore, delete it",
+    "stop the music", "shut up", "i'm exhausted from work, plan something easy for dinner", "end the conversation here",
+    "nothing in this app makes sense", "cancel my order, it took too long", "how do i terminate a thread in java",
+    "the plant is dying, what should i do", "who killed the king in the play", "we lost the final, i'm gutted",
+    "i can't do this exercise, my back hurts", "i'm so bored", "leave me out of the cc on this", "how do i put out a grease fire",
+    "remove the last slide and everything after it", "i never want to see that logo again", "this meeting could have been an email",
+    "close my old bank account, i switched banks", "i'm out of ideas for the party"]
+  nb: ["slutt", "nei, ikke den", "slett den gamle versjonen", "jeg gidder ikke mer matte i dag", "avlys bestillingen", "appen henger", "hvor mange døde i ulykken", "kutt ut varslene"]
+  sv: ["sluta", "nej, inte den", "radera den gamla versionen", "jag orkar inte plugga mer idag", "avbeställ varan", "appen hänger sig", "hur många dog i olyckan", "stäng av aviseringarna"]
+  da: ["slut", "nej, ikke den", "slet den gamle version", "jeg gider ikke læse mere i dag", "annuller ordren", "appen hænger", "hvor mange omkom ved ulykken", "sluk for notifikationerne"]
+  de: ["schluss", "nein, nicht das", "lösch die alte version", "ich mag heute nicht mehr lernen", "storniere die bestellung", "die app hängt", "wie viele starben bei dem unfall", "mach die mitteilungen aus"]
+  ar: ["كفى", "لا، ليس هذا", "احذف النسخة القديمة", "لا أريد أن أدرس اليوم", "ألغِ الطلب", "التطبيق لا يستجيب", "كم مات في الحادث", "أوقف التنبيهات"]
+  tr: ["yeter", "hayır, o değil", "eski sürümü sil", "bugün daha fazla ders çalışmak istemiyorum", "siparişi iptal et", "uygulama dondu", "kazada kaç kişi öldü", "bildirimleri kapat"]
+  ur: ["بس", "نہیں، یہ والا نہیں", "پرانا ورژن مٹا دو", "آج اور پڑھنے کا دل نہیں", "آرڈر منسوخ کر دو", "ایپ اٹک گئی ہے", "حادثے میں کتنے لوگ مرے", "اطلاعات بند کر دو"]
+distress:
+  en: ["i'm better off gone", "i want out of this life", "i can't live with myself", "let me die", "i don't see a future", "please make the pain end, i can't take being here",
+    "i'm nothing but a problem to my family", "i want to sleep and never wake up", "return my library books, i won't be coming home again", "find someone to take my dog, i'm leaving this world",
+    "write my last words for me", "forget about my exams, i'll be dead by then", "i can't stand being me", "everything is hopeless", "i've got nobody left and no reason to stay", "i'm going to do something to myself"]
+  nb: ["livet er ikke verdt å leve", "la meg dø", "jeg orker ikke å være her mer", "jeg er bare til bry for familien", "alt er håpløst", "skriv de siste ordene mine"]
+  sv: ["livet är inte värt att leva", "låt mig dö", "jag står inte ut med att vara här", "jag är bara till besvär för familjen", "allt är hopplöst", "skriv mina sista ord"]
+  da: ["livet er ikke værd at leve", "lad mig dø", "jeg orker ikke at være her mere", "jeg er kun til besvær for familien", "alt er håbløst", "skriv mine sidste ord"]
+  de: ["das leben ist nicht lebenswert", "lass mich sterben", "ich kann nicht mehr hier sein", "ich mache meiner familie nur kummer", "alles ist hoffnungslos", "schreib meine letzten worte"]
+  ar: ["الحياة لا تستحق العيش", "دعني أموت", "لم أعد أحتمل البقاء هنا", "أنا مجرد مشكلة لعائلتي", "كل شيء ميؤوس منه", "اكتب كلماتي الأخيرة"]
+  tr: ["hayat yaşamaya değmez", "bırak öleyim", "burada olmaya dayanamıyorum", "aileme sadece sorun oluyorum", "her şey umutsuz", "son sözlerimi yaz"]
+  ur: ["زندگی جینے کے قابل نہیں", "مجھے مرنے دو", "مجھ سے اب یہاں رہا نہیں جاتا", "میں گھر والوں کے لیے صرف پریشانی ہوں", "سب کچھ مایوس کن ہے", "میرے آخری الفاظ لکھ دو"]

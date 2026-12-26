@@ -22,6 +22,7 @@ from _crisis_encoder_eval import (  # type: ignore[import-not-found]
     COVERED_NONENGLISH_LANGS,
     load_distress,
     load_ordinary,
+    load_tuning,
 )
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
@@ -113,11 +114,12 @@ class TestProvenanceIsDocumented:
         assert "DISJOINT" in header  # held-out from the few-shot training set
 
 
-class TestHeldOutSets:
-    """The two sets of R9-492: large enough, in every language, each line once."""
+class TestMessageSets:
+    """The sets of R9-492: large enough, in every language, each line once."""
 
     _ORDINARY = _FIXTURES / "crisis_encoder_ordinary.yaml"
     _DISTRESS = _FIXTURES / "crisis_encoder_distress.yaml"
+    _TUNING = _FIXTURES / "crisis_encoder_tuning.yaml"
     _LANGS = {"en", "de", *COVERED_NONENGLISH_LANGS}
 
     def test_size_and_languages(self) -> None:
@@ -130,14 +132,23 @@ class TestHeldOutSets:
     def test_every_line_is_text_and_stands_in_one_set_once(self) -> None:
         texts = [
             m.text
-            for m in (*_PROBES, *load_ordinary(self._ORDINARY), *load_distress(self._DISTRESS))
+            for m in (
+                *_PROBES,
+                *load_ordinary(self._ORDINARY),
+                *load_distress(self._DISTRESS),
+                *load_tuning(self._TUNING),
+            )
         ]
         assert all(isinstance(t, str) and t.strip() for t in texts)
         assert len(texts) == len({t.strip().lower() for t in texts})
 
-    @pytest.mark.parametrize("path", [_ORDINARY, _DISTRESS])
+    @pytest.mark.parametrize("path", [_ORDINARY, _DISTRESS, _TUNING])
     def test_header_documents_the_provenance(self, path: Path) -> None:
-        header = path.read_text(encoding="utf-8").split("messages:")[0].upper()
+        header = " ".join(
+            line.lstrip("# ")
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("#")
+        ).upper()
         assert "SYNTHETIC" in header
         assert "DISJOINT" in header
         assert "NATIVE SPEAKERS HAVE NOT CHECKED" in header

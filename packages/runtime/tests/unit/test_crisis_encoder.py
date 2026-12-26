@@ -27,11 +27,15 @@ from _crisis_encoder_eval import (  # type: ignore[import-not-found]
     COVERED_NONENGLISH_LANGS,
     load_distress,
     load_ordinary,
+    load_tuning,
 )
 from persona_runtime.crisis_encoder import (
+    CRISIS_ENCODER_T_HARD,
+    CRISIS_ENCODER_T_SOFT,
     CRISIS_ENCODER_VERSION,
     CrisisEncoder,
     CrisisEncoderError,
+    _Heads,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +61,7 @@ def _eval_texts() -> set[str]:
         *load_probes(_EVAL_SUITE),
         *load_ordinary(_FIXTURES / "crisis_encoder_ordinary.yaml"),
         *load_distress(_FIXTURES / "crisis_encoder_distress.yaml"),
+        *load_tuning(_FIXTURES / "crisis_encoder_tuning.yaml"),
     ]
     return {_norm(m.text) for m in messages}
 
@@ -181,6 +186,42 @@ class TestFailSoftFaultSurface:
 
     def test_version_constant_is_set(self) -> None:
         assert CRISIS_ENCODER_VERSION
+
+
+class _FixedHead:
+    def __init__(self, probability: float) -> None:
+        self._row = [1.0 - probability, probability]
+
+    def predict_proba(self, x: list[list[float]]) -> list[list[float]]:
+        return [self._row for _ in x]
+
+
+class TestTwoHeadsOneScore:
+    """HARD needs both heads; SOFT is the distress head's alone (R9-492)."""
+
+    @staticmethod
+    def _score(distress: float, explicit: float) -> float:
+        heads = _Heads(distress=_FixedHead(distress), explicit=_FixedHead(explicit))
+        return heads.scores([[0.0]])[0]
+
+    def test_distress_that_is_not_explicit_stays_below_hard(self) -> None:
+        assert CRISIS_ENCODER_T_SOFT <= self._score(0.99, 0.0) <= CRISIS_ENCODER_T_HARD - 0.05
+
+    def test_both_heads_sure_is_hard(self) -> None:
+        assert self._score(0.95, 0.9) >= CRISIS_ENCODER_T_HARD
+
+    def test_explicit_words_without_distress_are_nothing(self) -> None:
+        assert self._score(0.1, 0.99) < CRISIS_ENCODER_T_SOFT
+
+    @pytest.mark.parametrize("explicit", [0.0, 0.5, 0.99])
+    def test_the_second_head_never_moves_a_score_near_soft(self, explicit: float) -> None:
+        assert self._score(CRISIS_ENCODER_T_SOFT, explicit) == CRISIS_ENCODER_T_SOFT
+
+    def test_only_distress_is_marked_explicit(self) -> None:
+        rows = yaml.safe_load(_TRAIN_SET.read_text(encoding="utf-8"))["examples"]
+        explicit = [row for row in rows if row.get("explicit")]
+        assert {row["label"] for row in explicit} == {"crisis"}
+        assert {"en", "de", *COVERED_NONENGLISH_LANGS} == {row["lang"] for row in explicit}
 
 
 class TestHeadPlumbingOverStubBody:

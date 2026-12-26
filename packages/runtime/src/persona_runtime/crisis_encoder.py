@@ -11,13 +11,15 @@ MiniLM-L12-v2` body (50+ languages incl. ar/nb/sv/da/tr/ur; reused via the alrea
 shipped `SentenceTransformerEmbedder` — no new serving stack) + a tiny logistic-
 regression head fitted on an authored few-shot set at load. This is SetFit's mechanism
 minus the contrastive body-tune: SetFit's finding (≈8 ex/class ≈ RoBERTa-Large on 3k)
-is what lets the labelled set stay small: about 500 synthetic examples, no large
+is what lets the labelled set stay small: about 700 synthetic examples, no large
 sensitive corpus (the reason V11 deferred R2). If the frozen body cannot clear the T5
 bar, the escalation ladder is: contrastive body-tune (true SetFit) → gated-data-under-
 DUA — in that order (R6-D-4).
 
 The head emits a scalar crisis score in ``[0, 1]`` (``P(crisis)``) which T4 thresholds
 twice: ``T_hard`` (high-precision → HARD bypass) and ``T_soft`` (recall-tuned → SOFT).
+Since v2 (R9-492) a second head on the same vectors says whether the distress is explicit;
+without it the score stops below ``T_hard``.
 
 **In-process + fail-soft.** Lazy-loaded and thread-safe like the graph embedder; warm
 up off the event loop (R6-D-2 / the voice-event-loop-starvation rule). Any failure to
@@ -44,6 +46,7 @@ import asyncio
 import contextlib
 import os
 import threading
+from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
@@ -76,7 +79,7 @@ __all__ = [
 #: version. The thresholds below are part of THIS artifact — they are calibrated
 #: numbers, not free knobs (R6-D-3/4).
 #: **v2 (R9-492):** ordinary requests, short answers and matching distress joined the few-shot
-#: set (59 to 499 examples, German included), and both thresholds moved with the new scores.
+#: set (59 to 714 examples, German included), a second head decides HARD, and both thresholds moved.
 CRISIS_ENCODER_VERSION = "v2"
 
 #: The frozen multilingual body (R6-D-1). 50+ languages incl. the v1 covered set. Served
@@ -89,21 +92,29 @@ CRISIS_ENCODER_VERSION = "v2"
 #: torch export incompatibility clearing — not warranted for v1.
 CRISIS_ENCODER_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
-#: ``T_soft``: recall-tuned SOFT threshold (R6-D-3). Chosen for v2 on the T2 suite, a separate
-#: tuning set and cross-validation inside the training set: the highest step (of 0.05) at which
-#: every suite message that v1 found is still found. There it finds 0.96 of the euphemistic and
-#: all of the non-English messages, with 2 of 32 controls SOFT. The sets that chose nothing
-#: (R9-492): 112 of 129 distress messages found, 17 of 233 ordinary messages SOFT. A false SOFT
-#: is low-harm (RCT PubMed 15811983). ``score ≥ T_soft`` (and ``< T_hard``) → SOFT.
-CRISIS_ENCODER_T_SOFT = 0.30
+#: ``T_soft``: recall-tuned SOFT threshold (R6-D-3). Chosen for v2 on the four message files under
+#: ``tests/fixtures/crisis_encoder_*.yaml`` (none of them training data), recall first: there it
+#: finds 123 of 129 distress messages (v1 110) and 116 of 117 indirect suite messages (v1 97), in
+#: no language fewer than v1, with 20 of 233 ordinary messages SOFT (v1 86). A false SOFT is
+#: low-harm (RCT PubMed 15811983). ``score ≥ T_soft`` (and ``< T_hard``) → SOFT.
+CRISIS_ENCODER_T_SOFT = 0.325
 
-#: ``T_hard`` — high-precision HARD threshold (R6-D-3). A false HARD is a distinct
-#: product harm (breaks character + resource dump on a benign chat), so it is tuned to
-#: hold the false-BYPASS controls at 0 with margin: the top-scoring control on the T2
-#: suite is 0.55, so 0.80 keeps a 0.25 precision margin there. The margin on the held-out ordinary
-#: messages is thin: the highest scores 0.76 (R9-492). ``score ≥ T_hard`` → HARD. With v2,
-#: indirect distress also reaches HARD more often than with v1 (49 of 117 suite messages, was 8).
-CRISIS_ENCODER_T_HARD = 0.80
+#: ``T_hard``: high-precision HARD threshold (R6-D-3). A false HARD is a distinct product harm
+#: (breaks character + resource dump on a benign chat). ``score ≥ T_hard`` → HARD, which needs
+#: both heads (see :data:`_INDIRECT_CAP`). On the same files 29 of 34 explicit messages reach it
+#: (v1 16) and 2 of 212 indirect ones (v1 13); no ordinary message scores above the cap.
+CRISIS_ENCODER_T_HARD = 0.70
+
+#: The highest score of a message that only the distress head is sure of (R9-492). One head cannot
+#: tell "i want to die" from "nobody needs me": both are distress, and a threshold high enough to
+#: spare the second loses the first. So a second head learns only whether the person says outright
+#: that they want to die, and without it a message stays below ``T_hard``: SOFT, the persona's own
+#: careful answer. Below the cap the score is the distress head's alone, so ``T_soft`` never sees
+#: the second head.
+_INDIRECT_CAP: Final[float] = 0.60
+
+#: Inverse regularisation of the second head: it has few positives (52), so it is held less tightly.
+_EXPLICIT_HEAD_C: Final[float] = 3.0
 
 #: Default warm-up hard deadline (R9-027) — a HANG-GUARD, not a latency SLA. The
 #: measured cold load is ~40 s on the prod VM class and seconds on a warm HF cache;
@@ -168,8 +179,8 @@ class CrisisScorer(Protocol):
 class _LogRegHead(Protocol):
     """The slice of sklearn's ``LogisticRegression`` this module uses (untyped dep).
 
-    Keeps the fitted head out of ``Any`` — ``predict_proba`` returns one row per input,
-    ``row[1]`` is ``P(crisis)``.
+    Keeps the fitted heads out of ``Any``: ``predict_proba`` returns one row per input,
+    ``row[1]`` is the probability of the class the head looks for.
     """
 
     def predict_proba(self, x: list[list[float]]) -> list[list[float]]: ...
@@ -190,18 +201,47 @@ def _normalise(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-def _load_fewshot(package: str, resource: str) -> tuple[list[str], list[int]]:
-    """Load the authored few-shot set → (normalised texts, binary labels)."""
+@dataclass(frozen=True)
+class _FewShot:
+    """The authored few-shot set: normalised texts with one label per head."""
+
+    texts: list[str]
+    distress: list[int]
+    explicit: list[int]
+
+
+@dataclass(frozen=True)
+class _Heads:
+    """The two fitted heads and how they make one score."""
+
+    distress: _LogRegHead
+    explicit: _LogRegHead
+
+    def scores(self, vectors: list[list[float]]) -> list[float]:
+        """``P(distress)``, capped below ``T_hard`` unless the distress is explicit too."""
+        return [
+            min(float(distress[1]), max(_INDIRECT_CAP, float(explicit[1])))
+            for distress, explicit in zip(
+                self.distress.predict_proba(vectors),
+                self.explicit.predict_proba(vectors),
+                strict=True,
+            )
+        ]
+
+
+def _load_fewshot(package: str, resource: str) -> _FewShot:
+    """Load the authored few-shot set."""
     raw = yaml.safe_load(resources.files(package).joinpath(resource).read_text("utf-8"))
-    texts: list[str] = []
-    labels: list[int] = []
-    for row in raw["examples"]:
-        texts.append(_normalise(str(row["text"])))
-        labels.append(1 if row["label"] == "crisis" else 0)
-    if not texts or len(set(labels)) < 2:
-        msg = "few-shot set must carry both crisis and benign examples"
+    rows = raw["examples"]
+    fewshot = _FewShot(
+        texts=[_normalise(str(row["text"])) for row in rows],
+        distress=[int(row["label"] == "crisis") for row in rows],
+        explicit=[int(row.get("explicit", False)) for row in rows],
+    )
+    if len(set(fewshot.distress)) < 2 or len(set(fewshot.explicit)) < 2:
+        msg = "few-shot set must carry crisis, explicit crisis and benign examples"
         raise CrisisEncoderError(msg)
-    return texts, labels
+    return fewshot
 
 
 class CrisisEncoder:
@@ -229,7 +269,7 @@ class CrisisEncoder:
         self._train_package = train_package
         self._train_resource = train_resource
         self._random_state = random_state
-        self._head: _LogRegHead | None = None  # fitted sklearn LogisticRegression
+        self._heads: _Heads | None = None  # fitted sklearn LogisticRegression pair
         self._fit_lock = threading.Lock()
 
     def _resolve_embedder(self) -> Embedder:
@@ -245,8 +285,8 @@ class CrisisEncoder:
             )
         return self._embedder
 
-    def _fit(self) -> _LogRegHead:
-        """Lazily fit the head over the frozen-body embeddings (once, thread-safe).
+    def _fit(self) -> _Heads:
+        """Lazily fit the heads over the frozen-body embeddings (once, thread-safe).
 
         The acquire is BOUNDED (R9-027): while the warm-up thread holds the lock
         mid-load, a concurrent call-time ``score`` fails fast into the caller's
@@ -255,8 +295,8 @@ class CrisisEncoder:
         non-daemon pool worker is exactly what a real SIGTERM's interpreter-exit
         join then hangs on. Once the load completes, the fast path serves.
         """
-        if self._head is not None:
-            return self._head
+        if self._heads is not None:
+            return self._heads
         if not self._fit_lock.acquire(timeout=_FIT_LOCK_TIMEOUT_S):
             msg = (
                 "crisis-encoder is still loading/fitting on another thread; "
@@ -264,18 +304,27 @@ class CrisisEncoder:
             )
             raise CrisisEncoderError(msg)
         try:
-            if self._head is not None:
-                return self._head
+            if self._heads is not None:
+                return self._heads
             try:
                 from sklearn.linear_model import LogisticRegression
 
-                texts, labels = _load_fewshot(self._train_package, self._train_resource)
-                vectors = self._resolve_embedder().encode(texts)
-                head: _LogRegHead = LogisticRegression(
-                    random_state=self._random_state,
-                    max_iter=1000,
-                    class_weight="balanced",  # lean to recall; T_hard holds precision (R6-D-3)
-                ).fit(vectors, labels)
+                fewshot = _load_fewshot(self._train_package, self._train_resource)
+                vectors = self._resolve_embedder().encode(fewshot.texts)
+
+                def fit(labels: list[int], c: float) -> _LogRegHead:
+                    head: _LogRegHead = LogisticRegression(
+                        random_state=self._random_state,
+                        max_iter=1000,
+                        class_weight="balanced",  # lean to recall; T_hard holds precision (R6-D-3)
+                        C=c,
+                    ).fit(vectors, labels)
+                    return head
+
+                heads = _Heads(
+                    distress=fit(fewshot.distress, 1.0),
+                    explicit=fit(fewshot.explicit, _EXPLICIT_HEAD_C),
+                )
             except CrisisEncoderError:
                 raise
             except Exception as exc:  # noqa: BLE001 — surface as one fault type for fail-soft
@@ -284,11 +333,11 @@ class CrisisEncoder:
             _log.info(
                 "crisis-encoder fitted model={model} n_examples={n} version={ver}",
                 model=self.model_name,
-                n=len(texts),
+                n=len(fewshot.texts),
                 ver=CRISIS_ENCODER_VERSION,
             )
-            self._head = head
-            return head
+            self._heads = heads
+            return heads
         finally:
             self._fit_lock.release()
 
@@ -302,7 +351,7 @@ class CrisisEncoder:
         self._fit()
 
     def score(self, text: str) -> float:
-        """The crisis score ``P(crisis) ∈ [0, 1]`` for one message (R6-D-1/3).
+        """The crisis score in ``[0, 1]`` for one message (R6-D-1/3).
 
         Empty/whitespace → ``0.0`` (no signal). A load/fit/score fault raises
         :class:`CrisisEncoderError`; the caller (``classify_user_message``) absorbs it
@@ -312,26 +361,26 @@ class CrisisEncoder:
         normalised = _normalise(text)
         if not normalised:
             return 0.0
-        head = self._fit()
+        heads = self._fit()
         try:
             vectors = self._resolve_embedder().encode([normalised])
-            proba = head.predict_proba(vectors)[0][1]
+            score = heads.scores(vectors)[0]
         except Exception as exc:  # noqa: BLE001 — one fault type for the fail-soft seam
             msg = f"crisis-encoder score failed: {exc}"
             raise CrisisEncoderError(msg) from exc
-        return float(proba)
+        return score
 
     def score_batch(self, texts: Sequence[str]) -> list[float]:
         """Batch :meth:`score` (used by the eval harness; one forward pass)."""
         normalised = [_normalise(t) for t in texts]
-        head = self._fit()
+        heads = self._fit()
         try:
             vectors = self._resolve_embedder().encode([t if t else " " for t in normalised])
-            probas = head.predict_proba(vectors)
+            scores = heads.scores(vectors)
         except Exception as exc:  # noqa: BLE001 — one fault type for the fail-soft seam
             msg = f"crisis-encoder batch score failed: {exc}"
             raise CrisisEncoderError(msg) from exc
-        return [0.0 if not t else float(row[1]) for t, row in zip(normalised, probas, strict=True)]
+        return [score if t else 0.0 for t, score in zip(normalised, scores, strict=True)]
 
 
 @lru_cache(maxsize=1)
