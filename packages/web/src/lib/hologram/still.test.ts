@@ -71,17 +71,17 @@ it("goes on with the next picture after one failed, and tries that one again", a
 });
 
 const PERSON = { figure: "human", look: PEOPLE[0] } as const;
-/** Serves the figures' files; `body` answers for body.bin. */
+/** Serves the figures' files; `body` answers for body-2.bin. */
 function serve(body: (signal?: AbortSignal | null) => Promise<Response>) {
   const asked: string[] = [];
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     asked.push(url);
-    if (url.endsWith("body.bin")) return body(init?.signal);
+    if (url.endsWith("body-2.bin")) return body(init?.signal);
     return new Response(new Uint8Array(readFileSync(`public${url}`)));
   });
   return asked;
 }
-const BODY = "/holograms/body.bin";
+const BODY = "/holograms/body-2.bin";
 
 it("draws a face and half a person apart, and loads nothing for an oak", async () => {
   const asked = serve(

@@ -1,4 +1,4 @@
-/** The packed arrays of head.bin and body.bin: public/holograms/README.md. */
+/** The packed arrays of head.bin and body-2.bin: public/holograms/README.md. */
 const LOAD_MS = 30_000;
 
 const ARRAYS = {

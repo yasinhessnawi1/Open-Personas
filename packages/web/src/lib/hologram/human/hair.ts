@@ -537,7 +537,8 @@ export function hair(
   const spread = style === "long" || style === "bob" ? 0.105 : 0.35;
   const astray = () => (random() - 0.5) * spread;
   const locks: Lock[] = [];
-  for (let k = 0; k < (full.locks ?? 0); k++) {
+  const lockCount = Math.round((full.locks ?? 0) * detail ** 0.5);
+  for (let k = 0; k < lockCount; k++) {
     const root = pickRoot();
     const lock: Lock = {
       root: root.at,

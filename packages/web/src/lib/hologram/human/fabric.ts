@@ -41,7 +41,10 @@ float fold(vec3 p) {
   float a = (noise(p) - 0.5) * 4.5, b = (noise(p * 1.9 + 7.0) - 0.5) * 4.5;
   return exp(-a * a) + 0.35 * exp(-b * b);
 }
-float bump(float x, float at, float wide) { return exp(-pow((x - at) / wide, 2.0)); }
+float bump(float x, float at, float wide) {
+  float far = (x - at) / wide;
+  return exp(-far * far);
+}
 /** A sewn line: 1 on it. */
 float seam(float distance) {
   // Never thinner than the screen can show; then it is fainter instead.
@@ -54,7 +57,7 @@ float ribs(float turns) {
 }
 float sideOf(float x) { return x < 0.0 ? -1.0 : 1.0; }
 
-void tailorTop(vec3 p, float s, inout float high, inout float ink) {
+void tailorTop(vec3 p, float s, inout float high, inout float ink, inout bool cut) {
   float x = abs(p.x), front = step(0.0, p.z), n = p.y + 0.23 * p.z, body = 1.0 - smoothstep(0.02, 0.14, s);
   float turn = atan(p.x, p.z - 0.01) / 6.2832;
   bool knit = FABRIC == 1 || FABRIC == 3;
@@ -73,8 +76,8 @@ void tailorTop(vec3 p, float s, inout float high, inout float ink) {
   high -= set * 0.0012; ink *= 1.0 - 0.3 * set;
   float hem = p.y - 0.915, cuff = 1.74 - s;
   if (knit) {
-    float band = max(max(smoothstep(0.002, -0.002, hem) * body, smoothstep(0.004, -0.004, cuff)),
-      FABRIC == 3 ? 0.0 : 0.0);
+    float band = max((1.0 - smoothstep(-0.002, 0.002, hem)) * body,
+      1.0 - smoothstep(-0.004, 0.004, cuff));
     float line = max(seam(hem) * body, seam(cuff * 0.24));
     float around = s > 0.3 ? p.z * 150.0 + p.y * 60.0 : turn * 150.0;
     high += band * ribs(around) * 0.0016 - line * 0.0025;
@@ -85,7 +88,7 @@ void tailorTop(vec3 p, float s, inout float high, inout float ink) {
     high -= line * 0.0012; ink *= 1.0 - 0.28 * line;
   }
   if (FABRIC == 0) {
-    if (n > 1.462 || s > 0.74) discard;
+    cut = n > 1.462 || s > 0.74;
     float neck = smoothstep(1.4445, 1.4465, n);
     high += neck * (0.0012 + ribs(turn * 120.0) * 0.001);
     ink *= 1.0 - 0.35 * seam(n - 1.4445);
@@ -94,7 +97,7 @@ void tailorTop(vec3 p, float s, inout float high, inout float ink) {
     ink *= 1.0 + 0.7 * max(smoothstep(1.4585, 1.462, n), smoothstep(0.725, 0.74, s));
   }
   if (FABRIC == 1) {
-    if (n > 1.4995) discard;
+    cut = n > 1.4995;
     float roll = smoothstep(1.462, 1.466, n);
     high += roll * ribs(turn * 70.0) * 0.0014;
     ink *= 1.0 - 0.45 * bump(n, 1.463, 0.0022);
@@ -102,7 +105,7 @@ void tailorTop(vec3 p, float s, inout float high, inout float ink) {
   }
   if (FABRIC == 2) {
     float open = (n - 1.418) * 0.62;
-    if (n > 1.474 || (front > 0.5 && x < open)) discard;
+    cut = n > 1.474 || (front > 0.5 && x < open);
     float placket = front * (1.0 - smoothstep(0.0135, 0.0155, x));
     high += placket * 0.0018;
     ink *= 1.0 - 0.32 * front * seam(x - 0.0148);
@@ -116,7 +119,7 @@ void tailorTop(vec3 p, float s, inout float high, inout float ink) {
     high -= rim * 0.0014; ink *= 1.0 - 0.34 * rim;
   }
   if (FABRIC == 3) {
-    if (n > 1.464) discard;
+    cut = n > 1.464;
     ink *= 1.0 + 0.5 * smoothstep(1.459, 1.464, n);
     // The pouch: straight at the top and the bottom, slanted where the hands go in.
     float slant = mix(0.128, 0.078, smoothstep(0.96, 1.075, p.y));
@@ -150,7 +153,7 @@ void tailorShoes(vec3 p, inout float high, inout float ink) {
   high += sole * 0.003;
   float cap = seam((q.y - 0.105 + abs(q.x) * 0.3)) * (1.0 - sole);
   high -= cap * 0.0012; ink *= 1.0 - 0.35 * cap;
-  float tongue = (1.0 - smoothstep(0.017, 0.020, abs(q.x))) * smoothstep(0.018, 0.026, q.y) * smoothstep(0.098, 0.090, q.y) * step(0.04, p.y);
+  float tongue = (1.0 - smoothstep(0.017, 0.020, abs(q.x))) * smoothstep(0.018, 0.026, q.y) * (1.0 - smoothstep(0.090, 0.098, q.y)) * step(0.04, p.y);
   float lace = smoothstep(0.25, 0.75, sin(q.y * 440.0) * 0.5 + 0.5) * tongue;
   high += lace * 0.0022; ink *= 1.0 + 0.85 * lace - 0.25 * tongue * (1.0 - lace);
 }
@@ -159,8 +162,9 @@ void tailorShoes(vec3 p, inout float high, inout float ink) {
 vec3 tailor(vec3 n, vec3 toEye, inout float ink) {
   if (dot(n, toEye) < 0.0) n = -n; // the inside of a sleeve or a collar
   float high = 0.0;
+  bool cut = false;
   #if FABRIC < 4
-  tailorTop(vRest, vSleeve, high, ink);
+  tailorTop(vRest, vSleeve, high, ink, cut);
   #elif FABRIC == 4
   tailorLegs(vRest, high, ink);
   #elif FABRIC == 5
@@ -172,5 +176,8 @@ vec3 tailor(vec3 n, vec3 toEye, inout float ink) {
   vec3 a = cross(dy, n), b = cross(n, dx);
   float size = dot(dx, a);
   vec3 slope = sign(size) * (dFdx(high) * a + dFdy(high) * b);
-  return normalize(abs(size) * n - slope * 1.25);
+  // Only now: the slope of a pixel needs its neighbours.
+  if (cut) discard;
+  // Seen exactly from the side there is no slope to tell.
+  return abs(size) < 1e-12 ? n : normalize(abs(size) * n - slope * 1.25);
 }`;

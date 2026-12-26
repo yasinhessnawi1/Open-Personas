@@ -1,25 +1,27 @@
 import { readFileSync } from "node:fs";
 import * as THREE from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { PEOPLE } from "../look";
+import { PEOPLE, TOPS } from "../look";
 import { createUniforms } from "../material";
 import type { FigureFrame } from "../shapes";
 
 const HOLOGRAM = { figure: "human", look: PEOPLE[1] } as const;
 const signal = new AbortController().signal;
 let bodyLoads = true;
-const fetched = vi.fn(async (url: string) => {
-  if (url.endsWith("body.bin") && !bodyLoads) {
+const serve = async (url: string) => {
+  if (url.endsWith("body-2.bin") && !bodyLoads) {
     return new Response(null, { status: 404 });
   }
   return new Response(new Uint8Array(readFileSync(`public${url}`)));
-});
+};
+const fetched = vi.fn(serve);
 let buildFigure: typeof import("../build").buildFigure;
 
 beforeEach(async () => {
   vi.resetModules();
   bodyLoads = true;
-  fetched.mockClear();
+  fetched.mockReset();
+  fetched.mockImplementation(serve);
   vi.stubGlobal("fetch", fetched);
   ({ buildFigure } = await import("../build"));
 });
@@ -128,7 +130,7 @@ it("loads the head and the body once for everyone, and only for people", async (
   await whole();
   await whole();
   const urls = fetched.mock.calls.map(([url]) => url);
-  expect(urls.sort()).toEqual(["/holograms/body.bin", "/holograms/head.bin"]);
+  expect(urls.sort()).toEqual(["/holograms/body-2.bin", "/holograms/head.bin"]);
 });
 
 it("stops when it is no longer wanted", async () => {
@@ -136,4 +138,56 @@ it("stops when it is no longer wanted", async () => {
   await expect(
     buildFigure(HOLOGRAM, createUniforms(), gone, 0.2, true),
   ).rejects.toThrow("gone");
+});
+
+it("asks once for a head that does not come, and shows nobody", async () => {
+  fetched.mockImplementation(async () => new Response(null, { status: 404 }));
+  await expect(
+    buildFigure(HOLOGRAM, createUniforms(), signal, 0.2),
+  ).rejects.toThrow("head.bin");
+  expect(fetched).toHaveBeenCalledTimes(2);
+});
+
+it("dresses each person in their own top, near and far", async () => {
+  const { loadBody } = await import("./skeleton");
+  const { FABRICS } = await import("./fabric");
+  const { parts } = await loadBody();
+  const worn = async (top: (typeof TOPS)[number], whole: boolean) => {
+    const look = { ...PEOPLE[1], hair: "bald", top } as const;
+    const person = { figure: "human", look } as const;
+    const { object } = await buildFigure(
+      person,
+      createUniforms(),
+      signal,
+      0.2,
+      whole,
+    );
+    const names = new Set<string>();
+    const fabrics = new Set<number>();
+    object.traverse((child) => {
+      if (!(child instanceof THREE.Mesh)) return;
+      for (const [name, part] of Object.entries(parts)) {
+        if (child.geometry === part) names.add(name);
+      }
+      const { FABRIC } = child.material.defines;
+      if (FABRIC !== undefined) fabrics.add(FABRIC);
+    });
+    return { names: [...names].sort(), fabrics };
+  };
+  const extra = {
+    round: ["arms"],
+    roll: [],
+    shirt: ["shirt"],
+    hoodie: ["hoodie"],
+  };
+  for (const top of TOPS) {
+    const near = await worn(top, false);
+    expect(near.names).toEqual(extra[top]);
+    expect(near.fabrics).toContain(FABRICS[top]);
+    const far = await worn(top, true);
+    expect(far.names).toEqual([...extra[top], "hands", "legs", "shoes"].sort());
+    for (const cloth of [top, "legs", "shoes"] as const) {
+      expect(far.fabrics).toContain(FABRICS[cloth]);
+    }
+  }
 });

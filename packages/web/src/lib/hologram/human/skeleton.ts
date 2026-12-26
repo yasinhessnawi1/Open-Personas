@@ -49,7 +49,7 @@ export function readBody(file: ArrayBuffer): BodyModel {
 /** Shorter than the wait for a small picture, so a body that does not come leaves
  * time to draw the head instead. */
 const BODY_MS = 12_000;
-export const loadBody = sharedFile("/holograms/body.bin", readBody, {
+export const loadBody = sharedFile("/holograms/body-2.bin", readBody, {
   timeout: BODY_MS,
   rest: 60_000,
 });
