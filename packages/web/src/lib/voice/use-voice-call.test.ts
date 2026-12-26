@@ -15,6 +15,10 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useVoiceCall } from "./use-voice-call";
 
+const audio = vi.hoisted(() => ({
+  made: [] as { options: object; cleanup: ReturnType<typeof vi.fn> }[],
+}));
+
 const lk = vi.hoisted(() => {
   const rooms: FakeRoom[] = [];
   class FakeRoom {
@@ -44,7 +48,9 @@ const lk = vi.hoisted(() => {
 
 vi.mock("livekit-client", () => ({
   Room: lk.FakeRoom,
-  RemoteAudioTrack: class {},
+  RemoteAudioTrack: class {
+    attach = () => document.createElement("audio");
+  },
   RoomEvent: {
     ConnectionStateChanged: "connectionStateChanged",
     TrackSubscribed: "trackSubscribed",
@@ -60,7 +66,20 @@ vi.mock("livekit-client", () => ({
   },
   DisconnectReason: { CLIENT_INITIATED: "CLIENT_INITIATED" },
   Track: { Source: { Microphone: "microphone" } },
-  createAudioAnalyser: () => ({ calculateVolume: () => 0, cleanup: vi.fn() }),
+  createAudioAnalyser: (_track: unknown, options: object) => {
+    const cleanup = vi.fn();
+    audio.made.push({ options, cleanup });
+    return {
+      calculateVolume: () => 0,
+      cleanup,
+      analyser: {
+        fftSize: 1024,
+        frequencyBinCount: 512,
+        context: { sampleRate: 48_000 },
+        getFloatFrequencyData: (levels: Float32Array) => levels.fill(-30),
+      },
+    };
+  },
 }));
 
 const tokenMock = vi.hoisted(() => ({
@@ -90,6 +109,7 @@ function unGateMic(room: InstanceType<typeof lk.FakeRoom>): void {
 
 beforeEach(() => {
   lk.rooms.length = 0;
+  audio.made.length = 0;
   tokenMock.fn.mockClear();
   tokenMock.fn.mockImplementation(async () => ({
     token: "tok",
@@ -98,6 +118,35 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const el of document.querySelectorAll("audio")) el.remove();
+});
+
+describe("useVoiceCall: the persona's mouth (HG0)", () => {
+  it("follows the persona's voice while there is one, and lets go of it", async () => {
+    const { RemoteAudioTrack } = await import("livekit-client");
+    const { result } = renderHook(() =>
+      useVoiceCall({
+        personaId: "p-a",
+        conversationId: "c-a",
+        getToken: async () => "jwt",
+      }),
+    );
+    await act(async () => {
+      await result.current.start();
+    });
+    expect(result.current.getPersonaMouth()).toBeNull();
+
+    const Track = RemoteAudioTrack as unknown as new () => object;
+    act(() => lk.rooms[0].emit("trackSubscribed", new Track()));
+    expect(result.current.getPersonaMouth()?.open).toBeGreaterThan(0.5);
+    // Smoothing would make the lips late.
+    expect(audio.made[1].options).toMatchObject({ smoothingTimeConstant: 0 });
+
+    await act(async () => {
+      await result.current.end();
+    });
+    expect(result.current.getPersonaMouth()).toBeNull();
+    for (const { cleanup } of audio.made) expect(cleanup).toHaveBeenCalled();
+  });
 });
 
 describe("useVoiceCall — mic-sync Connected guard (R9-053)", () => {

@@ -11,6 +11,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { oklchToSrgb } from "@/lib/contrast";
 import type { Hologram } from "@/lib/hologram/figure";
+import type { Mouth } from "@/lib/hologram/mouth";
 import type { HologramScene } from "@/lib/hologram/scene";
 import { derivePersonaIdentityColor } from "@/lib/persona-identity";
 import { cn } from "@/lib/utils";
@@ -30,6 +31,7 @@ export function PersonaHologram({
   label,
   state = "listening",
   getLevel,
+  getMouth,
   fallback = null,
   className,
 }: {
@@ -40,6 +42,8 @@ export function PersonaHologram({
   state?: AgentVisualState;
   /** Poll how loud the persona is, 0 to 1. */
   getLevel?: () => number;
+  /** Poll the mouth of the sound playing now; `null` when nothing plays. */
+  getMouth?: () => Mouth | null;
   fallback?: ReactNode;
   className?: string;
 }) {
@@ -47,6 +51,7 @@ export function PersonaHologram({
   const sceneRef = useRef<HologramScene | null>(null);
   const stateRef = useRef(state);
   const levelRef = useRef(getLevel);
+  const mouthRef = useRef(getMouth);
   const [status, setStatus] = useState<"loading" | "shown" | "failed">(
     "loading",
   );
@@ -54,6 +59,7 @@ export function PersonaHologram({
   // Null until the device has answered, so the figure is not started twice.
   const [still, setStill] = useState<boolean | null>(null);
   levelRef.current = getLevel;
+  mouthRef.current = getMouth;
   // The same hologram read again from the record must not start over.
   const key = JSON.stringify(hologram);
 
@@ -107,6 +113,7 @@ export function PersonaHologram({
         color: [color.r, color.g, color.b],
         still,
         getLevel: () => levelRef.current?.() ?? 0,
+        getMouth: () => mouthRef.current?.() ?? null,
       });
       sceneRef.current = scene;
       scene.setState(stateRef.current);

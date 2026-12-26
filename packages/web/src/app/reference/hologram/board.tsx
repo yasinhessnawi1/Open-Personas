@@ -8,6 +8,7 @@ import {
   type Hologram,
   readHologram,
 } from "@/lib/hologram/figure";
+import { PEOPLE } from "@/lib/hologram/look";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { SAMPLES } from "./samples";
@@ -15,6 +16,10 @@ import { SAMPLES } from "./samples";
 const STATES: AgentVisualState[] = ["listening", "thinking", "speaking"];
 
 const SHOWN: [string, Hologram][] = [
+  ...PEOPLE.map((look, i): [string, Hologram] => [
+    `person ${i + 1}`,
+    { figure: "human", look },
+  ]),
   ...HOLOGRAM_FIGURES.map((figure): [string, Hologram] => [figure, { figure }]),
   ...Object.entries(SAMPLES).flatMap(([name, design]): [string, Hologram][] => {
     const hologram = readHologram({ figure: "made", design });

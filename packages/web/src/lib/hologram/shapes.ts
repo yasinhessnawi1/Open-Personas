@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { addGlow, type GlowOptions, type HologramUniforms } from "./material";
+import type { Mouth } from "./mouth";
 
 export interface FigureFrame {
   /** Seconds since the scene started. */
@@ -11,6 +12,8 @@ export interface FigureFrame {
   /** How loud the persona is, 0 to 1. */
   level: number;
   state: AgentVisualState;
+  /** The mouth of the sound playing now, when there is one to follow. */
+  mouth?: Mouth;
 }
 
 export interface Figure {

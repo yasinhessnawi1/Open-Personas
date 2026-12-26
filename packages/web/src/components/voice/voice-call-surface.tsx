@@ -34,6 +34,8 @@ import {
   useFileRenderer,
 } from "@/components/chat/file-renderer-context";
 import { FileRendererPanel } from "@/components/chat/file-renderer-panel";
+import { useHologramOf } from "@/components/hologram/holograms-provider";
+import { PersonaHologram } from "@/components/hologram/persona-hologram";
 import { EmptyState } from "@/components/patterns/empty-state";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { IdentityOrb } from "@/components/voice/identity-orb";
@@ -75,7 +77,10 @@ export function VoiceCallSurface({
     enableAudio,
     getMicLevel,
     getPersonaLevel,
+    getPersonaMouth,
   } = useCallSession();
+  const hologram = useHologramOf(persona.id);
+  const tHologram = useTranslations("hologram");
   const [captionsOn, setCaptionsOn] = useState(true);
 
   // R9-029: the call-stage duration display — the mini-bar's own tick pattern
@@ -209,6 +214,18 @@ export function VoiceCallSurface({
   // The first active capability's label drives the live "using <X>…" badge.
   const activityLabel = activities[0]?.label ?? null;
 
+  const orb = (
+    <IdentityOrb
+      persona={{ id: persona.id, name: persona.name }}
+      agentState={state.agentState}
+      bargeInSignal={state.bargeInSignal}
+      getMicLevel={getMicLevel}
+      getPersonaLevel={getPersonaLevel}
+      avatarUrl={avatarSrc}
+      label={stateLabel}
+    />
+  );
+
   return (
     // V10-D-6 — the SAME conversation-scoped renderer chat uses (D-28-6). A
     // produced artifact (e.g. a generated image) is auto-opened in the panel
@@ -248,15 +265,22 @@ export function VoiceCallSurface({
           ) : (
             <>
               <div className="v-orb-wrap">
-                <IdentityOrb
-                  persona={{ id: persona.id, name: persona.name }}
-                  agentState={state.agentState}
-                  bargeInSignal={state.bargeInSignal}
-                  getMicLevel={getMicLevel}
-                  getPersonaLevel={getPersonaLevel}
-                  avatarUrl={avatarSrc}
-                  label={stateLabel}
-                />
+                {/* HG0: the persona itself, with lips that follow its voice. The
+                    orb stands in while it loads and on a device without 3D. */}
+                {hologram ? (
+                  <PersonaHologram
+                    personaId={persona.id}
+                    hologram={hologram}
+                    label={tHologram("ofPersona", { name: persona.name })}
+                    state={state.agentState}
+                    getLevel={getPersonaLevel}
+                    getMouth={getPersonaMouth}
+                    fallback={orb}
+                    className="h-[min(48svh,30rem)] w-[min(88vw,32rem)]"
+                  />
+                ) : (
+                  orb
+                )}
               </div>
 
               <div className="v-voice__status" aria-live="polite">

@@ -22,6 +22,10 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **People as holograms, with lips that follow the voice.** Six people to start from, each with a
+  face of their own, and you can change the hair, the top and the face until it is somebody new.
+  In a voice call the persona itself is on the screen, and its mouth opens, widens and rounds with
+  what it says, worked out on your device. The head is Google's GNM Head v4 (Apache-2.0).
 - **A persona has a 3D hologram, made from who it is.** A new persona gets its own figure, designed
   from its identity: a lighthouse for a lighthouse keeper, an owl for a night tutor. Make another at
   any time, or pick a person, a robot, an oak or a star. It is drawn live on your device in the

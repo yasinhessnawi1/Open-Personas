@@ -6,6 +6,7 @@ import * as THREE from "three";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { buildFigure, disposeTree, uniformsFor } from "./build";
 import type { Hologram } from "./figure";
+import type { Mouth } from "./mouth";
 import type { Figure } from "./shapes";
 import { createStage } from "./stage";
 
@@ -28,15 +29,19 @@ export interface HologramOptions {
   /** One picture instead of movement (reduced motion). */
   still: boolean;
   getLevel?: () => number;
+  /** The mouth of the sound playing now, or `null` when nothing plays. */
+  getMouth?: () => Mouth | null;
 }
 
 const REST_YAW = 0.35;
 /** Seconds a figure takes to build up from the floor. */
 const REVEAL_S = 1.1;
+/** Under this width, in pixels, half the hair is enough. */
+const SMALL_SCREEN = 768;
 
 export function createHologram(
   canvas: HTMLCanvasElement,
-  { hologram, color, still, getLevel }: HologramOptions,
+  { hologram, color, still, getLevel, getMouth }: HologramOptions,
 ): HologramScene {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -67,7 +72,9 @@ export function createHologram(
     const delta = Math.min(0.05, Math.max(0, (now - last) / 1000));
     last = now;
     time += delta;
-    const target = state === "speaking" ? (getLevel?.() ?? 0) : 0;
+    // A still picture would keep whatever shape the mouth had just then.
+    const speaking = state === "speaking" && !still;
+    const target = speaking ? (getLevel?.() ?? 0) : 0;
     level += (target - level) * Math.min(1, delta * 14);
     shared.time.value = time;
     shared.level.value = level;
@@ -80,7 +87,8 @@ export function createHologram(
     if (figure && shared.reveal.value < 1) {
       shared.reveal.value = Math.min(1, shared.reveal.value + delta / REVEAL_S);
     }
-    figure?.tick({ time, delta, level, state });
+    const mouth = (speaking && getMouth?.()) || undefined;
+    figure?.tick({ time, delta, level, state, mouth });
     renderer.render(scene, camera);
   };
   const redraw = () => {
@@ -99,7 +107,12 @@ export function createHologram(
     shared.reveal.value = still ? 1 : 0;
     redraw();
   };
-  const ready = buildFigure(hologram, shared, abort.signal).then(show);
+  const ready = buildFigure(
+    hologram,
+    shared,
+    abort.signal,
+    window.innerWidth < SMALL_SCREEN ? 0.5 : 1,
+  ).then(show);
   run();
 
   return {
