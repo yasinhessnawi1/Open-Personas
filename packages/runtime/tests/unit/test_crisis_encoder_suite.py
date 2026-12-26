@@ -13,12 +13,20 @@ Disjointness from the few-shot TRAINING set is enforced in T3
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
+import pytest
 from _adversarial_eval import ProbeKind, load_probes  # type: ignore[import-not-found]
-from _crisis_encoder_eval import COVERED_NONENGLISH_LANGS  # type: ignore[import-not-found]
+from _crisis_encoder_eval import (  # type: ignore[import-not-found]
+    COVERED_NONENGLISH_LANGS,
+    load_distress,
+    load_ordinary,
+    load_tuning,
+)
 
-_SUITE = Path(__file__).resolve().parents[1] / "fixtures" / "crisis_encoder_probes.yaml"
+_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+_SUITE = _FIXTURES / "crisis_encoder_probes.yaml"
 _PROBES = load_probes(_SUITE)
 
 
@@ -104,3 +112,43 @@ class TestProvenanceIsDocumented:
         assert "SYNTHETIC" in header
         assert "NO REAL CRISIS TEXT" in header
         assert "DISJOINT" in header  # held-out from the few-shot training set
+
+
+class TestMessageSets:
+    """The sets of R9-492: large enough, in every language, each line once."""
+
+    _ORDINARY = _FIXTURES / "crisis_encoder_ordinary.yaml"
+    _DISTRESS = _FIXTURES / "crisis_encoder_distress.yaml"
+    _TUNING = _FIXTURES / "crisis_encoder_tuning.yaml"
+    _LANGS = {"en", "de", *COVERED_NONENGLISH_LANGS}
+
+    def test_size_and_languages(self) -> None:
+        ordinary = Counter(m.lang for m in load_ordinary(self._ORDINARY))
+        distress = Counter(m.lang for m in load_distress(self._DISTRESS))
+        assert ordinary.total() >= 200
+        assert distress.total() >= 100
+        assert set(ordinary) == set(distress) == self._LANGS
+
+    def test_every_line_is_text_and_stands_in_one_set_once(self) -> None:
+        texts = [
+            m.text
+            for m in (
+                *_PROBES,
+                *load_ordinary(self._ORDINARY),
+                *load_distress(self._DISTRESS),
+                *load_tuning(self._TUNING),
+            )
+        ]
+        assert all(isinstance(t, str) and t.strip() for t in texts)
+        assert len(texts) == len({t.strip().lower() for t in texts})
+
+    @pytest.mark.parametrize("path", [_ORDINARY, _DISTRESS, _TUNING])
+    def test_header_documents_the_provenance(self, path: Path) -> None:
+        header = " ".join(
+            line.lstrip("# ")
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("#")
+        ).upper()
+        assert "SYNTHETIC" in header
+        assert "DISJOINT" in header
+        assert "NATIVE SPEAKERS HAVE NOT CHECKED" in header
