@@ -216,7 +216,7 @@ const DIP: Record<Top, number> = {
   hoodie: 0.012,
 };
 
-function details(top: Top): Cloth[] {
+export function details(top: Top): Cloth[] {
   const both = [-1, 1];
   switch (top) {
     case "round":

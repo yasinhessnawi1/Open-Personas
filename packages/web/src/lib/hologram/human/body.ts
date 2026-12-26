@@ -1,0 +1,187 @@
+import * as THREE from "three";
+import type { HologramLook } from "../look";
+import { addGlow, type HologramUniforms } from "../material";
+import type { Body, Figure, FigureFrame } from "../shapes";
+import { details } from "./clothes";
+import { createHead, PIVOT } from "./human";
+import { untilAborted } from "./packed";
+import {
+  type Gesture,
+  gesture,
+  type Pose,
+  REST,
+  STRIDE,
+  toward,
+  walk,
+} from "./pose";
+import { Bones, loadBody } from "./skeleton";
+
+const GAIN: Record<string, number> = { top: 0.62, legs: 0.42, shoes: 0.75 };
+/** From metres to the stage, where a person of 1.7 m just fits. */
+const SCALE = 0.92;
+const FLOOR = -0.8;
+/** Metres per second: a stroll. */
+const WALK_SPEED = 0.62;
+/** From the top of the neck to the middle of the face. */
+const FACE = 0.13;
+/** Further round than this, it is easier to step backwards. */
+const BACKWARDS = 2.2;
+
+/** Walks to a goal: where the body is, which way it faces, how far a step is. */
+function walker() {
+  const goal = new THREE.Vector2();
+  const place = new THREE.Vector2();
+  let going = 0;
+  let phase = 0;
+  let yaw = 0;
+  return {
+    goal,
+    step(delta: number) {
+      const left = goal.clone().sub(place);
+      const far = left.length();
+      const pace = far > 0.04 ? Math.min(1, far * 2.5) : 0;
+      going += (pace - going) * Math.min(1, delta * 4);
+      const step = Math.min(far, WALK_SPEED * going * delta);
+      const facing = far > 0.06 ? Math.atan2(left.x, left.y) : 0;
+      if (far > 1e-4) place.add(left.multiplyScalar(step / far));
+      // Straight back it steps backwards, so the face stays in view.
+      const back = Math.abs(facing) > BACKWARDS;
+      const want = back ? facing - Math.sign(facing) * Math.PI : facing;
+      yaw += (want - yaw) * Math.min(1, delta * 4);
+      phase += (step / STRIDE) * Math.PI * 2 * (back ? -1 : 1);
+      return { place, yaw, phase, going };
+    },
+  };
+}
+
+/** The whole pose wanted now: the walk under it, a gesture over it. */
+function wantedPose(
+  { time, level, state }: FigureFrame,
+  { phase, going }: { phase: number; going: number },
+  doing: Partial<Pose>,
+): Pose {
+  const { swing, ...legs } = walk(phase, Math.min(1, going * 1.15));
+  const elbow = 0.2 + going * 0.2;
+  return {
+    ...legs,
+    right: { ...REST.right, forward: 0.03 - swing, elbow },
+    left: { ...REST.left, forward: 0.03 + swing, elbow },
+    tilt: 0,
+    ...doing,
+    twist: legs.twist + Math.sin(time * 0.4) * 0.03,
+    weight: Math.sin(time * 0.31) * (1 - going),
+    lean:
+      legs.lean + (doing.lean ?? 0) + (state === "speaking" ? level * 0.04 : 0),
+  };
+}
+
+function applyPose(bones: Bones, pose: Pose, breath: number) {
+  const { bone, at } = bones;
+  const { lean, twist, tilt, weight } = pose;
+  const roll = weight * 0.035;
+  bones.arm("right", pose.right);
+  bones.arm("left", pose.left);
+  bones.leg("right", pose.rightLeg, roll + 0.065);
+  bones.leg("left", pose.leftLeg, roll - 0.065);
+  bone.hips.rotation.set(0, -twist * 0.6, -roll * 0.6);
+  bone.hips.position.x = at.hips.x + weight * 0.028;
+  bone.spine_1.rotation.set(lean * 0.4, twist * 0.5, tilt * 0.5);
+  bone.spine_2.rotation.set(
+    lean * 0.3 + breath,
+    twist * 0.5,
+    tilt * 0.5 + roll,
+  );
+  bone.spine_3.rotation.set(lean * 0.3 - breath, twist * 0.4, 0);
+}
+
+/** A person from head to shoes, who stands, walks and makes gestures. */
+export async function createWhole(
+  look: HologramLook,
+  shared: HologramUniforms,
+  signal: AbortSignal,
+  detail = 1,
+): Promise<Figure & { body: Body }> {
+  const [model, head] = await Promise.all([
+    untilAborted(loadBody(), signal),
+    createHead(look, shared, signal, detail),
+  ]);
+  const bones = new Bones(model);
+  const { bone, at } = bones;
+  const person = new THREE.Group();
+  person.add(bones.root);
+  for (const { name, geometry } of model.parts) {
+    addGlow(person, geometry, shared, {
+      gain: GAIN[name] ?? 1,
+      skeleton: bones.skeleton,
+    });
+  }
+  head.object.position
+    .copy(model.shift)
+    .add(new THREE.Vector3(0, PIVOT, 0))
+    .sub(at.neck);
+  bone.neck.add(head.object);
+  const collar = new THREE.Group();
+  collar.position.copy(model.shift).sub(at.spine_3);
+  bone.spine_3.add(collar);
+  for (const { geometry, gain } of details(look.top)) {
+    addGlow(collar, geometry, shared, { gain });
+  }
+  const wider = (look.shoulders - 1) * 0.16;
+  bone.right_arm.position.x -= wider;
+  bone.left_arm.position.x += wider;
+
+  const object = new THREE.Group();
+  object.add(person);
+  object.scale.setScalar(SCALE);
+  object.position.y = FLOOR;
+  // Nothing fades out above the floor, and the lines are finer from afar.
+  shared.floor.value.set(FLOOR - 0.2, FLOOR - 0.1);
+  shared.fine.value = 2.4;
+
+  const feet = walker();
+  const ankle = Math.min(at.right_foot.y, at.left_foot.y);
+  const place = new THREE.Vector3();
+  const heightOf = (name: string) =>
+    person.worldToLocal(bone[name].getWorldPosition(place)).y;
+  let pose: Pose = REST;
+  let doing: Gesture = "none";
+  let since = 0;
+  return {
+    object,
+    body: {
+      walkTo: (x, z) => {
+        feet.goal.set(x, z);
+      },
+      act(next) {
+        if (next !== doing) since = 0;
+        doing = next;
+      },
+      face: () =>
+        head.object
+          .getWorldPosition(new THREE.Vector3())
+          .add(new THREE.Vector3(0, FACE * SCALE, 0)),
+    },
+    tick(frame) {
+      const { time, delta } = frame;
+      since += delta;
+      const steps = feet.step(delta);
+      const wanted = wantedPose(frame, steps, gesture(doing, since));
+      // The legs follow the steps exactly, or the feet would slide.
+      const { rightLeg, leftLeg } = wanted;
+      const share = Math.min(1, delta * 7);
+      pose = { ...toward(pose, wanted, share), rightLeg, leftLeg };
+      applyPose(bones, pose, Math.sin(time * 1.5) * 0.012);
+      head.tick(frame);
+      head.object.rotation.x -= pose.lean * 0.5;
+      head.object.rotation.y -= pose.twist * 0.7;
+      person.position.set(steps.place.x, 0, steps.place.y);
+      person.rotation.y = steps.yaw;
+      // The lower foot stands on the floor.
+      bone.hips.position.y = at.hips.y;
+      object.updateWorldMatrix(true, true);
+      const low = Math.min(heightOf("right_foot"), heightOf("left_foot"));
+      bone.hips.position.y += ankle - low;
+      object.updateWorldMatrix(false, true);
+    },
+  };
+}

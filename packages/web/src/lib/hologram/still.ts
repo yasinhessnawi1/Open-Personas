@@ -6,6 +6,7 @@
  */
 import * as THREE from "three";
 import { buildFigure, disposeTree, uniformsFor } from "./build";
+import { FIELD, viewOf } from "./camera";
 import type { Hologram } from "./figure";
 
 /** Sharp up to 96 px on a dense screen. */
@@ -38,6 +39,7 @@ function release(): void {
 async function draw(
   hologram: Hologram,
   color: [number, number, number],
+  half: boolean,
 ): Promise<string> {
   clearTimeout(idle);
   const shared = uniformsFor(color);
@@ -48,22 +50,29 @@ async function draw(
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
       renderer.setSize(SIZE, SIZE, false);
     }
-    const { object, tick } = await buildFigure(
+    const { object, tick, body } = await buildFigure(
       hologram,
       shared,
       // One stalled download must not hold up every later picture.
       AbortSignal.timeout(LOAD_MS),
       HAIR_SHARE,
+      half,
     );
     tick({ time: 1, delta: 1, level: 0, state: "listening" });
     const turned = new THREE.Group();
     turned.rotation.y = 0.35;
     turned.add(object);
     scene.add(turned);
-    const { height, distance } = VIEWS[hologram.figure] ?? WHOLE;
-    const camera = new THREE.PerspectiveCamera(27, 1, 0.1, 20);
-    camera.position.set(0, height + 0.02, distance);
-    camera.lookAt(0, height, 0);
+    const camera = new THREE.PerspectiveCamera(FIELD, 1, 0.1, 20);
+    if (body) {
+      const { from, look } = viewOf("avatar", body.face(), 1);
+      camera.position.copy(from);
+      camera.lookAt(look);
+    } else {
+      const { height, distance } = VIEWS[hologram.figure] ?? WHOLE;
+      camera.position.set(0, height + 0.02, distance);
+      camera.lookAt(0, height, 0);
+    }
     renderer.render(scene, camera);
     const { domElement } = renderer;
     const blob = await new Promise<Blob | null>((done) =>
@@ -77,15 +86,18 @@ async function draw(
   }
 }
 
-/** The address of the picture. Rejects on a device without 3D. */
+/** The address of the picture. Rejects on a device without 3D. `half` shows a
+ * person down to the elbows instead of head and shoulders. */
 export function hologramStill(
   hologram: Hologram,
   color: [number, number, number],
+  half = false,
 ): Promise<string> {
-  const key = JSON.stringify([hologram, color]);
+  const body = half && hologram.figure === "human";
+  const key = JSON.stringify([hologram, color, body]);
   let picture = pictures.get(key);
   if (!picture) {
-    picture = queue.then(() => draw(hologram, color));
+    picture = queue.then(() => draw(hologram, color, body));
     queue = picture.catch(() => {
       // Not remembered, so the next one to ask tries again.
       pictures.delete(key);

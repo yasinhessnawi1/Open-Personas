@@ -13,11 +13,12 @@ import {
   scalp,
   smooth,
 } from "./model";
+import { untilAborted } from "./packed";
 
 /** How bright each part is: skin, mouth, gums, teeth, tongue, eye, iris, pupil, lips. */
 const SHADES = [1, 0.22, 0.3, 0.8, 0.34, 1.3, 0.5, 0.05, 0.6];
 /** The head turns here, at the top of the neck; the shoulders stay. */
-const PIVOT = 0.15;
+export const PIVOT = 0.15;
 const BLINK_S = 0.17;
 
 function shades(model: HeadModel, look: HologramLook): Float32Array {
@@ -98,28 +99,19 @@ function blinker(): (time: number) => number {
   };
 }
 
-/** The download goes on for the other figures; this one stops waiting for it. */
-async function untilAborted<T>(work: Promise<T>, signal: AbortSignal) {
-  signal.throwIfAborted();
-  let stop = () => {};
-  const aborted = new Promise<never>((_, reject) => {
-    stop = () => reject(signal.reason);
-    signal.addEventListener("abort", stop);
-  });
-  try {
-    return await Promise.race([work, aborted]);
-  } finally {
-    signal.removeEventListener("abort", stop);
-  }
+export interface Head {
+  /** Turns about the top of the neck. */
+  object: THREE.Group;
+  tick(frame: FigureFrame): void;
 }
 
-/** A person: head and shoulders, with a face that speaks, blinks and smiles. */
-export async function createHuman(
+/** A head with hair, whose face speaks, blinks and smiles. */
+export async function createHead(
   look: HologramLook,
   shared: HologramUniforms,
   signal: AbortSignal,
   detail = 1,
-): Promise<Figure> {
+): Promise<Head> {
   const model = await untilAborted(loadModel(), signal);
   const { geometry, points, normals } = headGeometry(model, look);
   const head = new THREE.Group();
@@ -132,20 +124,11 @@ export async function createHuman(
     ribbon: true,
   });
   for (const child of head.children) child.position.y = -PIVOT;
-  head.position.y = PIVOT;
-
-  const object = new THREE.Group();
-  object.add(head);
-  for (const { geometry: cloth, gain } of clothes(look.top, look.shoulders)) {
-    addGlow(object, cloth, shared, { gain });
-  }
-  object.scale.setScalar(2.7);
-  object.position.y = -0.6;
 
   const blink = blinker();
   const shown = new Map<string, number>();
   return {
-    object,
+    object: head,
     tick(frame) {
       const { time, delta, level, state } = frame;
       // Without a sound to follow, as in a text chat, loudness moves the mouth.
@@ -174,4 +157,23 @@ export async function createHuman(
       );
     },
   };
+}
+
+/** A person: head and shoulders. */
+export async function createHuman(
+  look: HologramLook,
+  shared: HologramUniforms,
+  signal: AbortSignal,
+  detail = 1,
+): Promise<Figure> {
+  const head = await createHead(look, shared, signal, detail);
+  head.object.position.y = PIVOT;
+  const object = new THREE.Group();
+  object.add(head.object);
+  for (const { geometry, gain } of clothes(look.top, look.shoulders)) {
+    addGlow(object, geometry, shared, { gain });
+  }
+  object.scale.setScalar(2.7);
+  object.position.y = -0.6;
+  return { object, tick: head.tick };
 }

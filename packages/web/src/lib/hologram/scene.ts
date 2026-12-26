@@ -5,9 +5,11 @@
 import * as THREE from "three";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { buildFigure, disposeTree, uniformsFor } from "./build";
+import { FIELD, viewOf } from "./camera";
 import type { Hologram } from "./figure";
+import { createDirector, type Role, type Shot } from "./human/director";
 import type { Mouth } from "./mouth";
-import type { Figure } from "./shapes";
+import type { Body, Figure } from "./shapes";
 import { createStage } from "./stage";
 
 export interface HologramScene {
@@ -28,6 +30,8 @@ export interface HologramOptions {
   color: [number, number, number];
   /** One picture instead of movement (reduced motion). */
   still: boolean;
+  /** A person gets a whole body, in this role; without one, head and shoulders. */
+  body?: Role;
   getLevel?: () => number;
   /** The mouth of the sound playing now, or `null` when nothing plays. */
   getMouth?: () => Mouth | null;
@@ -41,7 +45,7 @@ const SMALL_SCREEN = 768;
 
 export function createHologram(
   canvas: HTMLCanvasElement,
-  { hologram, color, still, getLevel, getMouth }: HologramOptions,
+  { hologram, color, still, body, getLevel, getMouth }: HologramOptions,
 ): HologramScene {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -52,7 +56,7 @@ export function createHologram(
 
   const shared = uniformsFor(color);
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(27, 1, 0.1, 20);
+  const camera = new THREE.PerspectiveCamera(FIELD, 1, 0.1, 20);
   const root = new THREE.Group();
   const stage = createStage(shared);
   scene.add(root, stage.object);
@@ -66,6 +70,18 @@ export function createHologram(
   let time = 0;
   let last = 0;
   let level = 0;
+  let shot: Shot = "whole";
+  const direct = body && createDirector(body);
+  /** What the camera looks at now. */
+  const look = new THREE.Vector3();
+
+  /** Moves the camera a share of the way to where a whole body wants it. */
+  const film = ({ face }: Body, shot: Shot, share: number) => {
+    const wanted = viewOf(shot, face(), camera.aspect);
+    look.lerp(wanted.look, share);
+    camera.position.lerp(wanted.from, share);
+    camera.lookAt(look);
+  };
 
   const draw = (now: number) => {
     if (disposed) return;
@@ -80,7 +96,9 @@ export function createHologram(
     shared.level.value = level;
     shared.glitch.value *= 0.03 ** delta;
     if (!still && now > restAfter) {
-      yaw += (Math.sin(time * 0.35) * 0.38 - yaw) * delta * 1.2;
+      // From near by it looks at you.
+      const sway = shot === "whole" ? Math.sin(time * 0.35) * 0.38 : 0;
+      yaw += (sway - yaw) * delta * 1.2;
     }
     root.rotation.y = yaw;
     stage.tick(time);
@@ -88,7 +106,16 @@ export function createHologram(
       shared.reveal.value = Math.min(1, shared.reveal.value + delta / REVEAL_S);
     }
     const mouth = (speaking && getMouth?.()) || undefined;
-    figure?.tick({ time, delta, level, state, mouth });
+    const frame = { time, delta, level, state, mouth };
+    if (figure?.body && direct && !still) {
+      const { goal, gesture, shot: next } = direct(frame);
+      shot = next;
+      figure.body.act(gesture);
+      figure.body.walkTo(...goal);
+    }
+    figure?.tick(frame);
+    if (figure?.body)
+      film(figure.body, shot, still ? 1 : Math.min(1, delta * 2.6));
     renderer.render(scene, camera);
   };
   const redraw = () => {
@@ -103,6 +130,10 @@ export function createHologram(
     if (disposed) return;
     figure = next;
     root.add(next.object);
+    if (next.body) {
+      stage.stretch();
+      film(next.body, shot, 1);
+    }
     shared.glitch.value = still ? 0 : 1;
     shared.reveal.value = still ? 1 : 0;
     redraw();
@@ -112,6 +143,7 @@ export function createHologram(
     shared,
     abort.signal,
     window.innerWidth < SMALL_SCREEN ? 0.5 : 1,
+    body !== undefined,
   ).then(show);
   run();
 
@@ -130,9 +162,12 @@ export function createHologram(
       if (width === 0 || height === 0) return;
       renderer.setSize(width, height, false);
       camera.aspect = width / height;
-      const distance = Math.max(3.55, 3.1 / Math.min(1, camera.aspect));
-      camera.position.set(0, 0.06, distance);
-      camera.lookAt(0, -0.09, 0);
+      // For a whole body the next frame moves the camera.
+      if (!figure?.body) {
+        const distance = Math.max(3.55, 3.1 / Math.min(1, camera.aspect));
+        camera.position.set(0, 0.06, distance);
+        camera.lookAt(0, -0.09, 0);
+      }
       camera.updateProjectionMatrix();
       redraw();
     },

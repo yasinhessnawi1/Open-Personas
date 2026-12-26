@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { PEOPLE } from "./look";
 
 const gl = {
   made: 0,
@@ -40,6 +42,7 @@ beforeEach(async () => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it("draws each picture once, all with one 3D context, and then lets it go", async () => {
@@ -65,4 +68,61 @@ it("goes on with the next picture after one failed, and tries that one again", a
   await expect(hologramStill({ figure: "oak" }, RED)).resolves.toMatch(
     /^blob:/,
   );
+});
+
+const PERSON = { figure: "human", look: PEOPLE[0] } as const;
+/** Serves the figures' files; `body` answers for body.bin. */
+function serve(body: (signal?: AbortSignal | null) => Promise<Response>) {
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    asked.push(url);
+    if (url.endsWith("body.bin")) return body(init?.signal);
+    return new Response(new Uint8Array(readFileSync(`public${url}`)));
+  });
+  return asked;
+}
+const BODY = "/holograms/body.bin";
+
+it("loads the body only for half a person, never for the face alone", async () => {
+  const asked = serve(
+    async () => new Response(new Uint8Array(readFileSync(`public${BODY}`))),
+  );
+  const face = await hologramStill(PERSON, RED);
+  await hologramStill({ figure: "oak" }, RED, true);
+  expect(asked).not.toContain(BODY);
+  expect(await hologramStill(PERSON, RED, true)).not.toBe(face);
+  expect(asked).toContain(BODY);
+});
+
+it("draws an oak once for large and small", async () => {
+  const large = await hologramStill({ figure: "oak" }, RED, true);
+  expect(await hologramStill({ figure: "oak" }, RED)).toBe(large);
+});
+
+it("waits for a body that does not come once, not for every picture", async () => {
+  const waits: (() => void)[] = [];
+  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const stop = new AbortController();
+    if (ms === 12_000) waits.push(() => stop.abort(new Error("too slow")));
+    return stop.signal;
+  });
+  const asked = serve(
+    (signal) =>
+      new Promise((_, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason));
+      }),
+  );
+  const pictures = PEOPLE.map((look) =>
+    hologramStill({ figure: "human", look }, RED, true),
+  );
+  await vi.waitFor(() => expect(waits).toHaveLength(1));
+  waits[0]();
+  await Promise.all(pictures);
+  expect(asked.filter((url) => url === BODY)).toHaveLength(1);
+  // Later it is worth another try.
+  vi.setSystemTime(Date.now() + 61_000);
+  const again = hologramStill(PERSON, [0, 1, 0], true);
+  await vi.waitFor(() => expect(waits).toHaveLength(2));
+  waits[1]();
+  await again;
 });
