@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { Hologram } from "./figure";
+import { createHuman } from "./human/human";
 import { createMade } from "./made";
 import { createUniforms, type HologramUniforms } from "./material";
 import { loadPerson } from "./person";
@@ -15,6 +16,8 @@ export async function buildFigure(
       // A whole object stands on the floor; the others fade out below the chest.
       shared.floor.value.set(-0.78, -0.69);
       return createMade(hologram.design, shared);
+    case "human":
+      return createHuman(hologram.look, shared, signal);
     case "person":
       return loadPerson(shared, signal);
     case "robot":

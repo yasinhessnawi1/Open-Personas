@@ -1,5 +1,20 @@
 # Hologram figures
 
+## head.bin
+
+The head every `human` figure is made from. It is Google's
+[GNM Head v4](https://github.com/google/GNM) (`v4_0/gnm_head.npz` from `google/gnm-v4` on
+Hugging Face), under the Apache License 2.0 in `head.LICENSE.txt`. **It was changed:** 32 of the
+253 identity numbers are kept, the 383 expression numbers were combined into 10 face shapes, some
+points the app never shows were left out, and all numbers were rounded to 8 or 16 bits. Hair,
+eyebrows and clothes are not part of it; `src/lib/hologram/human/` makes them.
+
+Format: a little-endian `uint32` header length, a JSON header with `type`, `at` (offset from the
+end of the header) and `n` for each array, then the arrays. The reader is
+`src/lib/hologram/human/model.ts`.
+
+## person.bin
+
 `person.bin` is a bust cut from the sample human `mpfb.glb` of the TalkingHead project,
 made with MakeHuman/MPFB and released under CC0. Only the head and shoulders and the face
 shapes the app uses were kept.

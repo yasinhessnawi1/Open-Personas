@@ -1,7 +1,12 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  type Holograms,
+  HologramsProvider,
+} from "@/components/hologram/holograms-provider";
 import messages from "@/i18n/messages/en.json";
+import { PEOPLE } from "@/lib/hologram/look";
 import type { CallSession } from "@/lib/voice/call-session-context";
 import {
   INITIAL_CALL_STATE,
@@ -29,6 +34,13 @@ vi.mock("@/lib/voice/use-voice-call", () => ({
 }));
 vi.mock("@/lib/voice/use-persona-avatar-src", () => ({
   usePersonaAvatarSrc: () => null,
+}));
+const drawn = vi.hoisted(() => vi.fn());
+vi.mock("@/components/hologram/persona-hologram", () => ({
+  PersonaHologram: (props: { fallback: React.ReactNode }) => {
+    drawn(props);
+    return <div data-testid="hologram">{props.fallback}</div>;
+  },
 }));
 vi.mock("@/components/voice/identity-orb", () => ({
   IdentityOrb: () => <div data-testid="orb" />,
@@ -91,17 +103,20 @@ function makeSession(
     enableAudio: vi.fn(),
     getMicLevel: () => 0,
     getPersonaLevel: () => 0,
+    getPersonaMouth: () => null,
     ...over,
   };
 }
 
-function renderSurface() {
+function renderSurface(holograms: Holograms = {}) {
   return render(
     <NextIntlClientProvider locale="en" messages={messages}>
-      <VoiceCallSurface
-        persona={{ id: "p1", name: "Astrid", role: "Advisor" }}
-        conversationId="c1"
-      />
+      <HologramsProvider loaded={holograms}>
+        <VoiceCallSurface
+          persona={{ id: "p1", name: "Astrid", role: "Advisor" }}
+          conversationId="c1"
+        />
+      </HologramsProvider>
     </NextIntlClientProvider>,
   );
 }
@@ -126,6 +141,28 @@ describe("VoiceCallSurface (V7 — binds the session)", () => {
     ).toBeInTheDocument();
     // The HARD GUARD: no second Room — the surface owns no useVoiceCall instance.
     expect(h.useVoiceCallSpy).not.toHaveBeenCalled();
+  });
+
+  it("shows the persona's hologram with its lips, and the orb as stand-in", () => {
+    const session = makeSession(
+      { ...withPhase("connected"), agentState: "speaking" },
+      { isActive: true },
+    );
+    h.session = session;
+    const hologram = { figure: "human", look: PEOPLE[2] } as const;
+    renderSurface({ p1: hologram });
+    expect(screen.getByTestId("hologram")).toContainElement(
+      screen.getByTestId("orb"),
+    );
+    expect(drawn).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        hologram,
+        state: "speaking",
+        label: "Hologram of Astrid",
+        getLevel: session.getPersonaLevel,
+        getMouth: session.getPersonaMouth,
+      }),
+    );
   });
 
   it("R11-B7: idle → auto-joins the session on mount, no dead Talk stop", () => {

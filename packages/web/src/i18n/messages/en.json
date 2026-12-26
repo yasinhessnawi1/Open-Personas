@@ -890,8 +890,30 @@
     "done": "Done",
     "hide": "Hide hologram",
     "show": "Show hologram",
+    "personNumber": "Person {number}",
+    "yourPerson": "Your person",
+    "hair": "Hair",
+    "hairStyles": {
+      "bald": "Bald",
+      "buzz": "Buzz cut",
+      "short": "Short",
+      "swept": "Swept back",
+      "bob": "Bob",
+      "long": "Long",
+      "curls": "Curls",
+      "bun": "Bun"
+    },
+    "top": "Top",
+    "tops": {
+      "round": "Round neck",
+      "roll": "Roll neck",
+      "shirt": "Shirt",
+      "hoodie": "Hoodie"
+    },
+    "newFace": "New face",
     "figures": {
       "person": "Person",
+      "human": "Person",
       "robot": "Robot",
       "oak": "Oak tree",
       "star": "Star"

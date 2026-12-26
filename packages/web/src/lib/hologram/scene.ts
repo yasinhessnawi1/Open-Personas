@@ -6,6 +6,7 @@ import * as THREE from "three";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { buildFigure, disposeTree, uniformsFor } from "./build";
 import type { Hologram } from "./figure";
+import type { Mouth } from "./mouth";
 import type { Figure } from "./shapes";
 import { createStage } from "./stage";
 
@@ -28,6 +29,8 @@ export interface HologramOptions {
   /** One picture instead of movement (reduced motion). */
   still: boolean;
   getLevel?: () => number;
+  /** The mouth of the sound playing now, or `null` when nothing plays. */
+  getMouth?: () => Mouth | null;
 }
 
 const REST_YAW = 0.35;
@@ -36,7 +39,7 @@ const REVEAL_S = 1.1;
 
 export function createHologram(
   canvas: HTMLCanvasElement,
-  { hologram, color, still, getLevel }: HologramOptions,
+  { hologram, color, still, getLevel, getMouth }: HologramOptions,
 ): HologramScene {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -80,7 +83,8 @@ export function createHologram(
     if (figure && shared.reveal.value < 1) {
       shared.reveal.value = Math.min(1, shared.reveal.value + delta / REVEAL_S);
     }
-    figure?.tick({ time, delta, level, state });
+    const mouth = (state === "speaking" && getMouth?.()) || undefined;
+    figure?.tick({ time, delta, level, state, mouth });
     renderer.render(scene, camera);
   };
   const redraw = () => {
