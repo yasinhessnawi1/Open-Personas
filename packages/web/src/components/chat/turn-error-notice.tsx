@@ -34,7 +34,9 @@ export function TurnErrorNotice({
       <p dir="auto" data-slot="help-line" className="text-sm text-foreground">
         {helpLine}
       </p>
-      {over && !failure.turnError ? null : <Reason {...failure} />}
+      {over && !failure.turnError ? null : (
+        <Reason {...failure} cause={over ? undefined : failure.cause} />
+      )}
     </div>
   );
 }

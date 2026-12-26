@@ -157,6 +157,20 @@ describe("TurnErrorNotice: a help line (R9-493)", () => {
     expect(screen.queryByText("No credits.")).toBeNull();
   });
 
+  it("does not name the old reason when the other answer failed", () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <TurnErrorNotice
+          turnError={{ code: "turn_failed", message: null, userFacing: false }}
+          cause={cause({ help_line: "You are not alone." })}
+          over
+        />
+      </NextIntlClientProvider>,
+    );
+    expect(screen.getByText(messages.chat.error)).toBeTruthy();
+    expect(screen.queryByText("No credits.")).toBeNull();
+  });
+
   it("is absent when the API sent none", () => {
     const { container } = show(cause({ balance: "0" }));
     expect(container.querySelector('[data-slot="help-line"]')).toBeNull();
