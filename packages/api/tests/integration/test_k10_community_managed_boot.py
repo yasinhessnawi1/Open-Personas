@@ -109,7 +109,11 @@ def test_embedded_manager_provisions_migrates_seeds_stops_and_restarts(
         pid = mgr._server.get_pid()  # noqa: SLF001 — lifecycle assertion
         assert pid is not None
         assert _pid_alive(pid)
+        assert mgr._datadir is not None  # noqa: SLF001
+        lock = mgr._datadir / "postmaster.pid"  # noqa: SLF001
+        assert lock.exists()
         mgr.stop()
+        assert not lock.exists(), "stop() must wait until Postgres is shut down"
         assert _ends(pid), "pg_ctl stop -m fast must actually stop the postmaster"
 
         # Cold restart reattaches a DURABLE datadir — the seeded owner survives.

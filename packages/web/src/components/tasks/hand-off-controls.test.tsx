@@ -94,6 +94,14 @@ function attachButton(): HTMLInputElement {
   return screen.getByLabelText("Attach a file") as HTMLInputElement;
 }
 
+/** The file's name shows before it is uploaded; until then the button is off, and a
+ * click on it is lost (R9-495). */
+async function pressOnceUploaded(name: RegExp) {
+  const button = screen.getByRole("button", { name });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   uploadTaskAttachment.mockResolvedValue(REF);
@@ -173,9 +181,7 @@ describe("the task hand-off dialog", () => {
     fireEvent.change(screen.getByLabelText("When (optional)"), {
       target: { value: "2027-01-05T09:30" },
     });
-    fireEvent.click(
-      screen.getByRole("button", { name: /schedule for later/i }),
-    );
+    await pressOnceUploaded(/schedule for later/i);
 
     await waitFor(() => expect(createSchedule).toHaveBeenCalledTimes(1));
     expect(createSchedule.mock.calls[0][1].attachments).toEqual([REF]);
@@ -343,14 +349,8 @@ describe("the new routine dialog", () => {
     fireEvent.change(attachButton(), { target: { files: [aFile()] } });
     await screen.findByText("brief.md");
 
-    fireEvent.click(screen.getByRole("button", { name: /^preview$/i }));
-    // The whole form is drawn anew first, which can take a busy machine over a
-    // second (R9-495).
-    const confirm = await screen.findByRole(
-      "button",
-      { name: /^confirm$/i },
-      { timeout: 4000 },
-    );
+    await pressOnceUploaded(/^preview$/i);
+    const confirm = await screen.findByRole("button", { name: /^confirm$/i });
     fireEvent.click(confirm);
 
     await waitFor(() => expect(createSchedule).toHaveBeenCalledTimes(1));
