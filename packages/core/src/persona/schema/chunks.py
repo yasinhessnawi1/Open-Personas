@@ -31,6 +31,7 @@ __all__ = [
     "PersonaChunk",
     "WriteSource",
     "authored_chunk_id",
+    "id_shows_content",
     "make_chunk_id",
     "mint_chunk_id",
     "verify_content_hash",
@@ -218,6 +219,18 @@ def authored_chunk_id(persona_id: str, store_kind: str, content_hash: str, attem
     """
     suffix = f"::{attempt}" if attempt else ""
     return f"{persona_id}::{store_kind}::{content_hash[:_VERSION_ID_HASH_CHARS]}{suffix}"
+
+
+def id_shows_content(chunk_id: str) -> bool:
+    """Whether a part of ``chunk_id`` is a hash of the content (see the two functions above).
+
+    Such an id must not be kept anywhere that outlives the chunk: a short text can be guessed
+    from its hash.
+    """
+    return any(
+        len(part) == _VERSION_ID_HASH_CHARS and set(part) <= set("0123456789abcdef")
+        for part in chunk_id.split("::")
+    )
 
 
 def _ensure_utc(value: datetime) -> datetime:

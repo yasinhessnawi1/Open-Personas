@@ -68,7 +68,12 @@ from persona.tools.builtin.schedule_write import SCHEDULE_BOOK_ONCE_TOOL_NAME
 from persona_runtime.activity import dispatch_with_activity
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.ambiguity import DetectionContext, detect_ambiguity, should_ask
-from persona_runtime.background import CacheFriendlyLayout, brought_in
+from persona_runtime.background import (
+    NEW_MEMORIES,
+    CacheFriendlyLayout,
+    brought_in,
+    recalled_in,
+)
 from persona_runtime.cache_friendly import opaque_session_id
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
@@ -106,6 +111,7 @@ from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
 from persona_runtime.retrieval import (
+    DEFAULT_RETRIEVE_TOP_K,
     OwnChat,
     reinforce_recalled,
     retrieve_context,
@@ -1152,8 +1158,9 @@ class ConversationLoop:
         # Spec K8 (K8-D-5): reinforce the recalled episodic chunks — explicit
         # command, one batched UPDATE, sync on the request's owner-scoped
         # engine; fail-soft inside (a failed reinforcement never breaks a turn).
-        # A turn that searches again reinforces what it ends up showing, after that search.
-        if search_to_repeat is None:
+        # A turn that searches again reinforces what it ends up showing, after that search. So
+        # does the cache-friendly prompt, which shows only some of it (:func:`recalled_in`).
+        if search_to_repeat is None and not self._cache_friendly_prompt:
             reinforce_recalled(self._stores, persona_id, context)
         # R9-299: the compaction summary is a paid model call, so its usage is kept and
         # priced with the turn's own rounds at write-back (one charge, one TurnLog row).
@@ -1669,7 +1676,8 @@ class ConversationLoop:
             context = await self._search_again(
                 persona_id, user_message, conversation, context, search_to_repeat
             )
-            reinforce_recalled(self._stores, persona_id, context)
+            if not self._cache_friendly_prompt:
+                reinforce_recalled(self._stores, persona_id, context)
             recall_trace = [
                 (store, len(context.episodic) if store == "episodic" else count)
                 for store, count in recall_trace
@@ -1817,7 +1825,8 @@ class ConversationLoop:
             )
             # Here every part of the prompt is known, and no gate can end the turn any more. A
             # turn that made a summary already has the shortest history there is. What earlier
-            # messages brought makes room first (:meth:`PromptBuilder.build`).
+            # messages brought makes room first (:meth:`PromptBuilder.build`); beside the
+            # messages there must be room for as many memories as the usual prompt has.
             if not compacted and not self._builder.fits(
                 self._builder.build(
                     self._persona,
@@ -1830,7 +1839,7 @@ class ConversationLoop:
                     graph_surfacing_guidance=self._graph_surfacing_guidance,
                     safety_directive=safety_directive,
                     user_name=user_name,
-                    cache_layout=cache_layout.bare(),
+                    cache_layout=cache_layout.at_least(DEFAULT_RETRIEVE_TOP_K),
                 ),
                 max_tokens,
             ):
@@ -1844,6 +1853,9 @@ class ConversationLoop:
                         "early history summary failed error={error}", error=type(exc).__name__
                     )
                 self._turn_compaction_rounds = compaction_rounds
+            if compacted:
+                cache_layout = cache_layout.model_copy(update={"new_memories": None})
+            reinforce_recalled(self._stores, persona_id, recalled_in(context, cache_layout))
 
         while True:
             prompt_messages = [
@@ -2862,17 +2874,20 @@ class ConversationLoop:
     ) -> CacheFriendlyLayout:
         """The layout of this turn, with what the messages in ``history`` brought."""
         session_id = opaque_session_id(conversation.conversation_id)
+        standing = await asyncio.to_thread(  # it reads the stores
+            standing_openings,
+            history,
+            session_id=session_id,
+            reader=self._background_reader,
+            render=self._builder.brought_text,
+            budget=max_tokens // KEPT_BACKGROUND_SHARE,
+        )
         return CacheFriendlyLayout(
             nonce=self._nonce_source(),
             session_id=session_id,
-            openings=await asyncio.to_thread(  # it reads the stores
-                standing_openings,
-                history,
-                session_id=session_id,
-                reader=self._background_reader,
-                render=self._builder.brought_text,
-                budget=max_tokens // KEPT_BACKGROUND_SHARE,
-            ),
+            openings=standing.openings,
+            carried=standing.carried,
+            new_memories=NEW_MEMORIES if any(o.text for o in standing.openings) else None,
             graph_known=self._graph_retrieval is not None or self._unified_recall is not None,
         )
 

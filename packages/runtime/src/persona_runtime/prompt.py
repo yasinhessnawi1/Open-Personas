@@ -50,7 +50,7 @@ from persona_runtime.background import (
     block,
     coded,
     each_on_one_line,
-    not_yet_given,
+    new_for,
     record,
     split_for_now,
     with_openings,
@@ -736,9 +736,10 @@ class PromptBuilder:
                 it) renders nothing → byte-identical, null-safe (K6 AC-2/AC-4).
             cache_layout: Lay the prompt out for the provider's prompt cache
                 (:class:`CacheFriendlyLayout`). Over budget, what earlier messages brought goes
-                first, all at once. The episodic memories then go one by one, the least relevant
-                first, instead of all at once, and the summary of the chat goes after its
-                verbatim messages. The order in which the kinds of context go is the same.
+                first, the older half at a time. The episodic memories then go one by one, the
+                least relevant first, instead of all at once, and the summary of the chat goes
+                after its verbatim messages. The order in which the kinds of context go is the
+                same.
                 ``None`` (the default) is the usual layout, byte-identical.
 
         Returns:
@@ -767,8 +768,8 @@ class PromptBuilder:
         if self._token_total(messages) <= max_tokens:
             return messages
 
-        # What earlier messages brought goes first, so that no message goes to keep it. What of
-        # it bears on this message is then given with this one.
+        # What earlier messages brought goes first, the older half of it at a time, so that no
+        # message goes to keep it.
         if cache_layout is not None and any(o.text for o in cache_layout.openings):
             return self.build(
                 persona,
@@ -785,7 +786,7 @@ class PromptBuilder:
                 mode=mode,
                 safety_directive=safety_directive,
                 user_name=user_name,
-                cache_layout=cache_layout.bare(),
+                cache_layout=cache_layout.lighter(),
             )
 
         # Over budget: drop retrieved context per the §5.3 + D-14-5 + D-K3-2
@@ -994,17 +995,26 @@ class PromptBuilder:
         if graph_surfacing_guidance is not None:
             graph_surfacing_guidance = coded(graph_surfacing_guidance, layout.nonce)
         openings = layout.openings_of(history)
-        stays, now_only = split_for_now(not_yet_given(context, openings))
+        stays, now_only = split_for_now(
+            new_for(context, layout.model_copy(update={"openings": openings}))
+        )
+        now_only = each_on_one_line(now_only)
         for_now = _joined(
             [
-                self._known_section(each_on_one_line(now_only), graph_surfacing_guidance),
+                self._self_facts_section(now_only),
+                self._worldview_section(now_only),
+                self._known_section(now_only, graph_surfacing_guidance),
                 self._document_chunks_section(document_context),
             ]
         )
         opening = block(layout.nonce, self.brought_text(stays))
         if for_now:
             opening = f"{opening}\n\n{block(layout.nonce, for_now, for_now=True)}"
-        hints = PromptCacheHints(stable_chars=len(stable), session_id=layout.session_id)
+        hints = PromptCacheHints(
+            stable_chars=len(stable),
+            session_id=layout.session_id,
+            standing_messages=1 + len(history),
+        )
         now = datetime.now(UTC)
         return [
             ConversationMessage(
@@ -1018,7 +1028,7 @@ class PromptBuilder:
                 role="user",
                 content=before(user_message, opening),
                 created_at=now,
-                metadata=record(stays, layout.nonce, openings).as_metadata(),
+                metadata=record(stays, layout, openings).as_metadata(),
             ),
         ]
 

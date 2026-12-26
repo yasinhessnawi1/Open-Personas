@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from persona.schema.conversation import Conversation, ConversationMessage
 from persona_api.jobs.handlers.delegated_turn import DelegatedTurnHandler
+from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import runtime_factory
 from persona_api.services.runtime_factory import RuntimeFactory
 
@@ -22,7 +23,15 @@ pytestmark = pytest.mark.asyncio
 _FLAG = "PERSONA_CACHE_FRIENDLY_PROMPT_ENABLED"
 
 
-async def _built(tmp_path: Path, patch: pytest.MonkeyPatch, *, spoken: bool) -> dict[str, Any]:
+async def _built(
+    tmp_path: Path,
+    patch: pytest.MonkeyPatch,
+    *,
+    spoken: bool = False,
+    provider: str = "openrouter",
+    backend: object = None,
+    graph: object = None,
+) -> dict[str, Any]:
     """What the real composition method gives the loop, without what needs a database."""
     given: dict[str, Any] = {}
 
@@ -36,11 +45,14 @@ async def _built(tmp_path: Path, patch: pytest.MonkeyPatch, *, spoken: bool) -> 
     factory = RuntimeFactory(
         rls_engine=object(),  # type: ignore[arg-type]
         embedder=SimpleNamespace(model_name="fake", dimension=384),  # type: ignore[arg-type]
-        tier_registry=SimpleNamespace(get=lambda _tier: SimpleNamespace()),  # type: ignore[arg-type]
+        tier_registry=SimpleNamespace(get=lambda _tier: SimpleNamespace(provider_name=provider)),  # type: ignore[arg-type]
         turn_log_writer=object(),  # type: ignore[arg-type]
         audit_root=tmp_path,
     )
     patch.setattr(runtime_factory, "ConversationLoop", _loop)
+    if backend is not None:
+        patch.setattr(factory, "_memory_backend_for", lambda: backend)
+        patch.setattr(factory, "_graph_store", graph)
     patch.setattr(factory, "_load_persona", lambda _id: SimpleNamespace(persona_id="p1"))
     patch.setattr(factory, "_scan_skills", lambda _persona: (object(), []))
     patch.setattr(factory, "_build_toolbox", _toolbox)
@@ -92,3 +104,32 @@ async def test_layout_and_summary_change_together_and_for_typed_chat_only(
     assert given["cache_friendly_prompt"] is expected
     assert given["prompt_tokens"] == (None if spoken else 9000)
     assert _summarises_in_steps(given["history_manager"]) is expected
+
+
+async def test_the_reader_asks_for_this_persona_and_the_owner_of_the_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_FLAG, "true")
+    asked: list[Any] = []
+    backend = SimpleNamespace(current_by_ids=lambda **k: asked.append(k) or [])
+    graph = SimpleNamespace(get_nodes=lambda *a: asked.append(a) or [])
+    given = await _built(tmp_path, monkeypatch, backend=backend, graph=graph)
+    token = current_user_id.set("owner-1")
+    try:
+        given["background_reader"](["m1"], ["n1"])
+    finally:
+        current_user_id.reset(token)
+    chunks, nodes = asked
+    assert chunks["persona_id"] == "p1"
+    assert nodes == ("owner-1", ["n1"])
+
+
+async def test_anthropic_itself_keeps_no_prompt_so_the_layout_stays_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a marker nothing is kept there, and what stands would only cost more."""
+    monkeypatch.setenv(_FLAG, "true")
+    given = await _built(tmp_path, monkeypatch, provider="anthropic")
+    assert given["cache_friendly_prompt"] is False
+    assert given["background_reader"] is None
+    assert _summarises_in_steps(given["history_manager"]) is False

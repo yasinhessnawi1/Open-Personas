@@ -16,6 +16,7 @@ from persona.schema.documents import DocumentChunk
 from persona.schema.persona import Persona, PersonaIdentity
 from persona.skills import SUBORDINATION_PREAMBLE, count_tokens
 from persona_runtime import prompt as prompt_module
+from persona_runtime.background import Opening
 from persona_runtime.prompt import (
     CacheFriendlyLayout,
     DocumentContext,
@@ -445,13 +446,41 @@ def test_over_budget_the_same_kinds_go_in_the_same_order_and_memories_one_by_one
 
 def test_the_block_counts_against_the_budget_beside_pictures_too() -> None:
     long = [_chunk("long", "word " * 2000)]
-    context = RetrievedContext(episodic=long)
+    context = RetrievedContext(self_facts=long)
     limit = _tokens(_on(context=RetrievedContext())) + 500
     assert count_tokens(long[0].text) > 500
     content = _on(context=context, user_message=_PICTURES, max_tokens=limit)[-1].content
     assert isinstance(content, list)
     assert isinstance(content[0], TextContent)
     assert "word word" not in content[0].text
+
+
+def test_over_budget_the_older_half_of_what_stands_goes_first_and_no_message() -> None:
+    history = [
+        ConversationMessage(role=role, content=f"{who}{n}", created_at=_NOW)
+        for n in range(4)
+        for who, role in (("Q", "user"), ("A", "assistant"))
+    ]
+    blocks = tuple(
+        Opening(f"c{n}", f"BLOCK{n} " + "word " * 100, frozenset({f"m{n}"})) for n in range(4)
+    )
+    layout = CacheFriendlyLayout(nonce="n0nce", session_id="s", openings=blocks, new_memories=1)
+    context = RetrievedContext(episodic=[_chunk(f"new{n}", f"NEW{n}") for n in range(3)])
+
+    def left(room: int) -> tuple[list[int], int]:
+        """Which blocks stand, and how many new memories came, with ``room`` tokens less."""
+        full = _build(cache_layout=layout, context=context, history=history, max_tokens=10**6)
+        prompt = _build(
+            cache_layout=layout, context=context, history=history, max_tokens=_tokens(full) - room
+        )
+        text = "".join(str(m.content) for m in prompt)
+        assert all(f"Q{n}" in text and f"A{n}" in text for n in range(4))
+        return [n for n in range(4) if f"BLOCK{n}" in text], text.count("NEW")
+
+    assert left(0) == ([0, 1, 2, 3], 1)
+    assert left(1) == ([2, 3], 1)
+    assert left(220) == ([3], 1)
+    assert left(330) == ([], 3), "a message with nothing before it brings all that was found"
 
 
 def test_a_layout_needs_a_code() -> None:

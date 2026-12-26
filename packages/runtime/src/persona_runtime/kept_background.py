@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 __all__ = [
     "KEPT_BACKGROUND_SHARE",
     "BackgroundReader",
+    "Standing",
     "StoredItems",
     "make_background_reader",
     "standing_openings",
@@ -43,7 +44,7 @@ _log = get_logger("runtime.kept_background")
 _CHUNK_KINDS = ("self_facts", "worldview", "episodic", GIST_KIND)
 
 #: What earlier messages brought may take one part in this many of the whole prompt.
-KEPT_BACKGROUND_SHARE = 3
+KEPT_BACKGROUND_SHARE = 2
 
 #: The most items one prompt reads again. The oldest blocks past it are dropped.
 _MOST_ITEMS = 200
@@ -55,6 +56,19 @@ class StoredItems:
 
     chunks: Mapping[str, PersonaChunk] = field(default_factory=dict)
     nodes: Mapping[str, ConceptNode] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Standing:
+    """What stands in the next prompt.
+
+    Attributes:
+        openings: What each user message opens with, oldest first.
+        carried: The codes of the blocks that would stand but could not be read.
+    """
+
+    openings: tuple[Opening, ...]
+    carried: tuple[str, ...] = ()
 
 
 class BackgroundReader(Protocol):
@@ -103,7 +117,7 @@ def standing_openings(
     reader: BackgroundReader | None,
     render: Callable[[RetrievedContext], str],
     budget: int,
-) -> tuple[Opening, ...]:
+) -> Standing:
     """What each user message of ``history`` opens with in the next prompt, oldest first.
 
     Args:
@@ -123,23 +137,18 @@ def standing_openings(
         for message, record in records
     )
     if reader is None:
-        return bare
+        return Standing(bare)
     standing = _standing(record for _, record in records)
     wanted = [record for _, record in records if record is not None and record.code in standing]
     if not wanted:
-        return bare
+        return Standing(bare)
     try:
         stored = _read(reader, wanted)
-        openings = tuple(
-            _opening(record, stored, render)
-            if record is not None and record.code in standing
-            else empty
-            for (_, record), empty in zip(records, bare, strict=True)
-        )
+        blocks = _blocks(wanted, stored, render)
     except Exception as exc:  # noqa: BLE001 - the turn goes on without; the type only, no text
         _log.warning("kept background not read: {error}", error=type(exc).__name__)
-        return bare
-    return _within(openings, budget)
+        return Standing(bare, carried=tuple(record.code for record in wanted))
+    return Standing(_within(tuple(blocks.get(o.code, o) for o in bare), budget))
 
 
 def _records(
@@ -179,8 +188,28 @@ def _standing(records: Iterable[Brought | None]) -> frozenset[str]:
 
 def _read(reader: BackgroundReader, wanted: Sequence[Brought]) -> StoredItems:
     chunks = dict.fromkeys(i for r in wanted for i in (*r.self_facts, *r.worldview, *r.episodic))
-    nodes = dict.fromkeys(node_id for r in wanted for node_id, _ in r.graph)
+    nodes = dict.fromkeys(node_id for r in wanted for node_id, _, _ in r.graph)
     return reader(list(chunks), list(nodes))
+
+
+def _blocks(
+    wanted: Sequence[Brought], stored: StoredItems, render: Callable[[RetrievedContext], str]
+) -> dict[str, Opening]:
+    """The block of each record by its code.
+
+    An item can be in two of them: it was brought again while the older one could not be read.
+    It stays in the newer one, which stands longer.
+    """
+    blocks: dict[str, Opening] = {}
+    given: frozenset[str] = frozenset()
+    for record in reversed(wanted):
+        left = StoredItems(
+            {i: c for i, c in stored.chunks.items() if i not in given},
+            {i: n for i, n in stored.nodes.items() if i not in given},
+        )
+        blocks[record.code] = _opening(record, left, render)
+        given |= blocks[record.code].ids
+    return blocks
 
 
 def _opening(
@@ -197,8 +226,8 @@ def _opening(
         episodic=chunks(record.episodic),
         graph=GraphContext(
             items=tuple(
-                _item(stored.nodes[node_id], recency)
-                for node_id, recency in record.graph
+                _item(stored.nodes[node_id], recency, source)
+                for node_id, recency, source in record.graph
                 if node_id in stored.nodes
                 # Marked as sensitive since: it may no longer stand without its care note.
                 and stored.nodes[node_id].wellbeing_category is None
@@ -214,28 +243,42 @@ def _opening(
     return Opening(record.code, render(context), ids) if ids else Opening(record.code)
 
 
-def _item(node: ConceptNode, recency: str) -> GraphKnowledgeItem:
-    """``node`` with the age it had when it was brought."""
+def _item(node: ConceptNode, recency: str, source: str) -> GraphKnowledgeItem:
+    """``node`` with the age it had when it was brought, and the persona it came from then.
+
+    A persona that is no longer among its sources, because it was erased, is not named.
+    """
     item = project_node(node, relevance=None, now=datetime.now(UTC))
-    return item.model_copy(update={"recency": GraphRecency(recency)})
+    known = not source or any(entry.persona_id == source for entry in node.provenance)
+    return item.model_copy(
+        update={
+            "recency": GraphRecency(recency),
+            "source_persona": (source or None) if known else item.source_persona,
+        }
+    )
 
 
 def _within(openings: tuple[Opening, ...], budget: int) -> tuple[Opening, ...]:
     """``openings`` in at most ``budget`` tokens.
 
     Over it, the oldest go until half is free. Changing an old message costs the cache of
-    everything after it, so this must not happen with every message.
+    everything after it, so this must not happen with every message. The newest block that
+    fits stays, also when it takes more than half.
     """
     sizes = [count_tokens(o.text) for o in openings]
     if sum(sizes) <= budget:
         return openings
-    kept, total = len(openings), 0
-    for size in reversed(sizes):
-        total += size
-        if total > budget // 2:
+    kept: set[int] = set()
+    total = 0
+    for i in reversed(range(len(openings))):
+        if sizes[i] > budget:
+            continue
+        total += sizes[i]
+        if kept and total > budget // 2:
             break
-        kept -= 1
-    return tuple(o.bare() if i < kept else o for i, o in enumerate(openings))
+        if sizes[i]:
+            kept.add(i)
+    return tuple(o if i in kept else o.bare() for i, o in enumerate(openings))
 
 
 def _code(session_id: str, message: ConversationMessage) -> str:

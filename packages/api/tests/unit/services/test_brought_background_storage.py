@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy import Engine
 
-_RECORD = Brought(code="c0de", episodic=("memory-id",), graph=(("node-id", "recent"),))
+_RECORD = Brought(code="c0de", episodic=("memory-id",), graph=(("node-id", "recent", "kai"),))
 
 
 @pytest.fixture
@@ -43,14 +43,25 @@ def engine(tmp_path: Path) -> Iterator[Engine]:
     eng.dispose()
 
 
-def _turn(engine: Engine, said: str, status: str, *, replaces: tuple[str, ...] = ()) -> str:
+def _turn(
+    engine: Engine,
+    said: str,
+    status: str,
+    *,
+    replaces: tuple[str, ...] = (),
+    held: dict[str, str] | None = None,
+    record: Brought = _RECORD,
+) -> str:
     sink = MessagesTurnSink(engine)
     reply_id = sink.open_turn(
         conversation_id="c1", user_message=said, channel=None, images=None, replaces=replaces
     )
     now = datetime.now(UTC)
     reply = ConversationMessage(
-        role="assistant", content="reply", created_at=now, metadata=_RECORD.as_metadata()
+        role="assistant",
+        content="reply",
+        created_at=now,
+        metadata={**(held or {}), **record.as_metadata()},
     )
     sink.finalize(
         conversation_id="c1",
@@ -59,6 +70,7 @@ def _turn(engine: Engine, said: str, status: str, *, replaces: tuple[str, ...] =
         status=status,
         content="reply",
         events=[],
+        held=held if status != "complete" else None,
     )
     return reply_id
 
@@ -104,3 +116,46 @@ def test_the_rest_of_the_channel_is_passed_on_as_it_is() -> None:
     assert channel_for_client(mixed) == {"x": 1, "runtime_metadata": {"a": "b"}}
     assert channel_for_client({"runtime_metadata": record}) is None
     assert BROUGHT_KEY in mixed["runtime_metadata"], "the stored value is not changed"  # type: ignore[operator]
+
+
+_HELD = {"contract_proposal": "{}", "held_question": "Shall I?"}
+
+
+def test_a_held_decision_and_the_record_are_stored_side_by_side(engine: Engine) -> None:
+    _turn(engine, "hello", "complete", held=_HELD)
+    _, reply = _loaded(engine)
+    assert reply.metadata == {**_HELD, **_RECORD.as_metadata()}
+
+
+@pytest.mark.parametrize("status", ["cancelled", "error"])
+def test_an_unfinished_turn_keeps_the_held_decision_and_no_record(
+    engine: Engine, status: str
+) -> None:
+    _turn(engine, "hello", status, held=_HELD)
+    assert _loaded(engine)[-1].metadata == _HELD
+
+
+def test_help_in_a_crisis_keeps_the_held_decision_and_has_no_record(engine: Engine) -> None:
+    MessagesTurnSink(engine).open_turn(
+        conversation_id="c1",
+        user_message="hello",
+        channel=None,
+        images=None,
+        reply="help",
+        held=_HELD,
+    )
+    assert _loaded(engine)[-1].metadata == _HELD
+
+
+def test_a_replaced_answer_takes_its_record_with_it(engine: Engine) -> None:
+    """Retry and Edit: the old rows are hidden, and the next prompt reads the new record."""
+    _turn(engine, "one", "complete")
+    old = _turn(engine, "two", "complete", record=Brought(code="old", episodic=("old-id",)))
+    with engine.begin() as conn:
+        asked = conn.execute(
+            select(messages_t.c.id).where(messages_t.c.content == "two")
+        ).scalar_one()
+    new = Brought(code="new", episodic=("new-id",), stands=("c0de",))
+    _turn(engine, "two, edited", "complete", replaces=(str(asked), old), record=new)
+    records = [Brought.read(m.metadata) for m in _loaded(engine) if m.role == "assistant"]
+    assert records == [_RECORD, new]

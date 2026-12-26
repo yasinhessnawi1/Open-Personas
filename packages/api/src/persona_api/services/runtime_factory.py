@@ -161,6 +161,15 @@ class _RecallParts:
     core_block_provider: Callable[[], str | None] | None
 
 
+def _keeps_prompts(backend: ChatBackend) -> bool:
+    """Whether the provider of ``backend`` can reuse the start of a prompt.
+
+    Anthropic itself does so only for a marked prompt, and none is marked there, as its cache
+    prices are not known (``OpenAICompatibleBackend._takes_cache_marker``).
+    """
+    return backend.provider_name != "anthropic"
+
+
 class RuntimeFactory:
     """Composes per-request loops; owns the app-scoped registry + MCP clients.
 
@@ -2363,7 +2372,11 @@ class RuntimeFactory:
         from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
 
         parts = self._recall_parts(persona_id)
-        cache_friendly = typed and CacheFriendlyPromptSettings().enabled
+        cache_friendly = (
+            typed
+            and CacheFriendlyPromptSettings().enabled
+            and _keeps_prompts(chat_tier_registry.get(tier_for("chat")))
+        )
 
         recognizer, amendment_interpreter, steering_interpreter, reschedule_interpreter = (
             self._build_task_origination()
