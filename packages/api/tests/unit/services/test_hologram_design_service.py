@@ -513,6 +513,25 @@ def test_the_same_design_written_another_way_has_the_same_fingerprint() -> None:
     assert _fingerprint(_with(None)) == persona_service.NO_HOLOGRAM
 
 
+def _human(first: float = 0.5, **changes: object) -> dict[str, Any]:
+    look = {"face": [first, *([0] * 31)], "hair": "bob", "top": "roll", **changes}
+    return {"figure": "human", "look": look}
+
+
+def test_every_look_has_its_own_fingerprint_however_its_numbers_are_written() -> None:
+    looks = [_human(), _human(0.6), _human(hair="long"), _human(top="shirt"), _human(shoulders=1.1)]
+    assert len({_fingerprint(_with(look)) for look in looks}) == len(looks)
+    spelled = _human(face=[0.5, -0.0, *([0.0] * 30)], shoulders=1)
+    assert _fingerprint(_with(spelled)) == _fingerprint(_with(_human()))
+
+
+def test_a_person_picked_while_a_design_is_being_made_stays(engine: Engine) -> None:
+    before = _fingerprint(_with(_human()))
+    _store(engine, _with(_human(0.6)))
+    assert _make(engine, _Backend(_GOOD), replaces=before) is False
+    assert _stored(engine)["identity"]["hologram"] == _human(0.6)
+
+
 def test_an_unreadable_hologram_is_none_but_not_the_same_as_no_choice() -> None:
     for odd in ({"figure": "a famous actor"}, {1: "a", "b": 2}, {None: 3, "c": 4}, ["star"]):
         broken = _with(odd)  # type: ignore[arg-type]

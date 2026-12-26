@@ -30,6 +30,9 @@ Per-spec entries are added by the close-out phase of each spec.
   record it is `identity.hologram`. Holograms replace the picture dialog on the persona page;
   pictures you already have stay stored. Without 3D the picture or the initials are shown, and
   reduced motion gives a still figure.
+- **The record can name a person as the hologram.** `identity.hologram` takes the figure `human`
+  with a `look`: 32 numbers for the face, a hair style, a top and the width of the shoulders. It
+  is picked, never worked out from a name, a gender or an origin, and it cannot hold a picture.
 - **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
   language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes
   it in simple shapes, stored as `identity.hologram` with the figure `made`. It is made in the
