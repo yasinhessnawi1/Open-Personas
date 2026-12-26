@@ -344,7 +344,13 @@ describe("the new routine dialog", () => {
     await screen.findByText("brief.md");
 
     fireEvent.click(screen.getByRole("button", { name: /^preview$/i }));
-    const confirm = await screen.findByRole("button", { name: /^confirm$/i });
+    // The whole form is drawn anew first, which can take a busy machine over a
+    // second (R9-495).
+    const confirm = await screen.findByRole(
+      "button",
+      { name: /^confirm$/i },
+      { timeout: 4000 },
+    );
     fireEvent.click(confirm);
 
     await waitFor(() => expect(createSchedule).toHaveBeenCalledTimes(1));
