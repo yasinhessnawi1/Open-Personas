@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 
 import pytest
@@ -72,3 +73,17 @@ def test_a_text_without_spaces_is_never_cut_inside_a_character(unit: str) -> Non
         kept = _kept(lead + unit * 3000)
         assert (len(kept) - len(lead)) % len(unit) == 0
         assert unicodedata.category(unit[0])[0] != "M"
+
+
+def test_a_place_is_looked_for_near_the_start_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    longest = 0
+
+    def _counted(text: str) -> list[int]:
+        nonlocal longest
+        longest = max(longest, len(text))
+        return [m.start() for m in re.finditer(" ", text)]
+
+    monkeypatch.setattr("persona_runtime.memory_text._sentence_ends", _counted)
+    short = short_memory("word " * 40_000)
+    assert longest <= 20_000
+    assert ANSWER_TOKENS // 2 <= count_tokens(short) <= ANSWER_TOKENS + 5

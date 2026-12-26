@@ -28,6 +28,9 @@ NEW_MEMORIES = 1
 QUESTION_TOKENS = 300
 ANSWER_TOKENS = 600
 
+#: No cut is looked for behind this many characters: a whole pasted file would take a second.
+_MOST_CHARACTERS = 20_000
+
 #: Stands where the rest was left out. The notice of the layout explains it.
 CUT_MARK = "[...]"
 
@@ -55,6 +58,7 @@ def _cut(text: str, limit: int) -> str:
     """``text`` in ``limit`` tokens, cut at the best place that keeps at least half of them."""
     if count_tokens(text) <= limit:
         return text
+    text = text[:_MOST_CHARACTERS]
     kept = ""
     for places in (_sentence_ends, _word_ends, _character_ends):
         kept = _longest(text, places(text), limit)
