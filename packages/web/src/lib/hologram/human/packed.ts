@@ -31,22 +31,28 @@ export function readPacked<Header>(file: ArrayBuffer) {
 }
 
 /** A file fetched once per visit: every person on a page shares it. So one figure
- * that goes away must not stop the download for the others. */
+ * that goes away must not stop the download for the others. After a failure the
+ * next one to ask tries again, but not within `rest` ms: until then it fails at
+ * once, so a queue of pictures does not wait for the same file again and again. */
 export function sharedFile<T>(
   url: string,
   read: (file: ArrayBuffer) => T,
-  timeout = LOAD_MS,
+  { timeout = LOAD_MS, rest = 0 } = {},
 ): () => Promise<T> {
   let loading: Promise<T> | null = null;
+  let failedAt: number | null = null;
   return () => {
-    loading ??= fetch(url, { signal: AbortSignal.timeout(timeout) })
+    if (failedAt !== null && Date.now() - failedAt >= rest) loading = null;
+    if (loading) return loading;
+    failedAt = null;
+    loading = fetch(url, { signal: AbortSignal.timeout(timeout) })
       .then((response) => {
         if (!response.ok) throw new Error(`${url}: ${response.status}`);
         return response.arrayBuffer();
       })
       .then(read)
       .catch((error) => {
-        loading = null; // the next figure tries again
+        failedAt = Date.now();
         throw error;
       });
     return loading;

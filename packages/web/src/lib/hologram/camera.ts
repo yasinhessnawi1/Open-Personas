@@ -17,8 +17,9 @@ const NEAR = {
   avatar: { down: 0.15, distance: 1.75 },
 } as const;
 const FAR = { height: 0.02, distance: 4.4 };
-/** On a stage narrower than this the camera steps back, so nothing is cut off. */
-const NARROW = 0.62;
+/** On a stage narrower than this the camera steps back, so nobody who walks to
+ * the side is cut off. */
+const NARROW = 0.75;
 
 /** Where the camera wants to be. Near by it follows the face; from afar it keeps
  * the floor in view, and the person walks through the picture. */

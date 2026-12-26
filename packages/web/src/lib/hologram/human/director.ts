@@ -39,6 +39,7 @@ function energyMeter() {
   let heard = 0;
   return (level: number, delta: number): number => {
     heard += delta;
+    if (heard === 0) return 1; // the first frame can take no time
     // A plain average at first, then one that follows slowly.
     usual += (level - usual) * Math.min(1, delta / Math.min(heard, 30));
     recent += (level - recent) * Math.min(1, delta / 1.5);
@@ -77,6 +78,7 @@ export function createDirector(
       { shot: "close", gesture: "none" },
       { shot: "half", gesture: "open" },
       { shot: "half", gesture: "explain" },
+      { shot: "whole", gesture: "explain" },
     ] as const;
     return { ...near, ...usual[(count - 1) % usual.length] };
   };
@@ -111,7 +113,7 @@ export function createDirector(
   let until = 0;
   return ({ time, delta, level, state }) => {
     const vigour = state === "speaking" ? energy(level, delta) : 1;
-    if (was === null) {
+    if (was === null && state === "listening") {
       until = time + GREETING.lasts;
       was = state;
     } else if (state !== was) {

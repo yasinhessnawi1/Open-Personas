@@ -41,7 +41,10 @@ export function readBody(file: ArrayBuffer): BodyModel {
 /** Shorter than the wait for a small picture, so a body that does not come leaves
  * time to draw the head and shoulders instead. */
 const BODY_MS = 12_000;
-export const loadBody = sharedFile("/holograms/body.bin", readBody, BODY_MS);
+export const loadBody = sharedFile("/holograms/body.bin", readBody, {
+  timeout: BODY_MS,
+  rest: 60_000,
+});
 
 const X = new THREE.Vector3(1, 0, 0);
 const Z = new THREE.Vector3(0, 0, 1);

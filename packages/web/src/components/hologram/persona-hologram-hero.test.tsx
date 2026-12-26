@@ -12,7 +12,13 @@ vi.mock("./use-make-hologram", () => ({
 vi.mock("@/lib/hologram/still", () => ({
   hologramStill: () => new Promise(() => {}),
 }));
-vi.mock("./persona-hologram", () => ({ PersonaHologram: () => null }));
+const drawn = vi.fn();
+vi.mock("./persona-hologram", () => ({
+  PersonaHologram: (props: unknown) => {
+    drawn(props);
+    return null;
+  },
+}));
 
 it("announces a problem with making one while the dialog covers the page", () => {
   render(
@@ -72,5 +78,12 @@ it("still has a person made here after the dialog was closed", async () => {
   expect(screen.getByRole("button", { name: "Your person 1" })).toHaveAttribute(
     "aria-pressed",
     "true",
+  );
+});
+
+it("shows the persona from head to shoes", () => {
+  render(<Hero />);
+  expect(drawn).toHaveBeenLastCalledWith(
+    expect.objectContaining({ body: "whole" }),
   );
 });

@@ -93,10 +93,11 @@ export function hologramStill(
   color: [number, number, number],
   half = false,
 ): Promise<string> {
-  const key = JSON.stringify([hologram, color, half]);
+  const body = half && hologram.figure === "human";
+  const key = JSON.stringify([hologram, color, body]);
   let picture = pictures.get(key);
   if (!picture) {
-    picture = queue.then(() => draw(hologram, color, half));
+    picture = queue.then(() => draw(hologram, color, body));
     queue = picture.catch(() => {
       // Not remembered, so the next one to ask tries again.
       pictures.delete(key);

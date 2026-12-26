@@ -63,3 +63,24 @@ it("stays in full view on the persona's page", () => {
     for (const { shot } of play(state, 40, 0.4)) expect(shot).toBe("whole");
   }
 });
+
+it("does not wave when it appears in the middle of an answer", () => {
+  expect(played("call")("speaking", 0.1, 0.4)[0].gesture).toBe("explain");
+});
+
+it("still hears how lively it is after a frame that took no time", () => {
+  const direct = createDirector("call");
+  direct({ time: 0, delta: 0, level: 0.2, state: "speaking" });
+  const seen = new Set<string>();
+  for (let time = 0.05; time < 30; time += 0.05) {
+    const level = time < 20 ? 0.2 : 0.8;
+    const { shot, gesture } = direct({
+      time,
+      delta: 0.05,
+      level,
+      state: "speaking",
+    });
+    seen.add(`${shot} ${gesture}`);
+  }
+  expect(seen).toContain("whole open");
+});

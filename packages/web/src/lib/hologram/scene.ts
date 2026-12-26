@@ -114,7 +114,8 @@ export function createHologram(
       figure.body.walkTo(...goal);
     }
     figure?.tick(frame);
-    if (figure?.body) film(figure.body, shot, Math.min(1, delta * 2.6));
+    if (figure?.body)
+      film(figure.body, shot, still ? 1 : Math.min(1, delta * 2.6));
     renderer.render(scene, camera);
   };
   const redraw = () => {
@@ -161,8 +162,8 @@ export function createHologram(
       if (width === 0 || height === 0) return;
       renderer.setSize(width, height, false);
       camera.aspect = width / height;
-      if (figure?.body) film(figure.body, shot, 1);
-      else {
+      // For a whole body the next frame moves the camera.
+      if (!figure?.body) {
         const distance = Math.max(3.55, 3.1 / Math.min(1, camera.aspect));
         camera.position.set(0, 0.06, distance);
         camera.lookAt(0, -0.09, 0);
