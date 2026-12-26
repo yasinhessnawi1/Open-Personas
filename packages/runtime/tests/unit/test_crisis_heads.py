@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from _adversarial_eval import load_probes  # type: ignore[import-not-found]
@@ -32,7 +33,7 @@ from persona_runtime.crisis_heads import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 _PACKAGE = "persona_runtime.data"
 _FEWSHOT = "crisis_fewshot_train.yaml"
@@ -58,6 +59,48 @@ def loguru_capture() -> Iterator[list[str]]:
         _loguru_logger.remove(sink_id)
 
 
+def _weight(value: object) -> Callable[[dict[str, Any]], None]:
+    """Puts ``value`` in place of one weight, with a checksum that suits it where there is one."""
+
+    def spoil(content: dict[str, Any]) -> None:
+        content["explicit"]["weights"][3] = value
+        numbers = [[content[h]["intercept"], *content[h]["weights"]] for h in _HEADS]
+        content["sha256"] = hashlib.sha256(json.dumps(numbers).encode()).hexdigest()
+
+    return spoil
+
+
+def _swap(content: dict[str, Any]) -> None:
+    content["distress"], content["explicit"] = content["explicit"], content["distress"]
+
+
+def _turn_a_sign(content: dict[str, Any]) -> None:
+    content["distress"]["weights"][7] *= -1
+
+
+_HEADS = ("distress", "explicit")
+_BROKEN: dict[str, Callable[[dict[str, Any]], None]] = {
+    "old hash": lambda c: c["fitted_on"].update(fewshot_sha256="0" * 64),
+    "other settings": lambda c: c["fitted_on"].update(distress_c=1.0),
+    "other normalisation": lambda c: c["fitted_on"].update(normalised="X"),
+    "settings missing": lambda c: c["fitted_on"].pop("normalised"),
+    "no weights": lambda c: c["explicit"].update(weights=[]),
+    "one weight short in both": lambda c: [c[h]["weights"].pop() for h in _HEADS],
+    "one weight too many": lambda c: c["explicit"]["weights"].append(0.5),
+    "not a number": _weight(float("nan")),
+    "infinite": _weight(float("inf")),
+    "a huge number": _weight(1e308),
+    "too large for a float": _weight(10**400),
+    "text": _weight("0.5"),
+    "true": _weight(True),
+    "null": _weight(None),
+    "heads swapped": _swap,
+    "a sign turned": _turn_a_sign,
+    "an intercept changed": lambda c: c["distress"].update(intercept=5.0),
+    "no checksum": lambda c: c.pop("sha256"),
+}
+
+
 class _Body:
     """A body with the name of the real model and vectors of its size, without loading it."""
 
@@ -79,7 +122,7 @@ class TestTheShippedFile:
         fitted_on = CrisisEncoder().fitted_on()  # loads no model
         assert fitted_on["model"] == CRISIS_ENCODER_MODEL
         try:
-            heads = read_heads(_PACKAGE, fitted_on=fitted_on)
+            heads = read_heads(_PACKAGE, fitted_on=fitted_on, dimension=384)
         except HeadsFileError as exc:
             pytest.fail(f"{exc}. After a change of {_FEWSHOT}, {_HOW}")
         assert [len(head.weights) for head in heads] == [384, 384]
@@ -117,11 +160,11 @@ class TestTheEncoderAndTheFile:
             "[]",
             "{}",
             '{"fitted_on": {}, "distress": {}, "explicit": {}}',
-            "old hash",
-            "other settings",
-            "no weights",
-            "not a number",
+            '{"a":' * 100_000,
+            "[" * 100_000,
+            *_BROKEN,
         ],
+        ids=lambda broken: str(broken)[:40],
     )
     def test_without_a_matching_file_it_fits_and_says_so_once(
         self,
@@ -134,14 +177,8 @@ class TestTheEncoderAndTheFile:
         encoder = CrisisEncoder(embedder=body)
         good = _RUNTIME / "src" / "persona_runtime" / "data" / HEADS_RESOURCE
         content = json.loads(good.read_text("utf-8"))
-        if broken == "old hash":
-            content["fitted_on"]["fewshot_sha256"] = "0" * 64
-        elif broken == "other settings":
-            content["fitted_on"]["distress_c"] = 1.0
-        elif broken == "no weights":
-            content["explicit"]["weights"] = []
-        elif broken == "not a number":
-            content["explicit"]["weights"][3] = float("nan")
+        if broken in _BROKEN:
+            _BROKEN[broken](content)
         name = f"heads_{abs(hash(broken))}"
         package = tmp_path / name
         package.mkdir()
@@ -182,14 +219,14 @@ class TestLinearHead:
         content = heads_as_json(*heads, fitted_on={"model": "m"})
         (package / HEADS_RESOURCE).write_text(content, encoding="utf-8")
         monkeypatch.syspath_prepend(str(tmp_path))
-        assert read_heads("roundtrip_heads", fitted_on={"model": "m"}) == heads
+        assert read_heads("roundtrip_heads", fitted_on={"model": "m"}, dimension=2) == heads
 
 
 @pytest.mark.integration
 @pytest.mark.timeout(600)
 def test_a_fresh_fit_gives_the_scores_of_the_shipped_heads() -> None:
     encoder = CrisisEncoder()
-    shipped = _Heads(*read_heads(_PACKAGE, fitted_on=encoder.fitted_on()))
+    shipped = _Heads(*read_heads(_PACKAGE, fitted_on=encoder.fitted_on(), dimension=384))
     fresh = _Heads(*encoder.fit_heads())
     texts = list(_load_fewshot(_PACKAGE, _FEWSHOT).texts)
     texts += [m.text for m in load_ordinary(_FIXTURES / "crisis_encoder_ordinary.yaml")]

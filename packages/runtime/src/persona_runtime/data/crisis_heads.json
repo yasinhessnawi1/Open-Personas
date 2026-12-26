@@ -6,8 +6,10 @@
   "explicit_c": 3.0,
   "max_iter": 1000,
   "class_weight": "balanced",
-  "random_state": 0
+  "random_state": 0,
+  "normalised": "i\u0307yi \u00e5 \u00df i\u2019m \u0623\u064e\u0646\u0627 \uff41!?"
  },
+ "sha256": "f4c5fb7969ba7f509668b5bc8ef744f84a956de6a51adf7724128ea123c2ec5c",
  "distress": {
   "intercept": -2.8140956,
   "weights": [

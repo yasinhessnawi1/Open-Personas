@@ -7,9 +7,10 @@ first. A clear crisis gets the help text the loop would give, saved like any oth
 no turn, no model and no charge. ``None`` means the message is not a clear crisis, and the door
 goes on as before.
 
-The word list reads every message. The encoder is heavier, and here no other limit stands in front
-of it, so it has one per person. Over that limit the word list decides alone, and a message that
-goes on to its turn is scored there.
+The word list reads every message. The English one answers at once. A statement in another language
+gets the help text unless the encoder contradicts it (a quote, a song, a translation). The encoder
+is heavier, and here no other limit stands in front of it, so it has one per person. Over that limit
+the word list decides alone, and a message that goes on to its turn is scored there.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from persona_runtime.safety_intercept import (
     InterceptAction,
     classify_before_turn,
     classify_user_message,
+    is_hard_by_words_alone,
     safe_completion,
 )
 
@@ -125,10 +127,11 @@ class CrisisHelp:
 
     async def _is_clear_crisis(self, message: str, user_id: str) -> bool:
         # The words first. They are cheap, and nothing about them can be used up or fail.
-        if classify_user_message(message).action is InterceptAction.HARD:
+        if is_hard_by_words_alone(message):
             return True
         if self._encoder is None or not await asyncio.to_thread(self._may_score, user_id):
-            return False
+            # A statement outside English still counts here: nobody contradicts it.
+            return classify_user_message(message).action is InterceptAction.HARD
         verdict = await classify_before_turn(message, encoder=self._encoder)
         return verdict.action is InterceptAction.HARD
 

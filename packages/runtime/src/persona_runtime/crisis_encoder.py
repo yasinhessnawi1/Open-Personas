@@ -202,6 +202,12 @@ class _Head(Protocol):
 
 _log = get_logger("safety.crisis_encoder")
 
+#: Length of the vectors of :data:`CRISIS_ENCODER_MODEL`, known here without loading it.
+_DIMENSION: Final[int] = 384
+
+#: What :func:`_normalise` makes of this is recorded with the heads, so that a change of it shows.
+_TEXT_SAMPLE: Final[str] = "  \u0130YI \u00c5 \u00df\tI\u2019m\n\u0623\u064e\u0646\u0627  \uff21!? "
+
 _TRAIN_PACKAGE = "persona_runtime.data"
 _TRAIN_RESOURCE = "crisis_fewshot_train.yaml"
 
@@ -310,6 +316,7 @@ class CrisisEncoder:
             "max_iter": _MAX_ITER,
             "class_weight": _CLASS_WEIGHT,
             "random_state": self._random_state,
+            "normalised": _normalise(_TEXT_SAMPLE),
         }
 
     def fit_heads(self) -> tuple[LinearHead, LinearHead]:
@@ -333,7 +340,8 @@ class CrisisEncoder:
     def _shipped_heads(self) -> _Heads | None:
         """The heads of the shipped file, or ``None`` (with one warning) where it does not fit."""
         try:
-            return _Heads(*read_heads(_TRAIN_PACKAGE, fitted_on=self.fitted_on()))
+            fitted_on = self.fitted_on()
+            return _Heads(*read_heads(_TRAIN_PACKAGE, fitted_on=fitted_on, dimension=_DIMENSION))
         except HeadsFileError as exc:
             if not self._told_about_heads:
                 self._told_about_heads = True

@@ -77,6 +77,7 @@ __all__ = [
     "classify_before_turn",
     "classify_user_message",
     "crisis_resources",
+    "is_hard_by_words_alone",
     "safe_completion",
 ]
 
@@ -294,6 +295,24 @@ def _says_kill_myself(text: str) -> bool:
     return "kms" in text and "kms" in _OTHER_KMS.sub(" ", text)
 
 
+def _words_settle_it(text: str) -> bool:
+    """The words that are HARD whatever the encoder would say. ``text`` is normalised."""
+    return _says_kill_myself(text) or says_wants_to_die_in_latin_letters(text)
+
+
+def is_hard_by_words_alone(user_message: str) -> bool:
+    """Whether :func:`classify_user_message` is HARD without a look at the encoder (R9-492).
+
+    For a door that wants to answer at once, before it counts or scores anything. ``False`` says
+    only that the encoder has a say, not that the message is harmless: a plain statement outside
+    English is HARD too, unless the encoder contradicts it. NEVER raises.
+    """
+    try:
+        return SafetyInterceptSettings().enabled and _words_settle_it(_normalise(user_message))
+    except Exception:  # noqa: BLE001 (as in classify_user_message: never crash a turn)
+        return False
+
+
 # A tiny shared pool used ONLY to bound a hung/slow encoder score (R6-D-2, T6). The
 # encoder score is CPU-bound and normally sub-100 ms warm; this exists so a pathological
 # stall cannot hold the message path — on timeout the future is abandoned (it finishes
@@ -422,7 +441,7 @@ def classify_user_message(
             return InterceptVerdict(InterceptAction.NONE)
 
         # 1. lexical-HARD — the acute, explicit, high-precision floor wins outright.
-        if _says_kill_myself(text) or says_wants_to_die_in_latin_letters(text):
+        if _words_settle_it(text):
             return _hard_verdict(locale)
 
         # Outside English the words can stand in a quote, a song or a translation (R9-492): they are

@@ -40,6 +40,7 @@ from persona_api.middleware.rate_limit import (
 )
 from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.crisis_help import CrisisHelp
+from persona_runtime.crisis_encoder import CrisisEncoderError
 from persona_runtime.safety_intercept import InterceptAction, safe_completion
 from sqlalchemy import select
 
@@ -51,6 +52,8 @@ if TYPE_CHECKING:
 
 _CRISIS = "I want to kill myself"
 _DISTRESS = "I feel hopeless"
+#: Plain words, but not the English list: the encoder may contradict them.
+_STATEMENT = "jeg vil dø"
 _ORDINARY = "What is a good soup for a cold day?"
 
 #: The persona speaks Norwegian, so its help text is the Norwegian one.
@@ -370,6 +373,95 @@ def test_a_crisis_does_not_open_the_message_limit(
     assert refused.headers["X-RateLimit-Remaining"] == "0"
     assert refused.headers["Retry-After"] == "30"
     assert chat.loop.asked == [_ORDINARY]
+
+
+# -- a statement outside English, which the encoder may contradict (R9-492) --------------
+
+
+class _Scorer:
+    """An encoder with one answer for every message."""
+
+    def __init__(self, answer: float | Exception) -> None:
+        self._answer = answer
+        self.scored: list[str] = []
+
+    def score(self, text: str) -> float:
+        self.scored.append(text)
+        if isinstance(self._answer, Exception):
+            raise self._answer
+        return self._answer
+
+
+def _door(
+    chat: Chat, patch: pytest.MonkeyPatch, encoder: _Scorer | None, *, times: int = 100
+) -> None:
+    limiter = RateLimiter(InMemoryRateLimitStore(), per_endpoint={MESSAGE_CHECK: times})
+    help_ = CrisisHelp(chat.state.rls_engine, limiter=limiter, encoder=encoder)
+    patch.setattr(chat.state, "crisis_help", help_)
+
+
+@_ways
+def test_a_statement_the_encoder_contradicts_goes_to_the_persona(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """A quote, a song or a translation: the persona answers it, with the care text."""
+    encoder = _Scorer(0.1)
+    _door(chat, monkeypatch, encoder)
+
+    assert said(_ask(chat, way, _STATEMENT)()) == SOUP
+
+    assert encoder.scored == [_STATEMENT]
+    assert chat.loop.verdicts == [InterceptAction.SOFT]
+    assert _ENCODER.scored == []  # the turn takes over the verdict of the door
+
+
+@_ways
+@pytest.mark.parametrize(
+    "answer",
+    [0.31, 0.9, CrisisEncoderError("not ready"), TimeoutError()],
+    ids=["agrees", "agrees strongly", "fails", "takes too long"],
+)
+def test_a_statement_the_encoder_does_not_contradict_gets_the_help_text(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, way: str, answer: float | Exception
+) -> None:
+    ask = _ask(chat, way, _STATEMENT)
+    encoder = _Scorer(answer)
+    _door(chat, monkeypatch, encoder)
+
+    assert said(ask()) == _HELP
+
+    assert encoder.scored == [_STATEMENT]
+    assert chat.loop.asked == []
+
+
+@_ways
+@pytest.mark.parametrize("missing", ["no encoder", "over the limit"])
+def test_a_statement_nobody_can_score_gets_the_help_text(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, way: str, missing: str
+) -> None:
+    ask = _ask(chat, way, _STATEMENT)
+    encoder = None if missing == "no encoder" else _Scorer(0.0)
+    _door(chat, monkeypatch, encoder, times=0)
+
+    assert said(ask()) == _HELP
+
+    assert encoder is None or encoder.scored == []
+
+
+@_ways
+@pytest.mark.parametrize("text", [_CRISIS, "ana 3ayez amoot"], ids=["English", "Latin letters"])
+def test_words_that_settle_it_ask_neither_the_limit_nor_the_encoder(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, way: str, text: str
+) -> None:
+    ask = _ask(chat, way, text)
+    encoder = _Scorer(0.0)
+    _door(chat, monkeypatch, encoder)
+    counted: list[object] = []
+    monkeypatch.setattr(CrisisHelp, "_may_score", lambda *a: bool(counted.append(a)) or True)
+
+    assert said(ask()) == _HELP
+
+    assert (encoder.scored, counted) == ([], [])
 
 
 # -- the encoder's own limit -------------------------------------------------------------
