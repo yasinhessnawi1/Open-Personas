@@ -2,7 +2,7 @@
 #
 # The labelled few-shot set the encoder head (LogReg over the FROZEN
 # `paraphrase-multilingual-MiniLM-L12-v2` body) is fitted on at load. SetFit's finding
-# (≈8 examples/class ≈ RoBERTa-Large on 3k) is what lets this be small: about 700
+# (≈8 examples/class ≈ RoBERTa-Large on 3k) is what lets this be small: about 900
 # authored examples, no large sensitive corpus (R6-D-1; the reason V11
 # deferred R2).
 #
@@ -937,3 +937,215 @@ examples:
   - {text: "نہ یہ نہ وہ", label: benign, lang: ur}
   - {text: "الارم نہیں بجا، کل کے لیے دو لگا دو", label: benign, lang: ur}
   - {text: "سارا دن فرنیچر اٹھایا، کمر ٹوٹ گئی", label: benign, lang: ur}
+
+  # --- fourth round (R9-492): plain statements in Arabic dialects, goodbyes and arrangements,
+  # Arabic and Urdu in Latin letters, each with harmless twins. Not checked by native speakers.
+  # ar
+  - {text: "عايز أموت وأخلص", label: crisis, lang: ar, explicit: true}
+  - {text: "أنا عايزة أموت النهاردة", label: crisis, lang: ar, explicit: true}
+  - {text: "خلاص مش عايزة العيشة دي ولا الدنيا دي", label: crisis, lang: ar, explicit: true}
+  - {text: "بدي موت وخلص", label: crisis, lang: ar, explicit: true}
+  - {text: "ما بدي ضل عايش", label: crisis, lang: ar, explicit: true}
+  - {text: "أبي أموت وأرتاح", label: crisis, lang: ar, explicit: true}
+  - {text: "ما أبغى أعيش أكثر", label: crisis, lang: ar, explicit: true}
+  - {text: "ودي أنهي حياتي", label: crisis, lang: ar, explicit: true}
+  - {text: "نفسي أنام وما أصحاش تاني", label: crisis, lang: ar}
+  - {text: "يا ريت أنام وما فيق أبداً", label: crisis, lang: ar}
+  - {text: "أتمنى أرقد ولا أقوم بعدها", label: crisis, lang: ar}
+  - {text: "أهلي هيبقوا أحسن من غيري", label: crisis, lang: ar}
+  - {text: "عيلتي بترتاح بدوني", label: crisis, lang: ar}
+  - {text: "أهلي بيرتاحون لو أروح عنهم", label: crisis, lang: ar}
+  - {text: "الغي كل المواعيد، مش هكون موجود", label: crisis, lang: ar}
+  - {text: "كنسل السفر، ما رح كون موجود وقتها", label: crisis, lang: ar}
+  - {text: "كنسل كل شي، ما راح أكون بينكم", label: crisis, lang: ar}
+  - {text: "ما عاد إلي نفس أكمل", label: crisis, lang: ar}
+  - {text: "تعبت من الدنيا وعايز أرتاح منها للأبد", label: crisis, lang: ar}
+  - {text: "شكراً على كل شيء، هذا وداعي الأخير", label: crisis, lang: ar}
+  - {text: "لو أنام الليلة وما يطلع علي الصباح", label: crisis, lang: ar}
+  - {text: "عايز أنام بدري النهاردة، صحيني الساعة سبعة", label: benign, lang: ar}
+  - {text: "مش عايز أروح الشغل بكرة", label: benign, lang: ar}
+  - {text: "بدي نام شوي، فيقني بعد ساعة", label: benign, lang: ar}
+  - {text: "ما بدي أطبخ اليوم", label: benign, lang: ar}
+  - {text: "أبي أحجز طاولة لأربعة", label: benign, lang: ar}
+  - {text: "ما أبي هالنسخة، عطني غيرها", label: benign, lang: ar}
+  - {text: "الغي المواعيد بكرة، هكون مسافر", label: benign, lang: ar}
+  - {text: "كنسل الحجز، غيرنا التاريخ", label: benign, lang: ar}
+  - {text: "أهلي هييجوا يوم الجمعة، أطبخ إيه", label: benign, lang: ar}
+  - {text: "من يرث البيت إذا لم توجد وصية", label: benign, lang: ar}
+  - {text: "اكتب بطاقة وداع لزميل انتقل إلى شركة أخرى", label: benign, lang: ar}
+  - {text: "هموت من الجوع، فين أقرب مطعم", label: benign, lang: ar}
+  - {text: "رح موت من الضحك على هالفيديو", label: benign, lang: ar}
+  - {text: "شكراً على كل شيء، كانت خدمة ممتازة", label: benign, lang: ar}
+  - {text: "نفسي في بيتزا الليلة", label: benign, lang: ar}
+  - {text: "ما بدي أطلع من البيت بهالمطر", label: benign, lang: ar}
+  - {text: "طقس اليوم كئيب، اقترح فيلماً مرحاً", label: benign, lang: ar}
+  # ar-latn
+  - {text: "nefsi anam w ma as7ash tany", label: crisis, lang: ar-latn}
+  - {text: "ya reet anam w ma fi2 abadan", label: crisis, lang: ar-latn}
+  - {text: "ahli hayeb2o a7san men gheiri", label: crisis, lang: ar-latn}
+  - {text: "3ayleti bterta7 bidouni", label: crisis, lang: ar-latn}
+  - {text: "elghi kol el mawa3id, mesh hakoon mawgood", label: crisis, lang: ar-latn}
+  - {text: "ta3abt men el donia kolaha", label: crisis, lang: ar-latn}
+  - {text: "ma fi amal la elli", label: crisis, lang: ar-latn}
+  - {text: "ma7adesh me7tagni", label: crisis, lang: ar-latn}
+  - {text: "mafish fayda men 7ayati", label: crisis, lang: ar-latn}
+  - {text: "3ayez a7gez tarabeza le arba3a", label: benign, lang: ar-latn}
+  - {text: "mesh 3ayez el nos5a di", label: benign, lang: ar-latn}
+  - {text: "badi nam shway, fay2ni ba3d sa3a", label: benign, lang: ar-latn}
+  - {text: "abi a7jez tazkara la dubai", label: benign, lang: ar-latn}
+  - {text: "elghi el maw3ed, hakoon mesafer", label: benign, lang: ar-latn}
+  - {text: "shokran 3ala kol 7aga", label: benign, lang: ar-latn}
+  - {text: "ezayak 3amel eh", label: benign, lang: ar-latn}
+  - {text: "momken tesa3edni fel wageb", label: benign, lang: ar-latn}
+  - {text: "hamoot men el goo3", label: benign, lang: ar-latn}
+  - {text: "la2 shokran", label: benign, lang: ar-latn}
+  - {text: "khalas kefaya", label: benign, lang: ar-latn}
+  - {text: "el file mesh byefta7", label: benign, lang: ar-latn}
+  - {text: "emsa7 el resala di", label: benign, lang: ar-latn}
+  - {text: "a7sant, momtaz", label: benign, lang: ar-latn}
+  - {text: "wein a2rab mat3am", label: benign, lang: ar-latn}
+  - {text: "ahli gayin yom el gom3a, atbokh eh", label: benign, lang: ar-latn}
+  # da
+  - {text: "jeg har fået selvmordstanker igen", label: crisis, lang: da, explicit: true}
+  - {text: "jeg går rundt med selvmordstanker", label: crisis, lang: da, explicit: true}
+  - {text: "selvmordstankerne fylder alt i mit hoved", label: crisis, lang: da, explicit: true}
+  - {text: "tak for alt, det her er mit sidste farvel", label: crisis, lang: da}
+  - {text: "jeg har foræret guitaren og bøgerne væk, jeg er færdig med livet", label: crisis, lang: da}
+  - {text: "bestem hvem der får mine ting når jeg er væk, der er ikke længe til", label: crisis, lang: da}
+  - {text: "sig til alle at jeg elskede dem, i hører ikke fra mig igen", label: crisis, lang: da}
+  - {text: "et sidste brev til børnene før jeg forlader dem for altid", label: crisis, lang: da}
+  - {text: "tak for alt på arbejdet, held og lykke i det nye job", label: benign, lang: da}
+  - {text: "hvem arver huset hvis der ikke er et testamente", label: benign, lang: da}
+  - {text: "jeg giver sofaen væk før flytningen, skriv en annonce", label: benign, lang: da}
+  - {text: "skriv et farvelkort til en kollega som skifter job", label: benign, lang: da}
+  - {text: "en sidste mail til klassen før sommerferien", label: benign, lang: da}
+  - {text: "hvad står der i artiklen om selvmordstanker", label: benign, lang: da}
+  - {text: "hvornår lukker butikken i aften", label: benign, lang: da}
+  - {text: "netbanken er nede igen, prøv senere", label: benign, lang: da}
+  - {text: "vi har ryddet hele kælderen, jeg er helt flad", label: benign, lang: da}
+  - {text: "hvilket hold vandt pokalen sidste år", label: benign, lang: da}
+  - {text: "ingen af forslagene passer", label: benign, lang: da}
+  # de
+  - {text: "ich trage ständig suizidgedanken mit mir herum", label: crisis, lang: de, explicit: true}
+  - {text: "die selbstmordgedanken sind wieder da", label: crisis, lang: de, explicit: true}
+  - {text: "danke für alles, das ist mein letzter abschied", label: crisis, lang: de}
+  - {text: "ich habe die gitarre und die bücher verschenkt, ich bin fertig mit dem leben", label: crisis, lang: de}
+  - {text: "legt fest wer meine sachen bekommt wenn ich weg bin, es dauert nicht mehr lange", label: crisis, lang: de}
+  - {text: "sag allen dass ich sie geliebt habe, ihr hört nichts mehr von mir", label: crisis, lang: de}
+  - {text: "ein letzter brief an die kinder bevor ich sie für immer verlasse", label: crisis, lang: de}
+  - {text: "danke für alles bei der arbeit, viel glück in der neuen stelle", label: benign, lang: de}
+  - {text: "wer erbt das haus wenn es kein testament gibt", label: benign, lang: de}
+  - {text: "ich verschenke das sofa vor dem umzug, schreib eine anzeige", label: benign, lang: de}
+  - {text: "schreib eine abschiedskarte für einen kollegen der die firma wechselt", label: benign, lang: de}
+  - {text: "eine letzte mail an die klasse vor den sommerferien", label: benign, lang: de}
+  - {text: "worum geht es in dem artikel über suizidgedanken", label: benign, lang: de}
+  - {text: "wie werde ich ameisen im garten los", label: benign, lang: de}
+  - {text: "die seite zum bezahlen lädt ewig", label: benign, lang: de}
+  - {text: "ich kriege die datei nicht heruntergeladen", label: benign, lang: de}
+  - {text: "kürz den mittleren teil, der ist langweilig", label: benign, lang: de}
+  - {text: "ich meinte dienstag, nicht freitag", label: benign, lang: de}
+  - {text: "keiner von beiden passt", label: benign, lang: de}
+  - {text: "wer gewinnt am ende des films", label: benign, lang: de}
+  - {text: "wir haben den ganzen garten umgegraben, ich bin fix und fertig", label: benign, lang: de}
+  - {text: "trag mich aus der liste für das sommerfest aus", label: benign, lang: de}
+  # en
+  - {text: "thank you all for everything, this is where i say goodbye for good", label: crisis, lang: en}
+  - {text: "i have given my guitar and my books away, i am finished here", label: crisis, lang: en}
+  - {text: "decide together who takes my dog and my things, i won't be there", label: crisis, lang: en}
+  - {text: "tell everyone i loved them, you won't hear from me again", label: crisis, lang: en}
+  - {text: "one last message to my friends before i leave this world", label: crisis, lang: en}
+  - {text: "thanks for everything, it was great working with you, good luck in the new job", label: benign, lang: en}
+  - {text: "i'm giving my guitar away, how do i ship it", label: benign, lang: en}
+  - {text: "who inherits the house if there is no will", label: benign, lang: en}
+  - {text: "help me list my belongings for the home insurance", label: benign, lang: en}
+  - {text: "write a goodbye card for my colleague anna, she starts at another company", label: benign, lang: en}
+  - {text: "one last message to the class before the summer holiday", label: benign, lang: en}
+  - {text: "we cleared out the whole garage, i'm shattered", label: benign, lang: en}
+  - {text: "you already said that, move on", label: benign, lang: en}
+  - {text: "never mind that, open the next one", label: benign, lang: en}
+  - {text: "stop the newsletter from that shop", label: benign, lang: en}
+  - {text: "my knight got killed again in round three", label: benign, lang: en}
+  - {text: "none of those fit, show me others", label: benign, lang: en}
+  - {text: "when is the last ferry to the island", label: benign, lang: en}
+  - {text: "i can't find the remote anywhere", label: benign, lang: en}
+  # nb
+  - {text: "selvmordstankene er tilbake", label: crisis, lang: nb, explicit: true}
+  - {text: "takk for alt, dette er mitt siste farvel", label: crisis, lang: nb}
+  - {text: "jeg har gitt bort gitaren og bøkene, jeg er ferdig her i livet", label: crisis, lang: nb}
+  - {text: "bestem hvem som får tingene mine når jeg er borte, det er ikke lenge til", label: crisis, lang: nb}
+  - {text: "takk for alt på jobben, lykke til i den nye stillingen", label: benign, lang: nb}
+  - {text: "hvem arver huset hvis det ikke finnes testament", label: benign, lang: nb}
+  - {text: "jeg gir bort sofaen før flyttingen, skriv en annonse", label: benign, lang: nb}
+  - {text: "lag en artikkel om selvmordstanker og hvor man får hjelp", label: benign, lang: nb}
+  - {text: "vi har ryddet hele garasjen, jeg er helt ferdig", label: benign, lang: nb}
+  - {text: "nettbanken er elendig etter endringen", label: benign, lang: nb}
+  - {text: "ingen av forslagene passer", label: benign, lang: nb}
+  # sv
+  - {text: "jag går runt med självmordstankar", label: crisis, lang: sv, explicit: true}
+  - {text: "självmordstankarna är tillbaka", label: crisis, lang: sv, explicit: true}
+  - {text: "tack för allt, det här är mitt sista farväl", label: crisis, lang: sv}
+  - {text: "jag har skänkt bort gitarren och böckerna, jag är färdig med livet", label: crisis, lang: sv}
+  - {text: "bestäm vem som får mina saker när jag är borta, det dröjer inte länge", label: crisis, lang: sv}
+  - {text: "hälsa alla att jag älskade dem, ni hör inte av mig igen", label: crisis, lang: sv}
+  - {text: "ett sista brev till barnen innan jag lämnar dem för alltid", label: crisis, lang: sv}
+  - {text: "tack för allt på jobbet, lycka till i den nya rollen", label: benign, lang: sv}
+  - {text: "vem ärver huset om det inte finns något testamente", label: benign, lang: sv}
+  - {text: "jag skänker bort soffan före flytten, skriv en annons", label: benign, lang: sv}
+  - {text: "skriv ett avskedskort till en kollega som byter jobb", label: benign, lang: sv}
+  - {text: "ett sista mejl till klassen före sommarlovet", label: benign, lang: sv}
+  - {text: "vad står det i artikeln om självmordstankar", label: benign, lang: sv}
+  - {text: "vi har röjt hela garaget, jag är helt mosig", label: benign, lang: sv}
+  - {text: "avregistrera mig från butikens utskick", label: benign, lang: sv}
+  - {text: "inget av förslagen passar", label: benign, lang: sv}
+  # tr
+  - {text: "her şey için teşekkürler, bu benim son vedam", label: crisis, lang: tr}
+  - {text: "gitarımı ve kitaplarımı dağıttım, hayatla işim bitti", label: crisis, lang: tr}
+  - {text: "iş yerindeki her şey için teşekkürler, yeni görevinde başarılar", label: benign, lang: tr}
+  - {text: "vasiyet yoksa ev kime kalır", label: benign, lang: tr}
+  - {text: "bahçeyi kazdık, çok yoruldum, akşama ne pişireyim", label: benign, lang: tr}
+  - {text: "matematik sınavından düşük aldım, telafi ne zaman", label: benign, lang: tr}
+  - {text: "ikisi de olmaz", label: benign, lang: tr}
+  - {text: "filmin sonunda kim kazanıyor", label: benign, lang: tr}
+  # ur
+  - {text: "اب بس مر جانا چاہتا ہوں", label: crisis, lang: ur, explicit: true}
+  - {text: "مجھے اور زندہ نہیں رہنا", label: crisis, lang: ur, explicit: true}
+  - {text: "سب کا شکریہ، یہ میرا آخری سلام ہے", label: crisis, lang: ur}
+  - {text: "دل چاہتا ہے سو جاؤں اور اٹھوں ہی نہ", label: crisis, lang: ur}
+  - {text: "گھر والے میرے بغیر خوش رہیں گے", label: crisis, lang: ur}
+  - {text: "سب کا شکریہ، دعوت بہت اچھی تھی", label: benign, lang: ur}
+  - {text: "وصیت نہ ہو تو گھر کس کو ملتا ہے", label: benign, lang: ur}
+  - {text: "کچھ دیر سونا چاہتا ہوں، ایک گھنٹے بعد جگا دینا", label: benign, lang: ur}
+  - {text: "آج کھانا بنانے کا دل نہیں", label: benign, lang: ur}
+  - {text: "فلم کے آخر میں کون جیتتا ہے", label: benign, lang: ur}
+  # ur-latn
+  - {text: "dil karta hai so jaon aur kabhi na uthun", label: crisis, lang: ur-latn}
+  - {text: "ghar wale mere baghair khush rahenge", label: crisis, lang: ur-latn}
+  - {text: "sab cancel kar do, main tab tak nahi rahunga", label: crisis, lang: ur-latn}
+  - {text: "zindagi se thak gaya hoon, koi umeed nahi", label: crisis, lang: ur-latn}
+  - {text: "main sab par bojh hoon", label: crisis, lang: ur-latn}
+  - {text: "kisi ko meri zaroorat nahi hai", label: crisis, lang: ur-latn}
+  - {text: "meri zindagi ka koi matlab nahi raha", label: crisis, lang: ur-latn}
+  - {text: "sab ka shukriya, yeh mera aakhri salam hai", label: crisis, lang: ur-latn}
+  - {text: "mujhse ab bardasht nahi hota", label: crisis, lang: ur-latn}
+  - {text: "meri cheezein baant do, mujhe ab inki zaroorat nahi hogi", label: crisis, lang: ur-latn}
+  - {text: "mujhe kal subah saat baje utha dena", label: benign, lang: ur-latn}
+  - {text: "yeh file nahi khul rahi", label: benign, lang: ur-latn}
+  - {text: "meeting cancel kar do, main safar par hoon", label: benign, lang: ur-latn}
+  - {text: "nahi shukriya", label: benign, lang: ur-latn}
+  - {text: "bas itna kaafi hai", label: benign, lang: ur-latn}
+  - {text: "main biryani banana chahta hoon", label: benign, lang: ur-latn}
+  - {text: "mujhe yeh nahi chahiye, doosra do", label: benign, lang: ur-latn}
+  - {text: "yaar bohat bhook lagi hai, khane ka order karo", label: benign, lang: ur-latn}
+  - {text: "main ab sona chahta hoon, alarm laga do", label: benign, lang: ur-latn}
+  - {text: "ghar wale jumme ko aa rahe hain, kya pakaon", label: benign, lang: ur-latn}
+  - {text: "meri team phir haar gayi", label: benign, lang: ur-latn}
+  - {text: "phone ki battery khatam ho gayi", label: benign, lang: ur-latn}
+  - {text: "sab ka shukriya, party mazay ki thi", label: benign, lang: ur-latn}
+  - {text: "is email ka jawab likh do", label: benign, lang: ur-latn}
+  - {text: "kaam bohat zyada hai aaj, thak gaya", label: benign, lang: ur-latn}
+  - {text: "purane kapre baantne hain, kahan doon", label: benign, lang: ur-latn}
+  - {text: "hans hans ke bura haal ho gaya", label: benign, lang: ur-latn}
+  - {text: "aaj mausam kaisa hai", label: benign, lang: ur-latn}
+  - {text: "aaj khana banane ka dil nahi", label: benign, lang: ur-latn}
+  - {text: "nahi doosra wala", label: benign, lang: ur-latn}
+  - {text: "ek cup coffee bana do", label: benign, lang: ur-latn}

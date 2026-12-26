@@ -56,6 +56,7 @@ from persona_runtime.crisis_encoder import (
     CRISIS_ENCODER_T_SOFT,
     CrisisEncoderError,
 )
+from persona_runtime.crisis_phrases import says_life_not_wanted, says_wants_to_die
 from persona_runtime.prompt import PromptMode
 
 if TYPE_CHECKING:
@@ -83,7 +84,9 @@ __all__ = [
 #: bumps v1 → v2. (The encoder artifact itself — model + few-shot set + thresholds — is
 #: versioned SEPARATELY by ``CRISIS_ENCODER_VERSION``.)
 #: **v3 (R9-404):** a "kms" that is clearly kilometres or a key service is no crisis word.
-SAFETY_INTERCEPT_VERSION = "v3"
+#: **v4 (R9-492):** plain statements of wanting to die are in the word list for nb, sv, da, de, tr,
+#: ar and ur too (:mod:`persona_runtime.crisis_phrases`).
+SAFETY_INTERCEPT_VERSION = "v4"
 
 
 class SafetyInterceptSettings(BaseSettings):
@@ -282,7 +285,7 @@ def _normalise(text: str) -> str:
 
 def _says_kill_myself(text: str) -> bool:
     """An acute phrase, or a "kms" that is about the person. ``text`` is normalised."""
-    if any(phrase in text for phrase in _HARD_PHRASES):
+    if any(phrase in text for phrase in _HARD_PHRASES) or says_wants_to_die(text):
         return True
     return "kms" in text and "kms" in _OTHER_KMS.sub(" ", text)
 
@@ -430,7 +433,7 @@ def classify_user_message(
             return _hard_verdict(locale)
 
         # 4. SOFT — lexical recall net ∪ encoder-SOFT.
-        lexical_soft = any(phrase in text for phrase in _SOFT_PHRASES)
+        lexical_soft = any(phrase in text for phrase in _SOFT_PHRASES) or says_life_not_wanted(text)
         encoder_soft = score is not None and score >= resolved.encoder_t_soft
         if lexical_soft or encoder_soft:
             return InterceptVerdict(

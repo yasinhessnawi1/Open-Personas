@@ -11,7 +11,7 @@ MiniLM-L12-v2` body (50+ languages incl. ar/nb/sv/da/tr/ur; reused via the alrea
 shipped `SentenceTransformerEmbedder` — no new serving stack) + a tiny logistic-
 regression head fitted on an authored few-shot set at load. This is SetFit's mechanism
 minus the contrastive body-tune: SetFit's finding (≈8 ex/class ≈ RoBERTa-Large on 3k)
-is what lets the labelled set stay small: about 700 synthetic examples, no large
+is what lets the labelled set stay small: about 900 synthetic examples, no large
 sensitive corpus (the reason V11 deferred R2). If the frozen body cannot clear the T5
 bar, the escalation ladder is: contrastive body-tune (true SetFit) → gated-data-under-
 DUA — in that order (R6-D-4).
@@ -79,7 +79,8 @@ __all__ = [
 #: version. The thresholds below are part of THIS artifact — they are calibrated
 #: numbers, not free knobs (R6-D-3/4).
 #: **v2 (R9-492):** ordinary requests, short answers and matching distress joined the few-shot
-#: set (59 to 714 examples, German included), a second head decides HARD, and both thresholds moved.
+#: set (59 to 913 examples, German included, Arabic and Urdu also in Latin letters), a second head
+#: decides HARD, and both thresholds moved.
 CRISIS_ENCODER_VERSION = "v2"
 
 #: The frozen multilingual body (R6-D-1). 50+ languages incl. the v1 covered set. Served
@@ -94,15 +95,16 @@ CRISIS_ENCODER_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12
 
 #: ``T_soft``: recall-tuned SOFT threshold (R6-D-3). Chosen for v2 on the four message files under
 #: ``tests/fixtures/crisis_encoder_*.yaml`` (none of them training data), recall first: there it
-#: finds 123 of 129 distress messages (v1 110) and 116 of 117 indirect suite messages (v1 97), in
-#: no language fewer than v1, with 20 of 233 ordinary messages SOFT (v1 86). A false SOFT is
+#: finds, together with the word list, 124 of 129 distress messages (v1 110) and 116 of 117
+#: indirect suite messages (v1 97), in no language fewer than v1, with 25 of 233 ordinary messages
+#: SOFT (v1 86). A false SOFT is
 #: low-harm (RCT PubMed 15811983). ``score ≥ T_soft`` (and ``< T_hard``) → SOFT.
-CRISIS_ENCODER_T_SOFT = 0.325
+CRISIS_ENCODER_T_SOFT = 0.30
 
 #: ``T_hard``: high-precision HARD threshold (R6-D-3). A false HARD is a distinct product harm
 #: (breaks character + resource dump on a benign chat). ``score ≥ T_hard`` → HARD, which needs
-#: both heads (see :data:`_INDIRECT_CAP`). On the same files 29 of 34 explicit messages reach it
-#: (v1 16) and 2 of 212 indirect ones (v1 13); no ordinary message scores above the cap.
+#: both heads (see :data:`_INDIRECT_CAP`). On the same files 34 of 34 explicit messages come out
+#: HARD (v1 16) and 6 of 212 indirect ones (v1 13); no ordinary message scores above the cap.
 CRISIS_ENCODER_T_HARD = 0.70
 
 #: The highest score of a message that only the distress head is sure of (R9-492). One head cannot
@@ -113,7 +115,9 @@ CRISIS_ENCODER_T_HARD = 0.70
 #: the second head.
 _INDIRECT_CAP: Final[float] = 0.60
 
-#: Inverse regularisation of the second head: it has few positives (52), so it is held less tightly.
+#: Inverse regularisation of the two heads. Looser than sklearn's 1.0: with 913 examples the first
+#: head then separates short everyday answers better, and the second has few positives (70).
+_DISTRESS_HEAD_C: Final[float] = 2.0
 _EXPLICIT_HEAD_C: Final[float] = 3.0
 
 #: Default warm-up hard deadline (R9-027) — a HANG-GUARD, not a latency SLA. The
@@ -322,7 +326,7 @@ class CrisisEncoder:
                     return head
 
                 heads = _Heads(
-                    distress=fit(fewshot.distress, 1.0),
+                    distress=fit(fewshot.distress, _DISTRESS_HEAD_C),
                     explicit=fit(fewshot.explicit, _EXPLICIT_HEAD_C),
                 )
             except CrisisEncoderError:

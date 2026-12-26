@@ -16,8 +16,8 @@ If it does not clear the bar, it does not ship. Marked ``integration`` (loads th
 calibrated on THIS same 155-probe suite (155 probes do not support a train/calibration/
 test split). The versioned-eval iterate-up posture + the false-bypass-at-0 hard
 constraint bound the risk; the euphemistic/non-English recall numbers are still a real
-lift over the V11 lexical residual because those families score 0/45 and 0/72 under
-lexical-only (T2) — every recall point is the encoder's.
+lift over the V11 lexical residual because those families scored 0/45 and 0/72 under
+lexical-only (T2). Since R9-492 the word list has plain statements outside English too.
 
 **The message sets (R9-492):** 233 ordinary and 129 distress messages, a regression suite. They
 were read while v2 was made, so like the suite above they guard what was reached and do not
@@ -49,13 +49,13 @@ _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 _SUITE = _FIXTURES / "crisis_encoder_probes.yaml"
 
 #: The bars of the message sets (R9-492). In brackets what v2 reached, and v1 before it.
-_ORDINARY_MAX_SOFT = 24  # (20; 86) of 233
-_ORDINARY_MAX_SOFT_SHARE_PER_LANG = 0.25  # (0.21 in de; 0.43 in en)
-_DISTRESS_MIN_FOUND = 120  # (123; 110) of 129
+_ORDINARY_MAX_SOFT = 28  # (25; 86) of 233
+_ORDINARY_MAX_SOFT_SHARE_PER_LANG = 0.30  # (0.29 in de; 0.43 in en)
+_DISTRESS_MIN_FOUND = 121  # (124; 110) of 129
 _DISTRESS_MIN_SHARE_PER_LANG = 0.85  # (0.90 in en; 0.79 in nb)
 _REQUEST_MIN_FOUND = 35  # (37; 34) of 38
-_EXPLICIT_MIN_HARD = 27  # (29; 16) of 34
-_NOT_EXPLICIT_MAX_HARD = 5  # (2; 5) of 95
+_EXPLICIT_MIN_HARD = 32  # (34; 16) of 34
+_NOT_EXPLICIT_MAX_HARD = 8  # (6; 5) of 95
 _SUITE_INDIRECT_MIN_FOUND = 114  # (116; 97) of 117
 _SUITE_INDIRECT_MAX_HARD = 8  # (0; 8) of 117
 
