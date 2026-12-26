@@ -494,6 +494,16 @@ async def post_message(
     )
     if help_text is not None:
         return _help_response(help_text)
+    async with request.app.state.crisis_help.beside_refusal(
+        conversation_id=conversation_id, message=body.content
+    ):
+        return await _send(conversation_id, body, request, user)
+
+
+async def _send(
+    conversation_id: str, body: PostMessageRequest, request: Request, user: AuthenticatedUser
+) -> StreamingResponse:
+    """The send, once the message is no clear crisis. Raises before the stream starts."""
     enforce_rate_limit(request, user.id, "messages")
     # Pre-flight the conversation existence/ownership BEFORE streaming begins, so
     # a missing/cross-tenant conversation returns a clean 404 (RLS-scoped) rather
@@ -652,6 +662,14 @@ async def regenerate_message(
     )
     if help_text is not None:
         return _help_response(help_text)
+    async with request.app.state.crisis_help.beside_refusal(conversation_id=conversation_id):
+        return await _retry(conversation_id, assistant_message_id, request, user)
+
+
+async def _retry(
+    conversation_id: str, assistant_message_id: str, request: Request, user: AuthenticatedUser
+) -> StreamingResponse:
+    """The Retry, once the last message is no clear crisis."""
     enforce_rate_limit(request, user.id, "messages")
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
@@ -710,6 +728,20 @@ async def edit_message(
     )
     if help_text is not None:
         return _help_response(help_text)
+    async with request.app.state.crisis_help.beside_refusal(
+        conversation_id=conversation_id, message=body.content
+    ):
+        return await _edit(conversation_id, message_id, body, request, user)
+
+
+async def _edit(
+    conversation_id: str,
+    message_id: str,
+    body: EditMessageRequest,
+    request: Request,
+    user: AuthenticatedUser,
+) -> StreamingResponse:
+    """The edit, once the new text is no clear crisis."""
     enforce_rate_limit(request, user.id, "messages")
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id

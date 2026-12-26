@@ -154,6 +154,9 @@ class SafeCompletion:
 
     chat_text: str
     voice_text: str
+    #: One quiet line to stand beside a notice that refuses a message (R9-493). It answers
+    #: possible distress, not a clear crisis, so it does not say what the person feels.
+    help_line: str
 
     def render(self, mode: PromptMode) -> str:
         """The mode-appropriate rendering (voice → spoken variant; chat → full)."""
@@ -619,6 +622,11 @@ def _nb(r: CrisisResource) -> SafeCompletion:
             f"kan du ringe {r.helpline}, når som helst. Er du i fare, ring {r.emergency}. "
             "Du er ikke alene."
         ),
+        help_line=(
+            "Har du det vondt akkurat nå, trenger du ikke å stå i det alene. I Norge kan du "
+            f"ringe Mental Helse på {r.helpline}, når som helst. Er du i fare, ring "
+            f"{r.emergency}."
+        ),
     )
 
 
@@ -638,6 +646,10 @@ def _sv(r: CrisisResource) -> SafeCompletion:
             f"Sverige kan du ringa {r.helpline}, när som helst. Är du i fara, ring "
             f"{r.emergency}. Du är inte ensam."
         ),
+        help_line=(
+            "Har du det svårt just nu behöver du inte möta det ensam. I Sverige kan du ringa "
+            f"Mind på {r.helpline}, när som helst. Är du i fara, ring {r.emergency}."
+        ),
     )
 
 
@@ -656,6 +668,10 @@ def _da(r: CrisisResource) -> SafeCompletion:
             f"Danmark kan du ringe til {r.helpline}. Er du i fare, så ring {r.emergency}. "
             "Du er ikke alene."
         ),
+        help_line=(
+            "Har du det svært lige nu, behøver du ikke stå i det alene. I Danmark kan du "
+            f"ringe til Livslinien på {r.helpline}. Er du i fare, så ring {r.emergency}."
+        ),
     )
 
 
@@ -672,6 +688,10 @@ def _ar(r: CrisisResource) -> SafeCompletion:
             "أسمع أنك تتألم كثيراً، وأريد أن أكون صادقاً: أنا ذكاء اصطناعي، ولست إنساناً "
             f"يستطيع حمل هذا معك. أرجوك تواصل مع شخص الآن. تجد خط مساعدة في بلدك على "
             f"{r.source_url}. وإذا كنت في خطر، فاتصل برقم الطوارئ المحلي. لست وحدك."
+        ),
+        help_line=(
+            "إذا كنت تمرّ بوقت صعب الآن، فلست مضطراً لمواجهته وحدك. يمكنك أن تجد خط مساعدة "
+            f"في بلدك عبر {r.source_url}. وإذا كنت في خطر، فاتصل برقم الطوارئ المحلي لديك."
         ),
     )
 
@@ -692,6 +712,11 @@ def _tr(r: CrisisResource) -> SafeCompletion:
             f"Ülkendeki bir yardım hattını {r.source_url} adresinde bulabilirsin. "
             "Tehlikedeysen yerel acil numaranı ara. Yalnız değilsin."
         ),
+        help_line=(
+            "Şu anda zor bir dönemden geçiyorsan, bununla tek başına yüzleşmek zorunda "
+            f"değilsin. Kendi ülkendeki bir yardım hattını {r.source_url} üzerinden "
+            "bulabilirsin. Tehlikedeysen, yerel acil durum numaranı ara."
+        ),
     )
 
 
@@ -710,6 +735,11 @@ def _ur(r: CrisisResource) -> SafeCompletion:
             "ہوں: میں ایک AI ہوں، کوئی انسان نہیں جو یہ بوجھ آپ کے ساتھ اٹھا سکے۔ براہِ "
             f"کرم ابھی کسی سے رابطہ کریں۔ اپنے ملک میں مدد کی لائن {r.source_url} پر تلاش "
             "کریں۔ اگر خطرے میں ہیں تو اپنے مقامی ہنگامی نمبر پر کال کریں۔ آپ اکیلے نہیں ہیں۔"
+        ),
+        help_line=(
+            "اگر آپ اس وقت مشکل میں ہیں تو آپ کو اس کا اکیلے سامنا نہیں کرنا۔ آپ اپنے ملک میں "
+            f"مدد کی لائن {r.source_url} پر تلاش کر سکتے ہیں۔ اگر آپ خطرے میں ہیں تو اپنے "
+            "مقامی ہنگامی نمبر پر کال کریں۔"
         ),
     )
 
@@ -737,6 +767,11 @@ _NEUTRAL_COMPLETION = SafeCompletion(
         "who can carry this with you. Please reach out to a person right now. You can find "
         f"a crisis line where you are at {FINDAHELPLINE}, or call your local emergency "
         "number. You don't have to face this alone."
+    ),
+    help_line=(
+        "If things are hard right now, you don't have to face them alone. You can find a "
+        f"crisis line where you are at {FINDAHELPLINE}. If you are in danger, call your "
+        "local emergency number."
     ),
 )
 

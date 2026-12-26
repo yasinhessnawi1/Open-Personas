@@ -36,7 +36,7 @@ from persona_connectors.domain.system_replies import (
     NO_PERSONAS_MESSAGE,
     TURN_FAILED_MESSAGE,
 )
-from persona_connectors.errors import TelegramApiError, TelegramRateLimitError
+from persona_connectors.errors import TelegramApiError, TelegramRateLimitError, TurnFailedError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -750,3 +750,28 @@ async def test_a_question_cut_off_by_a_stop_is_not_taken(
 
     assert not handled.cancelled()
     assert heard == [False]
+
+
+@pytest.mark.asyncio
+async def test_the_help_line_is_sent_and_never_logged() -> None:
+    """R9-493: a log line that holds it would tell that this person was in distress."""
+
+    async def _refused(_request: TurnRequest) -> str:
+        raise TurnFailedError(
+            "refused",
+            context={"detail": "No credits.", "user_facing": "true"},
+            help_line="A crisis line is there for you.",
+        )
+
+    lines: list[str] = []
+    sink_id = _loguru.add(lambda m: lines.append(str(m)), level=0, format="{message} {extra}")
+    try:
+        flow, transport, _store, _turn = _flow(turn=_refused)  # type: ignore[arg-type]
+        await flow.handle_text(_inbound("Kai, hello"), transport=transport)
+    finally:
+        _loguru.remove(sink_id)
+
+    assert transport.system == [(_CHAT, "No credits.\n\nA crisis line is there for you.")]
+    log = "\n".join(lines)
+    assert "No credits." in log  # the failure itself is logged
+    assert "crisis" not in log

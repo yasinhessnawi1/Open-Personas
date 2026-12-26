@@ -22,6 +22,11 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **A help line beside a refused message in distress (R9-493).** When a message may show distress
+  and cannot be answered (no credits, the message limit, a turn that still runs), the notice also
+  names a help line in the persona's language. The refusal carries it as `context.help_line`; the
+  chat shows it, and the chat apps send it too. The message stays refused, and nothing else about
+  the limits changes. A chat app now also says when an answer is still being written in the web app.
 - **People as holograms, with lips that follow the voice.** Six people to start from, each with a
   face of their own, and you can change the hair, the top and the face until it is somebody new.
   In a voice call the persona itself is on the screen, and its mouth opens, widens and rounds with
