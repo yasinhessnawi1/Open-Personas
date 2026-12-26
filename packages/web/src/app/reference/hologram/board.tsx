@@ -8,12 +8,19 @@ import {
   type Hologram,
   readHologram,
 } from "@/lib/hologram/figure";
+import type { Role } from "@/lib/hologram/human/director";
 import { PEOPLE } from "@/lib/hologram/look";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { SAMPLES } from "./samples";
 
 const STATES: AgentVisualState[] = ["listening", "thinking", "speaking"];
+
+const BODIES: [string, Role | undefined][] = [
+  ["head and shoulders", undefined],
+  ["whole body", "whole"],
+  ["in a call", "call"],
+];
 
 const SHOWN: [string, Hologram][] = [
   ...PEOPLE.map((look, i): [string, Hologram] => [
@@ -35,10 +42,11 @@ function sampleLevel(): number {
 
 export function HologramBoard() {
   const [state, setState] = useState<AgentVisualState>("listening");
+  const [body, setBody] = useState<Role | undefined>("call");
   return (
     <div className="flex flex-col gap-6">
       <h1 className="type-title">Holograms</h1>
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         {STATES.map((value) => (
           <Button
             key={value}
@@ -49,6 +57,18 @@ export function HologramBoard() {
             onClick={() => setState(value)}
           >
             {value}
+          </Button>
+        ))}
+        {BODIES.map(([name, value]) => (
+          <Button
+            key={name}
+            type="button"
+            size="sm"
+            variant={value === body ? "default" : "outline"}
+            aria-pressed={value === body}
+            onClick={() => setBody(value)}
+          >
+            {name}
           </Button>
         ))}
       </div>
@@ -63,6 +83,7 @@ export function HologramBoard() {
               hologram={hologram}
               label={figure}
               state={state}
+              body={body}
               getLevel={sampleLevel}
               fallback={<span className="text-white/70">Loading</span>}
               className="h-96 w-full"

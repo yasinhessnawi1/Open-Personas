@@ -57,6 +57,7 @@ export function PersonaHologramHero({
         hologram={hologram}
         label={t("label", { name, figure: what })}
         state={making ? "thinking" : "listening"}
+        body="whole"
         fallback={<PersonaAvatar size="lg" persona={{ id: personaId, name }} />}
         className="size-full"
       />

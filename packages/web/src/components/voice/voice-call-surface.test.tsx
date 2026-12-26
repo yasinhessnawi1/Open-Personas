@@ -158,6 +158,7 @@ describe("VoiceCallSurface (V7 — binds the session)", () => {
       expect.objectContaining({
         hologram,
         state: "speaking",
+        body: "call",
         label: "Hologram of Astrid",
         getLevel: session.getPersonaLevel,
         getMouth: session.getPersonaMouth,

@@ -2,8 +2,7 @@
  * The head every `human` figure is made from: Google's GNM Head v4 (Apache-2.0),
  * packed for the browser (public/holograms/README.md). Lengths are metres.
  */
-const FILE = "/holograms/head.bin";
-const LOAD_MS = 30_000;
+import { type PackedArray, readPacked, sharedFile } from "./packed";
 
 /** Which part of the head a point belongs to. */
 export const PART = {
@@ -39,12 +38,13 @@ export const smooth = (x: number, from: number, to: number) => {
 };
 export const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
-const ARRAYS = {
-  int16: Int16Array,
-  uint16: Uint16Array,
-  uint8: Uint8Array,
-  int8: Int8Array,
-};
+interface Header {
+  base: PackedArray;
+  index: PackedArray;
+  part: PackedArray;
+  who: PackedArray & { scale: number[] };
+  face: PackedArray & { scale: number[]; names: string[] };
+}
 
 function withoutShoulders(base: Float32Array, index: Uint16Array): Uint16Array {
   const hidden = (i: number) => {
@@ -60,48 +60,23 @@ function withoutShoulders(base: Float32Array, index: Uint16Array): Uint16Array {
 }
 
 export function readModel(file: ArrayBuffer): HeadModel {
-  const size = new DataView(file).getUint32(0, true);
-  const header = JSON.parse(
-    new TextDecoder().decode(new Uint8Array(file, 4, size)),
-  );
-  const get = (key: string) => {
-    const { type, at, n } = header[key];
-    const Kind = ARRAYS[type as keyof typeof ARRAYS];
-    const start = 4 + size + at;
-    return new Kind(file.slice(start, start + n * Kind.BYTES_PER_ELEMENT));
-  };
-  const base = Float32Array.from(get("base"), (v) => (v / 32767) * 0.5);
-  const index = get("index") as Uint16Array;
+  const { header, get } = readPacked<Header>(file);
+  const base = Float32Array.from(get(header.base), (v) => (v / 32767) * 0.5);
+  const index = get(header.index) as Uint16Array;
   return {
     base,
     index,
     shown: withoutShoulders(base, index),
-    part: get("part") as Uint8Array,
-    who: get("who") as Int8Array,
+    part: get(header.part) as Uint8Array,
+    who: get(header.who) as Int8Array,
     whoScale: header.who.scale,
-    face: get("face") as Int8Array,
+    face: get(header.face) as Int8Array,
     faceScale: header.face.scale,
     shapes: header.face.names,
   };
 }
 
-let loading: Promise<HeadModel> | null = null;
-
-/** The model, fetched once per visit: every person on a page shares it. So one
- * figure that goes away must not stop the download for the others. */
-export function loadModel(): Promise<HeadModel> {
-  loading ??= fetch(FILE, { signal: AbortSignal.timeout(LOAD_MS) })
-    .then((response) => {
-      if (!response.ok) throw new Error(`hologram head: ${response.status}`);
-      return response.arrayBuffer();
-    })
-    .then(readModel)
-    .catch((error) => {
-      loading = null; // the next figure tries again
-      throw error;
-    });
-  return loading;
-}
+export const loadModel = sharedFile("/holograms/head.bin", readModel);
 
 /** The points of one person's head. */
 export function headPoints(model: HeadModel, face: number[]): Float32Array {

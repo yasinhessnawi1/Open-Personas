@@ -273,6 +273,7 @@ export function VoiceCallSurface({
                     hologram={hologram}
                     label={tHologram("ofPersona", { name: persona.name })}
                     state={state.agentState}
+                    body="call"
                     getLevel={getPersonaLevel}
                     getMouth={getPersonaMouth}
                     fallback={orb}

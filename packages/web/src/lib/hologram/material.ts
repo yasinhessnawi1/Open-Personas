@@ -10,6 +10,8 @@ export interface HologramUniforms {
   glitch: THREE.IUniform<number>;
   /** How much of the figure has been drawn, from the floor up, 0 to 1. */
   reveal: THREE.IUniform<number>;
+  /** How close together the scan lines are; more for a figure seen from afar. */
+  fine: THREE.IUniform<number>;
   /** The heights between which the light fades out at the bottom. */
   floor: THREE.IUniform<THREE.Vector2>;
 }
@@ -22,11 +24,13 @@ export function createUniforms(): HologramUniforms {
     level: { value: 0 },
     glitch: { value: 0 },
     reveal: { value: 1 },
+    fine: { value: 1 },
     floor: { value: new THREE.Vector2(-0.7, -0.36) },
   };
 }
 
 const VERTEX = `#include <morphtarget_pars_vertex>
+#include <skinning_pars_vertex>
 uniform float time, glitch, sway;
 #ifdef SHADED
 attribute float shade;
@@ -40,6 +44,10 @@ invariant gl_Position;
 void main() {
   vec3 transformed = position;
   #include <morphtarget_vertex>
+  vec3 objectNormal = normal;
+  #include <skinbase_vertex>
+  #include <skinnormal_vertex>
+  #include <skinning_vertex>
   vec4 world = modelMatrix * vec4(transformed, 1.0);
   vHeight = world.y;
   vShade = 1.0; vAlong = 0.0;
@@ -55,7 +63,7 @@ void main() {
   vAlong = strand.y; vShade = strand.z;
   vNormalObject = vec3(0.0, 1.0, 0.0);
   #else
-  vNormalObject = normalize(normal);
+  vNormalObject = normalize(objectNormal);
   #endif
   world.x += glitch * 0.022 * step(0.93, sin(world.y * 23.0 + time * 31.0))
     + sway * sin(time * 1.1 + world.y * 3.0 + world.x * 2.0) * 0.018 * (world.y + 0.6);
@@ -63,7 +71,7 @@ void main() {
   #ifdef RIBBON
   vNormalView = (viewMatrix * vec4(thread, 0.0)).xyz;
   #else
-  vNormalView = normalize(normalMatrix * normal);
+  vNormalView = normalize(normalMatrix * objectNormal);
   #endif
   vToEye = normalize(-view.xyz);
   gl_Position = projectionMatrix * view;
@@ -71,7 +79,7 @@ void main() {
 
 // Alpha is the brightness, never zero where there is light: with zero alpha a
 // real graphics card shows nothing at all, while software drawing looks right.
-const FRAGMENT = `uniform float time, level, gain, glitch, iris, reveal;
+const FRAGMENT = `uniform float time, level, gain, glitch, iris, reveal, fine;
 uniform vec2 floor;
 uniform vec3 tint, edge;
 varying vec3 vNormalView, vToEye, vNormalObject;
@@ -81,7 +89,7 @@ void main() {
   if (reveal < 1.0 && above > 0.0) discard;
   vec3 n = normalize(vNormalView);
   vec3 sun = normalize(vec3(-0.45, 0.6, 0.65));
-  float scan = 0.88 + 0.12 * sin(vHeight * 210.0 - time * 2.5);
+  float scan = 0.88 + 0.12 * sin(vHeight * 210.0 * fine - time * 2.5);
   float band = 1.0 - smoothstep(0.0, 0.06, abs(fract(vHeight * 0.35 - time * 0.11) - 0.5) * 2.0);
   #ifdef RIBBON
   // Light on a thread: brightest where it lies across the light.
@@ -113,6 +121,8 @@ export interface GlowOptions {
   shaded?: boolean;
   /** The geometry is threads of hair (`along` and `strand`). */
   ribbon?: boolean;
+  /** The bones that move the geometry (`skinIndex` and `skinWeight`). */
+  skeleton?: THREE.Skeleton;
 }
 
 /** A glowing part: one pass writes depth, so far sides do not shine through,
@@ -127,6 +137,7 @@ export function addGlow(
     iris = false,
     shaded = false,
     ribbon = false,
+    skeleton,
   }: GlowOptions = {},
 ): THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[] {
   const uniforms = {
@@ -154,7 +165,12 @@ export function addGlow(
     }),
   ];
   return passes.map((material, order) => {
-    const mesh = new THREE.Mesh(geometry, material);
+    const mesh = skeleton
+      ? new THREE.SkinnedMesh(geometry, material)
+      : new THREE.Mesh(geometry, material);
+    if (skeleton && mesh instanceof THREE.SkinnedMesh) {
+      mesh.bind(skeleton, new THREE.Matrix4());
+    }
     mesh.renderOrder = order;
     mesh.frustumCulled = false;
     parent.add(mesh);

@@ -21,12 +21,15 @@ export function HologramStill({
   hologram,
   label,
   fallback,
+  half = false,
   className,
 }: {
   personaId: string;
   hologram: Hologram;
   label: string;
   fallback: ReactNode;
+  /** A person down to the elbows instead of head and shoulders. */
+  half?: boolean;
   className?: string;
 }) {
   const [picture, setPicture] = useState<string | null>(null);
@@ -38,7 +41,9 @@ export function HologramStill({
       derivePersonaIdentityColor({ id: personaId }),
     );
     import("@/lib/hologram/still")
-      .then(({ hologramStill }) => hologramStill(JSON.parse(key), [r, g, b]))
+      .then(({ hologramStill }) =>
+        hologramStill(JSON.parse(key), [r, g, b], half),
+      )
       .then(
         (url) => !cancelled && setPicture(url),
         () => !cancelled && setPicture(null),
@@ -46,7 +51,7 @@ export function HologramStill({
     return () => {
       cancelled = true;
     };
-  }, [personaId, key]);
+  }, [personaId, key, half]);
 
   if (!picture) return fallback;
   return (
@@ -74,11 +79,13 @@ export function HologramAvatar({
   personaId,
   name,
   fallback,
+  half,
   className,
 }: {
   personaId: string;
   name: string;
   fallback: ReactNode;
+  half?: boolean;
   className?: string;
 }) {
   const hologram = useHologramOf(personaId);
@@ -89,6 +96,7 @@ export function HologramAvatar({
       hologram={hologram}
       label={name}
       fallback={fallback}
+      half={half}
       className={cn("rounded-full", className)}
     />
   );
