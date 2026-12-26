@@ -1,7 +1,6 @@
 import * as THREE from "three";
 import type { Hologram } from "./figure";
-import { createWhole } from "./human/body";
-import { createHuman } from "./human/human";
+import { createBust, createHeadAlone, createWhole } from "./human/body";
 import { createMade } from "./made";
 import { createUniforms, type HologramUniforms } from "./material";
 import { loadPerson } from "./person";
@@ -22,15 +21,14 @@ export async function buildFigure(
       shared.floor.value.set(-0.78, -0.69);
       return createMade(hologram.design, shared);
     case "human":
-      if (whole) {
-        try {
-          return await createWhole(hologram.look, shared, signal, detail);
-        } catch {
-          // The body did not load: head and shoulders are better than nothing.
-          signal.throwIfAborted();
-        }
+      try {
+        const create = whole ? createWhole : createBust;
+        return await create(hologram.look, shared, signal, detail);
+      } catch {
+        // The body did not load: a head is better than nothing.
+        signal.throwIfAborted();
+        return createHeadAlone(hologram.look, shared, signal, detail);
       }
-      return createHuman(hologram.look, shared, signal, detail);
     case "person":
       return loadPerson(shared, signal);
     case "robot":

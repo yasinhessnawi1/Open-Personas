@@ -103,25 +103,32 @@ it("lifts its hand to wave and lets it down again", async () => {
   expect(at("right_hand").y).toBeLessThan(at("right_elbow").y);
 });
 
-it("shows head and shoulders when the body does not load", async () => {
-  bodyLoads = false;
-  const uniforms = createUniforms();
-  const before = uniforms.floor.value.clone();
-  const figure = await buildFigure(HOLOGRAM, uniforms, signal, 0.2, true);
-  expect(figure.body).toBeUndefined();
-  expect(uniforms.floor.value).toEqual(before);
-  figure.tick({ time: 1, delta: 1, level: 0, state: "listening" });
-});
+it.each([true, false])(
+  "shows the head when the body does not load (whole: %s)",
+  async (whole) => {
+    bodyLoads = false;
+    const uniforms = createUniforms();
+    const before = uniforms.floor.value.clone();
+    const figure = await buildFigure(HOLOGRAM, uniforms, signal, 0.2, whole);
+    expect(figure.body).toBeUndefined();
+    expect(uniforms.floor.value).toEqual(before);
+    figure.tick({ time: 1, delta: 1, level: 0, state: "listening" });
+    let faces = 0;
+    figure.object.traverse((child) => {
+      if (child instanceof THREE.Mesh && child.morphTargetInfluences) faces++;
+    });
+    expect(faces).toBeGreaterThan(0);
+  },
+);
 
-it("loads the body only for a whole person, and once for all of them", async () => {
-  const urls = () => fetched.mock.calls.map(([url]) => url);
-  await buildFigure(HOLOGRAM, createUniforms(), signal, 0.2);
-  expect(urls()).toEqual(["/holograms/head.bin"]);
+it("loads the head and the body once for everyone, and only for people", async () => {
   await buildFigure({ figure: "oak" }, createUniforms(), signal, 0.2, true);
-  expect(urls()).toHaveLength(1);
+  expect(fetched).not.toHaveBeenCalled();
+  await buildFigure(HOLOGRAM, createUniforms(), signal, 0.2);
   await whole();
   await whole();
-  expect(urls()).toEqual(["/holograms/head.bin", "/holograms/body.bin"]);
+  const urls = fetched.mock.calls.map(([url]) => url);
+  expect(urls.sort()).toEqual(["/holograms/body.bin", "/holograms/head.bin"]);
 });
 
 it("stops when it is no longer wanted", async () => {

@@ -15,14 +15,16 @@ end of the header) and `n` for each array, then the arrays. The reader is
 
 ## body.bin
 
-Clothes, shoes and hands with a skeleton, for a `human` figure with a whole body. They are made
-from Google's GNM Body v4 (`v4_0/gnm_body.npz`, same source and licence as the head). **It was
+Clothes, shoes, hands and arms with a skeleton, for every `human` figure. They are made from
+Google's GNM Body v4 (`v4_0/gnm_body.npz`, same source and licence as the head). **It was
 changed:** the clothes are the model's skin moved outwards and smoothed, the points under them and
-the head were left out, 52 of the 64 joints and none of the 24 twist helpers are kept, and all
+the head were left out, a shirt collar, a hood and its cords were added, 52 of the 64 joints and none of the 24 twist helpers are kept, and all
 numbers were rounded to 8 or 16 bits. `head.bin` fits on its neck exactly, so a face stays the same.
 
 Format: as `head.bin`, with `shift` (from the head's numbers to the body's), `joints` and `parts`
-in the header. The reader is `src/lib/hologram/human/skeleton.ts`. The poses, the walk and the
+in the header. The reader is `src/lib/hologram/human/skeleton.ts`. There is one
+top, with how far along the sleeve each point is; `dress.ts` and `fabric.ts` make a T-shirt, a roll
+neck, a shirt or a hoodie of it, and draw folds, seams and buttons. The poses, the walk and the
 gestures are our own, in `pose.ts`.
 
 ## person.bin

@@ -13,8 +13,9 @@ export const PART = {
   tongue: 4,
 } as const;
 /** Points under this height are the model's own shoulders. */
-const NECK_END = 0.118;
+const NECK_END = 0.085;
 const NECK_WIDE = 0.17;
+const NECK_REACH = 0.095;
 
 export interface HeadModel {
   /** The average head. */
@@ -49,7 +50,7 @@ interface Header {
 function withoutShoulders(base: Float32Array, index: Uint16Array): Uint16Array {
   const hidden = (i: number) => {
     const [x, y, z] = [base[i * 3], base[i * 3 + 1], base[i * 3 + 2]];
-    return y < NECK_END || (y < NECK_WIDE && Math.hypot(x, z / 1.5) > 0.07);
+    return y < NECK_END || (y < NECK_WIDE && Math.hypot(x, z) > NECK_REACH);
   };
   const kept: number[] = [];
   for (let t = 0; t < index.length; t += 3) {

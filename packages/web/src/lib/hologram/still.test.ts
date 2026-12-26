@@ -83,13 +83,13 @@ function serve(body: (signal?: AbortSignal | null) => Promise<Response>) {
 }
 const BODY = "/holograms/body.bin";
 
-it("loads the body only for half a person, never for the face alone", async () => {
+it("draws a face and half a person apart, and loads nothing for an oak", async () => {
   const asked = serve(
     async () => new Response(new Uint8Array(readFileSync(`public${BODY}`))),
   );
-  const face = await hologramStill(PERSON, RED);
   await hologramStill({ figure: "oak" }, RED, true);
-  expect(asked).not.toContain(BODY);
+  expect(asked).toEqual([]);
+  const face = await hologramStill(PERSON, RED);
   expect(await hologramStill(PERSON, RED, true)).not.toBe(face);
   expect(asked).toContain(BODY);
 });

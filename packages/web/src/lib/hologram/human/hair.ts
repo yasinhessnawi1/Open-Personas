@@ -12,16 +12,74 @@ interface Style {
   /** How far a thread stands off the skin where it starts. */
   lift: number;
   wide: number;
+  /** Threads gather in this many locks, and how much at the tips (0 to 1). */
+  locks?: number;
+  gather?: number;
+  /** How far a lock swings from side to side (metres), and how often. */
+  wave?: number;
+  waves?: number;
 }
 
 const STYLES: Record<Exclude<HairStyle, "bald">, Style> = {
   buzz: { count: 5200, length: 0.006, steps: 3, lift: 0.9, wide: 0.0007 },
-  short: { count: 5200, length: 0.03, steps: 7, lift: 0.7, wide: 0.0011 },
-  swept: { count: 4800, length: 0.066, steps: 10, lift: 0.75, wide: 0.0012 },
-  bob: { count: 4200, length: 0.2, steps: 16, lift: 0.32, wide: 0.0014 },
-  long: { count: 4800, length: 0.29, steps: 22, lift: 0.3, wide: 0.0014 },
-  curls: { count: 3600, length: 0.075, steps: 22, lift: 0.85, wide: 0.0012 },
-  bun: { count: 4200, length: 0.17, steps: 15, lift: 0.12, wide: 0.0011 },
+  short: {
+    count: 5200,
+    length: 0.03,
+    steps: 7,
+    lift: 0.7,
+    wide: 0.0011,
+    locks: 420,
+    gather: 0.55,
+  },
+  swept: {
+    count: 5200,
+    length: 0.085,
+    steps: 13,
+    lift: 0.8,
+    wide: 0.0012,
+    locks: 260,
+    gather: 0.6,
+  },
+  bob: {
+    count: 5200,
+    length: 0.2,
+    steps: 18,
+    lift: 0.3,
+    wide: 0.0013,
+    locks: 170,
+    gather: 0.6,
+    wave: 0.003,
+    waves: 1.2,
+  },
+  long: {
+    count: 5600,
+    length: 0.3,
+    steps: 26,
+    lift: 0.28,
+    wide: 0.0014,
+    locks: 150,
+    gather: 0.72,
+    wave: 0.008,
+    waves: 2.4,
+  },
+  curls: {
+    count: 3600,
+    length: 0.075,
+    steps: 22,
+    lift: 0.85,
+    wide: 0.0012,
+    locks: 620,
+    gather: 0.75,
+  },
+  bun: {
+    count: 4200,
+    length: 0.17,
+    steps: 15,
+    lift: 0.12,
+    wide: 0.0011,
+    locks: 220,
+    gather: 0.35,
+  },
 };
 
 /** Where the hair parts, and where a bun is tied. */
@@ -211,6 +269,7 @@ function growth(style: HairStyle, root: Root, length: number): Growth {
   const low = smooth(height, 0.33, 0.23);
   const front = smooth(depth, 0.02, 0.09);
   const top = smooth(height, 0.35, 0.39);
+  const behind = smooth(-depth, -0.015, 0.03);
   const side = at[0] >= PARTING ? 1 : -1;
   switch (style) {
     case "short":
@@ -227,8 +286,9 @@ function growth(style: HairStyle, root: Root, length: number): Growth {
     case "swept":
       return {
         length: length * mix(1, 0.16, smooth(height, 0.365, 0.33)),
-        toward: [-0.32, 0.1, -1],
-        fall: 0.25,
+        // Up and back over the top, then down along the back of the head.
+        toward: [-0.22, 0.12, -1],
+        fall: mix(0.25, 0.9, smooth(-depth, -0.02, 0.05)),
         parts: false,
       };
     case "bob":
@@ -241,7 +301,12 @@ function growth(style: HairStyle, root: Root, length: number): Growth {
                 0.03,
                 (height - 0.205) * 1.28 + Math.abs(at[0] - PARTING) * 0.1,
               ),
-        toward: [side * 0.9, -0.35, mix(-0.3, -0.2, front)],
+        // The parting ends at the crown; behind it hair falls straight down.
+        toward: [
+          mix(side * 0.9, at[0] * 5, behind),
+          -0.35,
+          mix(mix(-0.3, -0.2, front), -0.9, behind),
+        ],
         fall: 3,
         parts: true,
       };
@@ -327,6 +392,60 @@ function curl(path: Float32Array, steps: number, random: () => number): void {
   }
 }
 
+/** What the threads of one lock share. */
+interface Lock {
+  root: Point;
+  path: Float32Array;
+  phase: number;
+  stray: [number, number];
+  tone: number;
+  grown: number;
+}
+
+/** The lock whose root is closest. */
+function closestLock(locks: Lock[], [x, y, z]: Point): Lock | null {
+  let best: Lock | null = null;
+  let near = Number.POSITIVE_INFINITY;
+  for (const lock of locks) {
+    const [a, b, c] = lock.root;
+    const d = (a - x) ** 2 + (b - y) ** 2 + (c - z) ** 2;
+    if (d < near) [best, near] = [lock, d];
+  }
+  return best;
+}
+
+/** Pulls a thread towards the middle of its lock, more at the tip. */
+function gatherIn(path: Float32Array, lock: Lock, steps: number, much: number) {
+  for (let i = 1; i < steps; i++) {
+    const pull = much * smooth(i / (steps - 1), 0.05, 0.9);
+    for (let c = i * 3; c < i * 3 + 3; c++) {
+      path[c] = mix(path[c], lock.path[c], pull);
+    }
+  }
+}
+
+/** Swings a lock from side to side, around the head and a little outwards. */
+function swing(
+  path: Float32Array,
+  steps: number,
+  phase: number,
+  { wave = 0, waves = 0 }: Style,
+): void {
+  for (let i = 1; i < steps; i++) {
+    const t = i / (steps - 1);
+    const [x, z] = [path[i * 3], path[i * 3 + 2] - CENTRE[2]];
+    const r = Math.hypot(x, z) || 1;
+    const angle = phase + t * waves * 2 * Math.PI;
+    const size = wave * smooth(t, 0.15, 0.6);
+    const [round, out] = [
+      Math.sin(angle) * size,
+      (0.5 + 0.5 * Math.cos(angle)) * size,
+    ];
+    path[i * 3] += (z * round + x * out) / r;
+    path[i * 3 + 2] += (-x * round + z * out) / r;
+  }
+}
+
 /** Hair as thin ribbons that grow from the scalp, fall, and stay off the head.
  * `detail` is the share of the threads to make. */
 export function hair(
@@ -337,7 +456,8 @@ export function hair(
   detail = 1,
 ): THREE.BufferGeometry | null {
   if (style === "bald") return null;
-  const { length, steps, lift, ...full } = STYLES[style];
+  const full = STYLES[style];
+  const { length, steps, lift, gather = 0 } = full;
   // Fewer threads are wider, so they still cover the head.
   const count = Math.round(full.count * detail);
   const wide = full.wide / detail ** 0.7;
@@ -348,18 +468,19 @@ export function hair(
   const path = new Float32Array(steps * 3);
   const loose = style === "long" || style === "bob" ? 0.011 : 0.008;
 
-  for (let k = 0; k < count; k++) {
-    const root = pickRoot();
-    const grow = growth(style, root, length * (0.78 + random() * 0.3));
+  const clings = style === "long" || style === "bob" || style === "swept";
+  /** Lets one thread grow from its root into `path`. */
+  const letGrow = (
+    root: Root,
+    grown: number,
+    stray: number[],
+    puff: number,
+  ) => {
+    const grow = growth(style, root, length * grown);
     const side = root.at[0] >= PARTING ? 1 : -1;
-    const stray = [random(), random()].map(
-      (r) => (r - 0.5) * (grow.parts ? 0.105 : 0.35),
-    );
-    const puff = 0.002 + random() * (style === "bun" ? 0.004 : loose);
     const step = grow.length / (steps - 1);
     let place = root.at;
     let way = root.normal.map((n) => n * lift) as Point;
-
     for (let i = 0; i < steps; i++) {
       const t = i / (steps - 1);
       path.set(place, i * 3);
@@ -369,8 +490,16 @@ export function hair(
         place = place.map((v, c) => v + (KNOT[c] - v) * share) as Point;
       } else {
         const bend = 0.35 * Math.min(1, t * 2.2 + 0.15);
-        const sideways = grow.parts ? 1 - smooth(t, 0.12, 0.42) : 1;
-        const [x, y, z] = grow.toward;
+        // Once past the ears long hair only hangs.
+        const hangs = style === "long" ? smooth(place[1], 0.31, 0.37) : 1;
+        const sideways = grow.parts ? hangs * (1 - smooth(t, 0.12, 0.42)) : 1;
+        const x = grow.toward[0];
+        let [, y, z] = grow.toward;
+        if (style === "swept") {
+          // Over the crown it turns down along the back of the head.
+          const over = smooth(-place[2], 0.0, 0.07);
+          [y, z] = [mix(y, -1.5, over), mix(z, -0.25, over)];
+        }
         way = [
           mix(way[0], x * sideways + stray[0], bend),
           mix(way[1], y - grow.fall * t * 2.2, bend),
@@ -387,15 +516,70 @@ export function hair(
       }
       const { limit, r } = reach(...place);
       const need = limit + puff * smooth(t, 0, 0.35) + 0.0012;
-      if (r < need) {
-        place = place.map(
-          (v, c) => CENTRE[c] + ((v - CENTRE[c]) * need) / r,
+      // Its own weight keeps falling hair close to the head; long hair leaves
+      // it little by little below the ears.
+      const free =
+        style === "long" ? smooth(0.32 - place[1], 0, 0.12) * 0.07 : 0;
+      const most = clings ? need + 0.01 + free : Number.POSITIVE_INFINITY;
+      const want = r < need ? need : r > most ? mix(r, most, 0.5) : r;
+      if (want !== r) {
+        const next = place.map(
+          (v, c) => CENTRE[c] + ((v - CENTRE[c]) * want) / r,
         ) as Point;
+        // It goes on the way it lies now, not the way it was held back from.
+        if (r > most)
+          way = next.map((v, c) => (v - path[i * 3 + c]) / step) as Point;
+        place = next;
       }
     }
+  };
+
+  const spread = style === "long" || style === "bob" ? 0.105 : 0.35;
+  const astray = () => (random() - 0.5) * spread;
+  const locks: Lock[] = [];
+  for (let k = 0; k < (full.locks ?? 0); k++) {
+    const root = pickRoot();
+    const lock: Lock = {
+      root: root.at,
+      path: new Float32Array(path.length),
+      phase: random() * 2 * Math.PI,
+      stray: [astray(), astray()],
+      tone: 0.72 + random() * 0.5,
+      grown: 0.84 + random() * 0.24,
+    };
+    letGrow(
+      root,
+      lock.grown,
+      lock.stray,
+      0.002 + loose * (0.3 + random() * 0.7),
+    );
+    lock.path.set(path);
+    locks.push(lock);
+  }
+
+  for (let k = 0; k < count; k++) {
+    const root = pickRoot();
+    const lock = closestLock(locks, root.at);
+    const under = random(); // 0 next to the skin, 1 on the outside
+    const stray = [0, 1].map((c) => astray() * 0.5 + (lock?.stray[c] ?? 0));
+    const grown = (lock?.grown ?? 0.93) * (0.9 + random() * 0.14);
+    const puff = 0.002 + under * (style === "bun" ? 0.004 : loose);
+    letGrow(root, grown, stray, puff);
+    // A few threads stay out of their lock, as in real hair.
+    const alone = random() < 0.08 ? 0.3 : 1;
+    if (lock) gatherIn(path, lock, steps, gather * alone * mix(0.6, 1, under));
     if (style === "bun" && k > count * 0.8) wind(path, steps, random);
     if (style === "curls") curl(path, steps, random);
-    ribbons.set(k, path, wide, 0.55 + random() * 0.6);
+    if (full.wave) {
+      swing(path, steps, lock?.phase ?? 0, full);
+      const side = root.at[0] >= PARTING ? 1 : -1;
+      for (let i = 1; i < steps; i++) {
+        const [x, y, z] = path.subarray(i * 3, i * 3 + 3);
+        path.set(clearOfFace([x, y, z], puff, side), i * 3);
+      }
+    }
+    const tone = (lock?.tone ?? 0.95) * mix(0.5, 1.15, under);
+    ribbons.set(k, path, wide, tone * (0.85 + random() * 0.3));
   }
   return ribbons.geometry();
 }

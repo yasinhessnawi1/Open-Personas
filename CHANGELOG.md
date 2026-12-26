@@ -26,12 +26,16 @@ Per-spec entries are added by the close-out phase of each spec.
   face of their own, and you can change the hair, the top and the face until it is somebody new.
   In a voice call the persona itself is on the screen, and its mouth opens, widens and rounds with
   what it says, worked out on your device. The head is Google's GNM Head v4 (Apache-2.0).
+- **Better hair and clothes for people.** Hair falls in locks and waves and is closed at the back,
+  and swept hair lies along the head. There are now four different tops: a T-shirt with bare arms, a
+  ribbed roll neck, a shirt with a collar, buttons and a pocket, and a hoodie with a hood, cords and a
+  pouch. Cloth has folds and seams, and shoes have soles and laces. The small pictures wear the same.
 - **A persona that looks like a person has a whole body.** It stands on the persona's page from head
   to shoes and greets you. In a call it decides by itself what to do: it steps back to wave, comes
   closer when its voice is calm, opens its arms when it is lively, and walks about while it thinks.
   The large avatar shows it down to the elbows; small ones keep the face. The body is one more
-  download of about 0.3 MB, only where it is shown. If it does not load, head and shoulders are shown
-  as before, and reduced motion gives a still figure.
+  download of about 0.5 MB for everyone on the page together. If it does not load, only the head is
+  shown, and reduced motion gives a still figure.
 - **A persona has a 3D hologram, made from who it is.** A new persona gets its own figure, designed
   from its identity: a lighthouse for a lighthouse keeper, an owl for a night tutor. Make another at
   any time, or pick a person, a robot, an oak or a star. It is drawn live on your device in the

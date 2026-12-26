@@ -2,8 +2,7 @@ import * as THREE from "three";
 import { chance, type HologramLook } from "../look";
 import { addGlow, type HologramUniforms } from "../material";
 import { type Mouth, SHUT } from "../mouth";
-import type { Figure, FigureFrame } from "../shapes";
-import { clothes } from "./clothes";
+import type { FigureFrame } from "../shapes";
 import { eyebrows, hair } from "./hair";
 import {
   type HeadModel,
@@ -157,23 +156,4 @@ export async function createHead(
       );
     },
   };
-}
-
-/** A person: head and shoulders. */
-export async function createHuman(
-  look: HologramLook,
-  shared: HologramUniforms,
-  signal: AbortSignal,
-  detail = 1,
-): Promise<Figure> {
-  const head = await createHead(look, shared, signal, detail);
-  head.object.position.y = PIVOT;
-  const object = new THREE.Group();
-  object.add(head.object);
-  for (const { geometry, gain } of clothes(look.top, look.shoulders)) {
-    addGlow(object, geometry, shared, { gain });
-  }
-  object.scale.setScalar(2.7);
-  object.position.y = -0.6;
-  return { object, tick: head.tick };
 }
