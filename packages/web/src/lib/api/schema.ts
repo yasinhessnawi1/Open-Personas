@@ -4372,6 +4372,46 @@ export interface components {
       started: boolean;
     };
     /**
+     * HologramLook
+     * @description What a ``human`` figure looks like (Spec HG0).
+     *
+     *     Someone picks it; it is never worked out from a name, a gender or an origin, and there is
+     *     no way to make one from a photo. The lists only ever grow: stored personas name them.
+     *
+     *     Attributes:
+     *         face: 32 numbers that move the points of an average head; 0 is the average.
+     *         hair: The hair style.
+     *         top: What the figure wears.
+     *         shoulders: How broad the shoulders are; 1 is the average.
+     */
+    HologramLook: {
+      /** Face */
+      face: number[];
+      /**
+       * Hair
+       * @enum {string}
+       */
+      hair:
+        | "bald"
+        | "buzz"
+        | "short"
+        | "swept"
+        | "bob"
+        | "long"
+        | "curls"
+        | "bun";
+      /**
+       * Top
+       * @enum {string}
+       */
+      top: "round" | "roll" | "shirt" | "hoodie";
+      /**
+       * Shoulders
+       * @default 1
+       */
+      shoulders: number;
+    };
+    /**
      * HologramPart
      * @description One simple solid of a made hologram (Spec HG0).
      *
@@ -5630,23 +5670,26 @@ export interface components {
      * PersonaHologram
      * @description Which 3D figure stands for this persona (Spec HG0).
      *
-     *     A figure is one from the library we made, or ``made``: a :class:`HologramDesign` of
-     *     simple solids a language model wrote from the persona's identity. Neither can carry a
-     *     picture, a link or a description for a generator, so no real person can be copied
-     *     through it. Like :class:`PersonaPresentation` it is never derived from a name.
+     *     A figure is one from the library we made; ``human``: a person with the
+     *     :class:`HologramLook` someone picked; or ``made``: a :class:`HologramDesign` of simple
+     *     solids a language model wrote from the persona's identity. None can carry a picture, a
+     *     link or a description for a generator, so no real person can be copied through it.
+     *     Like :class:`PersonaPresentation` it is never derived from a name.
      *
      *     Attributes:
-     *         figure: The library figure's id, or ``made``. A figure is only ever added here,
+     *         figure: The library figure's id, ``human`` or ``made``. A figure is only ever added here,
      *             never renamed or removed: stored personas name it.
      *         design: The made figure. Needed when ``figure`` is ``made``, refused otherwise.
+     *         look: The human figure. Needed when ``figure`` is ``human``, refused otherwise.
      */
     PersonaHologram: {
       /**
        * Figure
        * @enum {string}
        */
-      figure: "person" | "robot" | "oak" | "star" | "made";
+      figure: "person" | "robot" | "oak" | "star" | "human" | "made";
       design?: components["schemas"]["HologramDesign"] | null;
+      look?: components["schemas"]["HologramLook"] | null;
     };
     /**
      * PersonaInvitePreview

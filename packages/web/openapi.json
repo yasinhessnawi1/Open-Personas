@@ -7707,6 +7707,52 @@
         "title": "HologramDesignAccepted",
         "description": "The answer to asking for a new hologram; it appears on a later read of the persona.\n\n``started`` is false when one was already being made for this persona, so this request\nbegan nothing."
       },
+      "HologramLook": {
+        "properties": {
+          "face": {
+            "items": {
+              "type": "number",
+              "maximum": 3.0,
+              "minimum": -3.0
+            },
+            "type": "array",
+            "maxItems": 32,
+            "minItems": 32,
+            "title": "Face"
+          },
+          "hair": {
+            "type": "string",
+            "enum": [
+              "bald",
+              "buzz",
+              "short",
+              "swept",
+              "bob",
+              "long",
+              "curls",
+              "bun"
+            ],
+            "title": "Hair"
+          },
+          "top": {
+            "type": "string",
+            "enum": ["round", "roll", "shirt", "hoodie"],
+            "title": "Top"
+          },
+          "shoulders": {
+            "type": "number",
+            "maximum": 1.25,
+            "minimum": 0.8,
+            "title": "Shoulders",
+            "default": 1.0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["face", "hair", "top"],
+        "title": "HologramLook",
+        "description": "What a ``human`` figure looks like (Spec HG0).\n\nSomeone picks it; it is never worked out from a name, a gender or an origin, and there is\nno way to make one from a photo. The lists only ever grow: stored personas name them.\n\nAttributes:\n    face: 32 numbers that move the points of an average head; 0 is the average.\n    hair: The hair style.\n    top: What the figure wears.\n    shoulders: How broad the shoulders are; 1 is the average."
+      },
       "HologramPart": {
         "properties": {
           "shape": {
@@ -9858,7 +9904,7 @@
         "properties": {
           "figure": {
             "type": "string",
-            "enum": ["person", "robot", "oak", "star", "made"],
+            "enum": ["person", "robot", "oak", "star", "human", "made"],
             "title": "Figure"
           },
           "design": {
@@ -9870,13 +9916,23 @@
                 "type": "null"
               }
             ]
+          },
+          "look": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HologramLook"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": ["figure"],
         "title": "PersonaHologram",
-        "description": "Which 3D figure stands for this persona (Spec HG0).\n\nA figure is one from the library we made, or ``made``: a :class:`HologramDesign` of\nsimple solids a language model wrote from the persona's identity. Neither can carry a\npicture, a link or a description for a generator, so no real person can be copied\nthrough it. Like :class:`PersonaPresentation` it is never derived from a name.\n\nAttributes:\n    figure: The library figure's id, or ``made``. A figure is only ever added here,\n        never renamed or removed: stored personas name it.\n    design: The made figure. Needed when ``figure`` is ``made``, refused otherwise."
+        "description": "Which 3D figure stands for this persona (Spec HG0).\n\nA figure is one from the library we made; ``human``: a person with the\n:class:`HologramLook` someone picked; or ``made``: a :class:`HologramDesign` of simple\nsolids a language model wrote from the persona's identity. None can carry a picture, a\nlink or a description for a generator, so no real person can be copied through it.\nLike :class:`PersonaPresentation` it is never derived from a name.\n\nAttributes:\n    figure: The library figure's id, ``human`` or ``made``. A figure is only ever added here,\n        never renamed or removed: stored personas name it.\n    design: The made figure. Needed when ``figure`` is ``made``, refused otherwise.\n    look: The human figure. Needed when ``figure`` is ``human``, refused otherwise."
       },
       "PersonaInvitePreview": {
         "properties": {
