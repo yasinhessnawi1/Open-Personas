@@ -210,6 +210,72 @@ async def test_anthropic_itself_gets_no_marker_as_its_price_is_not_known(stream:
     assert marked["system"] == _STABLE + _REST
 
 
+def _chat(standing: int, last: object = "answer 2") -> list[ConversationMessage]:
+    """A system message, two turns, the current message, and a round with a tool after it."""
+    system, _ = _prompt()
+    hints = PromptCacheHints(len(_STABLE), "s-1", standing_messages=standing)
+    said: list[tuple[str, object]] = [
+        ("user", "message 1"),
+        ("assistant", "answer 1"),
+        ("user", "message 2"),
+        ("assistant", last),
+        ("user", "now"),
+    ]
+    return [
+        system.model_copy(update={"metadata": hints.as_metadata()}),
+        *(
+            ConversationMessage(role=role, content=content, created_at=_NOW)  # type: ignore[arg-type]
+            for role, content in said
+        ),
+    ]
+
+
+@both_paths
+async def test_the_messages_that_stand_are_marked_at_their_end(stream: bool) -> None:
+    request, _ = await _ask(_backend("openrouter", _CLAUDE), _chat(5), stream=stream)
+    messages = request["messages"]
+    assert str(messages).count("cache_control") == 2
+    assert messages[4]["content"] == [{"type": "text", "text": "answer 2", **_MARK}]
+    assert messages[5] == {"role": "user", "content": "now"}
+    assert messages[1]["content"] == "message 1"
+
+
+async def test_an_empty_last_answer_cannot_hold_the_marker_so_the_one_before_does() -> None:
+    request, _ = await _ask(_backend("openrouter", _CLAUDE), _chat(5, ""), stream=True)
+    assert request["messages"][3]["content"] == [{"type": "text", "text": "message 2", **_MARK}]
+    assert request["messages"][4]["content"] == ""
+
+
+async def test_the_marker_is_on_the_text_of_a_message_with_a_picture() -> None:
+    from persona.backends.openai_compat import _with_cache_marker
+
+    text = {"type": "text", "text": "look"}
+    picture = {"type": "image_url", "image_url": {"url": "data:,"}}
+    messages = [
+        {"role": "system", "content": "rules"},
+        {"role": "user", "content": [text, picture]},
+        {"role": "user", "content": "now"},
+    ]
+    marked = _with_cache_marker(messages, PromptCacheHints(5, "s-1", standing_messages=2))
+    assert marked[1]["content"] == [{**text, **_MARK}, picture]
+    assert messages[1]["content"] == [text, picture]
+
+
+async def test_at_the_first_message_only_the_system_message_is_marked() -> None:
+    system, *_, now = _chat(1)
+    request, _ = await _ask(_backend("openrouter", _CLAUDE), [system, now], stream=True)
+    assert str(request["messages"]).count("cache_control") == 1
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "openai", "anthropic"])
+async def test_nobody_else_sees_the_place_of_the_messages_that_stand(provider: str) -> None:
+    if provider == "anthropic":
+        request, _ = await _ask_anthropic(_chat(5), stream=True)
+    else:
+        request, _ = await _ask(_backend(provider), _chat(5), stream=True)
+    assert "cache_control" not in str(request)
+
+
 # ----- the counts ------------------------------------------------------------------------
 
 

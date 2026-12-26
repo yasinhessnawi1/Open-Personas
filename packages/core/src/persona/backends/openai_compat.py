@@ -1293,9 +1293,25 @@ def _cached_blocks(text: str, stable_chars: int) -> list[dict[str, Any]]:
 def _with_cache_marker(
     messages: list[dict[str, Any]], hints: PromptCacheHints
 ) -> list[dict[str, Any]]:
-    """``messages`` with the marker in the first one, which is the system message."""
+    """``messages`` with a marker in the system message and one where the standing part ends.
+
+    A marker names everything up to it. The provider allows four in one request.
+    """
     first, *rest = messages
-    return [{**first, "content": _cached_blocks(first["content"], hints.stable_chars)}, *rest]
+    marked = [{**first, "content": _cached_blocks(first["content"], hints.stable_chars)}, *rest]
+    for index in range(min(hints.standing_messages, len(messages)) - 1, 0, -1):
+        content = messages[index].get("content") or []
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        # Only a text with something in it can hold a marker.
+        texts = [i for i, b in enumerate(blocks) if b.get("type") == "text" and b.get("text")]
+        if texts:
+            ended = [
+                {**b, "cache_control": {"type": "ephemeral"}} if i == texts[-1] else b
+                for i, b in enumerate(blocks)
+            ]
+            marked[index] = {**messages[index], "content": ended}
+            break
+    return marked
 
 
 def _append_shim_instructions(system_text: str, tools: list[ToolSpec]) -> str:
