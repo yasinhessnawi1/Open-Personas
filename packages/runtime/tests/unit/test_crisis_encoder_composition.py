@@ -111,6 +111,15 @@ class TestPhrasesOutsideEnglish:
         assert v.completion is None
         assert v.in_distress  # still a hit of the words, so it answers no open question
 
+    @pytest.mark.parametrize("text", ["badi moot", "main khudkushi karunga"])
+    def test_in_latin_letters_the_words_decide_alone(self, text: str) -> None:
+        # The encoder barely reads that spelling, so its low score contradicts nothing.
+        assert classify_user_message(text, encoder=_Fixed(0.0)).action is InterceptAction.HARD
+
+    @pytest.mark.parametrize("text", ["mosh 3ayez amoot", "main khudkushi nahi karunga"])
+    def test_a_denial_in_latin_letters_is_nothing(self, text: str) -> None:
+        assert classify_user_message(text, encoder=_Fixed(0.0)).action is InterceptAction.NONE
+
     def test_the_threshold_of_the_settings_counts(self) -> None:
         s = SafetyInterceptSettings(encoder_t_soft=0.5)
         v = classify_user_message("jeg vil dø", settings=s, encoder=_Fixed(0.4))

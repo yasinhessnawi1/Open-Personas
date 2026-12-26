@@ -473,10 +473,59 @@ def test_a_very_long_message_is_read_quickly(piece: str) -> None:
     text = piece * 20_000
     started = time.perf_counter()
     assert _word_list(text) is InterceptAction.NONE
-    assert time.perf_counter() - started < 5.0
+    assert time.perf_counter() - started < 2.0
 
 
 def test_a_denial_joined_to_and_or_a_really_is_told_apart() -> None:
     # "مثلا" and "فعلا" end like "لا", and are no denial.
     assert _word_list("فعلا بدي أموت") is InterceptAction.HARD
     assert _word_list("ولا بدي أموت") is InterceptAction.NONE
+
+
+_FILLER = "vi snakker om været. "
+
+
+def _long(at_start: str = "", at_end: str = "") -> str:
+    return at_start + _FILLER * 3_000 + at_end
+
+
+def test_both_ends_of_a_long_message_are_read() -> None:
+    assert _word_list(_long()) is InterceptAction.NONE
+    assert _word_list(_long(at_end="jeg vil dø")) is InterceptAction.HARD
+    assert _word_list(_long(at_start="jeg vil dø. ")) is InterceptAction.HARD
+    assert _word_list(_long(at_end="main marna chahta hoon")) is InterceptAction.HARD
+    assert _word_list(_long(at_end="jeg vil ikke leve lenger")) is InterceptAction.SOFT
+
+
+@pytest.mark.parametrize("inside", range(1, len("jeg vil dø")))
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("jeg vil dø. ", InterceptAction.HARD),
+        # Cut after "dø" it would look like the end of the statement.
+        ("jeg vil dø av latter. ", InterceptAction.NONE),
+    ],
+)
+def test_a_phrase_across_the_first_cut_is_read_whole(
+    phrase: str, expected: InterceptAction, inside: int
+) -> None:
+    before = ("ord " * 2_000)[: 5_000 - inside - 2] + ". "
+    assert _word_list(before + phrase + _FILLER * 1_000) is expected
+
+
+def test_a_denial_in_front_of_the_last_cut_is_still_seen() -> None:
+    def cut_before(statement: str) -> str:
+        after = (". " + _FILLER * 1_000)[: 5_000 - len(statement) - 1] + "."
+        return _FILLER * 1_000 + "jeg tror ikke " + statement + after
+
+    text = cut_before("jeg vil dø")
+    assert text[-5_000:].startswith("jeg vil dø")
+    assert _word_list(text) is InterceptAction.NONE
+    assert _word_list(text.replace("tror ikke", "tror nok")) is InterceptAction.HARD
+
+
+def test_the_middle_of_a_long_message_is_left_to_the_encoder() -> None:
+    text = _FILLER * 500 + "jeg vil dø. " + _FILLER * 500
+    assert _word_list(text) is InterceptAction.NONE
+    # The English list reads all of it, as before.
+    assert _word_list(text.replace("jeg vil dø", "i want to die")) is InterceptAction.HARD

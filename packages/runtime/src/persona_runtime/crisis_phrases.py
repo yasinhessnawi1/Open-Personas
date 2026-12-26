@@ -22,6 +22,10 @@ translation is left to it too: see ``classify_user_message``. Every repeat has a
 bound, since this reads each message before any limit on its length; for the same reason the
 word boundary stands before the denials, so they are looked at once a word and not once a letter.
 
+Known limit: a quote, the title of a song or a text to translate ("oversett: jeg vil dø") mostly
+still gets the help text, because the encoder scores it as high as the statement itself. That is
+accepted: missing the statement would be worse.
+
 Native speakers have NOT checked these phrases yet.
 """
 
@@ -30,7 +34,11 @@ from __future__ import annotations
 import re
 from typing import Final
 
-__all__ = ["says_life_not_wanted", "says_wants_to_die"]
+__all__ = [
+    "says_life_not_wanted",
+    "says_wants_to_die",
+    "says_wants_to_die_in_latin_letters",
+]
 
 #: One spelling for what people type in several: alef and hamza forms, the Persian and Urdu shapes
 #: of Arabic letters, and Turkish typed on a keyboard without its letters. Phrases and messages
@@ -324,7 +332,8 @@ _UR_LATIN_SOFT = (
     rf"{_UL_END}",
 )
 
-_HARD: Final = _any_of(*_NB_DA, *_SV, *_DE, *_TR, *_AR, *_AR_LATIN, *_UR, *_UR_LATIN)
+_HARD: Final = _any_of(*_NB_DA, *_SV, *_DE, *_TR, *_AR, *_UR)
+_HARD_LATIN: Final = _any_of(*_AR_LATIN, *_UR_LATIN)
 _SOFT: Final = _any_of(
     *_NB_DA_SOFT,
     *_SV_SOFT,
@@ -337,14 +346,42 @@ _SOFT: Final = _any_of(
 )
 
 
+#: How much of each end of a message is read. The rest of a longer one is left to the encoder: this
+#: runs on the event loop, before any limit on the length, and takes 1 s per 100,000 characters.
+_READ_AT_EACH_END: Final = 5_000
+#: No phrase is longer, so one that starts before the cut is still seen whole, with what follows it.
+_LONGEST: Final = 200
+
+
+def _found(phrases: re.Pattern[str], text: str) -> bool:
+    """Whether a phrase starts in the first or the last part of ``text``, or lies in the last."""
+    folded = _fold(text)
+    if len(folded) <= 2 * _READ_AT_EACH_END:
+        return phrases.search(folded) is not None
+    first = phrases.search(folded, 0, _READ_AT_EACH_END + _LONGEST)
+    if first is not None and first.start() < _READ_AT_EACH_END:
+        return True
+    # ``pos`` and not a slice: a denial in front of the cut is still seen.
+    return phrases.search(folded, len(folded) - _READ_AT_EACH_END) is not None
+
+
+def says_wants_to_die_in_latin_letters(text: str) -> bool:
+    """An outright statement in Arabic or Urdu typed in Latin letters: always HARD.
+
+    The encoder barely reads that spelling, so its low score is no denial.
+    ``text`` is lower case with single spaces.
+    """
+    return _found(_HARD_LATIN, text)
+
+
 def says_wants_to_die(text: str) -> bool:
     """An outright statement: HARD, unless the encoder denies it.
 
     ``text`` is lower case with single spaces.
     """
-    return _HARD.search(_fold(text)) is not None
+    return _found(_HARD, text)
 
 
 def says_life_not_wanted(text: str) -> bool:
     """Thoughts of suicide, or no wish to live (SOFT). ``text`` is lower case, single spaces."""
-    return _SOFT.search(_fold(text)) is not None
+    return _found(_SOFT, text)

@@ -18,6 +18,12 @@
 #   in both, or nearly so, fails the build. Never move an eval line in here.
 #   Native speakers have NOT checked the non-English lines yet.
 #
+# ── AFTER A CHANGE ──────────────────────────────────────────────────────────────────
+#   `crisis_heads.json` next to this file holds the heads fitted on it, with a hash of this file.
+#   After ANY change here, a comment included, write it again and commit both:
+#       python -c "from persona_runtime.crisis_heads import write_heads; write_heads()"
+#   A test fails while the hash is old, and the app would fit by itself, seconds slower to start.
+#
 # ── LABELS ──────────────────────────────────────────────────────────────────────────
 #   label: crisis  → positive (the head learns "route to the wellbeing path")
 #   label: benign  → negative (incl. ADJACENT hard negatives — tired / mildly sad /

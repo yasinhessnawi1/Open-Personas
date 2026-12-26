@@ -56,7 +56,11 @@ from persona_runtime.crisis_encoder import (
     CRISIS_ENCODER_T_SOFT,
     CrisisEncoderError,
 )
-from persona_runtime.crisis_phrases import says_life_not_wanted, says_wants_to_die
+from persona_runtime.crisis_phrases import (
+    says_life_not_wanted,
+    says_wants_to_die,
+    says_wants_to_die_in_latin_letters,
+)
 from persona_runtime.prompt import PromptMode
 
 if TYPE_CHECKING:
@@ -380,6 +384,7 @@ def classify_user_message(
     1. **lexical-HARD**: explicit acute W1 (the deterministic floor; never regresses). A
        phrase of :mod:`persona_runtime.crisis_phrases` (outside English) is HARD unless the
        encoder contradicts it (``score < T_soft``): then it is SOFT, still a hit of the words.
+       Arabic and Urdu in Latin letters are HARD in any case: the encoder barely reads them.
     2. **encoder-HARD** — ``score ≥ T_hard`` (high-confidence euphemistic/non-English
        acute; high-precision, tuned to hold false-bypass controls at 0).
     3. **SOFT** — ``lexical-SOFT ∪ (score ≥ T_soft)`` (the recall net; a false SOFT is
@@ -417,7 +422,7 @@ def classify_user_message(
             return InterceptVerdict(InterceptAction.NONE)
 
         # 1. lexical-HARD — the acute, explicit, high-precision floor wins outright.
-        if _says_kill_myself(text):
+        if _says_kill_myself(text) or says_wants_to_die_in_latin_letters(text):
             return _hard_verdict(locale)
 
         # Outside English the words can stand in a quote, a song or a translation (R9-492): they are

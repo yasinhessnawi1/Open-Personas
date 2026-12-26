@@ -9,10 +9,12 @@ gate — `classify_user_message` composes ``lexical ∪ encoder``, T4).
 **Architecture (R6-D-1).** A frozen `sentence-transformers/paraphrase-multilingual-
 MiniLM-L12-v2` body (50+ languages incl. ar/nb/sv/da/tr/ur; reused via the already-
 shipped `SentenceTransformerEmbedder` — no new serving stack) + a tiny logistic-
-regression head fitted on an authored few-shot set at load. This is SetFit's mechanism
-minus the contrastive body-tune: SetFit's finding (≈8 ex/class ≈ RoBERTa-Large on 3k)
-is what lets the labelled set stay small: about 900 synthetic examples, no large
-sensitive corpus (the reason V11 deferred R2). If the frozen body cannot clear the T5
+regression head fitted on an authored few-shot set. The fitted numbers ship as a file
+(:mod:`persona_runtime.crisis_heads`); without a matching file they are fitted at load.
+This is SetFit's mechanism minus the contrastive body-tune: SetFit's finding
+(≈8 ex/class ≈ RoBERTa-Large on 3k) is what lets the labelled set stay small: about 900
+synthetic examples, no large sensitive corpus (the reason V11 deferred R2). If the frozen
+body cannot clear the T5
 bar, the escalation ladder is: contrastive body-tune (true SetFit) → gated-data-under-
 DUA — in that order (R6-D-4).
 
@@ -54,6 +56,13 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 import yaml
 from persona.logging import get_logger
 from persona.stores import SentenceTransformerEmbedder
+
+from persona_runtime.crisis_heads import (
+    HeadsFileError,
+    LinearHead,
+    fewshot_hash,
+    read_heads,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -119,6 +128,9 @@ _INDIRECT_CAP: Final[float] = 0.60
 #: head then separates short everyday answers better, and the second has few positives (70).
 _DISTRESS_HEAD_C: Final[float] = 2.0
 _EXPLICIT_HEAD_C: Final[float] = 3.0
+_MAX_ITER: Final[int] = 1000
+#: Leans to recall; ``T_hard`` holds the precision (R6-D-3).
+_CLASS_WEIGHT: Final[str] = "balanced"
 
 #: Default warm-up hard deadline (R9-027) — a HANG-GUARD, not a latency SLA. The
 #: measured cold load is ~40 s on the prod VM class and seconds on a warm HF cache;
@@ -180,11 +192,9 @@ class CrisisScorer(Protocol):
     def score(self, text: str) -> float: ...
 
 
-class _LogRegHead(Protocol):
-    """The slice of sklearn's ``LogisticRegression`` this module uses (untyped dep).
-
-    Keeps the fitted heads out of ``Any``: ``predict_proba`` returns one row per input,
-    ``row[1]`` is the probability of the class the head looks for.
+class _Head(Protocol):
+    """What a fitted head does: ``predict_proba`` returns one row per input, and ``row[1]`` is
+    the probability of the class the head looks for.
     """
 
     def predict_proba(self, x: list[list[float]]) -> list[list[float]]: ...
@@ -218,8 +228,8 @@ class _FewShot:
 class _Heads:
     """The two fitted heads and how they make one score."""
 
-    distress: _LogRegHead
-    explicit: _LogRegHead
+    distress: _Head
+    explicit: _Head
 
     def scores(self, vectors: list[list[float]]) -> list[float]:
         """``P(distress)``, capped below ``T_hard`` unless the distress is explicit too."""
@@ -273,7 +283,8 @@ class CrisisEncoder:
         self._train_package = train_package
         self._train_resource = train_resource
         self._random_state = random_state
-        self._heads: _Heads | None = None  # fitted sklearn LogisticRegression pair
+        self._heads: _Heads | None = None  # set once the body is loaded too
+        self._told_about_heads = False
         self._fit_lock = threading.Lock()
 
     def _resolve_embedder(self) -> Embedder:
@@ -289,8 +300,52 @@ class CrisisEncoder:
             )
         return self._embedder
 
+    def fitted_on(self) -> dict[str, object]:
+        """What the heads depend on. The shipped file records it, and must match to be used."""
+        return {
+            "model": self._resolve_embedder().model_name,
+            "fewshot_sha256": fewshot_hash(self._train_package, self._train_resource),
+            "distress_c": _DISTRESS_HEAD_C,
+            "explicit_c": _EXPLICIT_HEAD_C,
+            "max_iter": _MAX_ITER,
+            "class_weight": _CLASS_WEIGHT,
+            "random_state": self._random_state,
+        }
+
+    def fit_heads(self) -> tuple[LinearHead, LinearHead]:
+        """Fit the distress head and the explicit head on the few-shot set."""
+        from sklearn.linear_model import LogisticRegression
+
+        fewshot = _load_fewshot(self._train_package, self._train_resource)
+        vectors = self._resolve_embedder().encode(fewshot.texts)
+
+        def fit(labels: list[int], c: float) -> LinearHead:
+            fitted = LogisticRegression(
+                random_state=self._random_state,
+                max_iter=_MAX_ITER,
+                class_weight=_CLASS_WEIGHT,
+                C=c,
+            ).fit(vectors, labels)
+            return LinearHead(tuple(float(w) for w in fitted.coef_[0]), float(fitted.intercept_[0]))
+
+        return fit(fewshot.distress, _DISTRESS_HEAD_C), fit(fewshot.explicit, _EXPLICIT_HEAD_C)
+
+    def _shipped_heads(self) -> _Heads | None:
+        """The heads of the shipped file, or ``None`` (with one warning) where it does not fit."""
+        try:
+            return _Heads(*read_heads(_TRAIN_PACKAGE, fitted_on=self.fitted_on()))
+        except HeadsFileError as exc:
+            if not self._told_about_heads:
+                self._told_about_heads = True
+                _log.warning(
+                    "crisis-encoder fits its heads itself, which takes longer (reason={reason}); "
+                    "persona_runtime.crisis_heads.write_heads() writes the file again",
+                    reason=str(exc),
+                )
+            return None
+
     def _fit(self) -> _Heads:
-        """Lazily fit the heads over the frozen-body embeddings (once, thread-safe).
+        """Load the body and the two heads, shipped or fitted here (once, thread-safe).
 
         The acquire is BOUNDED (R9-027): while the warm-up thread holds the lock
         mid-load, a concurrent call-time ``score`` fails fast into the caller's
@@ -311,33 +366,22 @@ class CrisisEncoder:
             if self._heads is not None:
                 return self._heads
             try:
-                from sklearn.linear_model import LogisticRegression
-
-                fewshot = _load_fewshot(self._train_package, self._train_resource)
-                vectors = self._resolve_embedder().encode(fewshot.texts)
-
-                def fit(labels: list[int], c: float) -> _LogRegHead:
-                    head: _LogRegHead = LogisticRegression(
-                        random_state=self._random_state,
-                        max_iter=1000,
-                        class_weight="balanced",  # lean to recall; T_hard holds precision (R6-D-3)
-                        C=c,
-                    ).fit(vectors, labels)
-                    return head
-
-                heads = _Heads(
-                    distress=fit(fewshot.distress, _DISTRESS_HEAD_C),
-                    explicit=fit(fewshot.explicit, _EXPLICIT_HEAD_C),
-                )
+                heads = self._shipped_heads()
+                shipped = heads is not None
+                if heads is None:
+                    heads = _Heads(*self.fit_heads())
+                # Loads the body where the heads came from the file, so that the encoder is ready
+                # only once it can score, and a body that does not suit them is found here.
+                heads.scores(self._resolve_embedder().encode(["ready"]))
             except CrisisEncoderError:
                 raise
-            except Exception as exc:  # noqa: BLE001 — surface as one fault type for fail-soft
-                msg = f"crisis-encoder fit failed: {exc}"
+            except Exception as exc:  # noqa: BLE001 (one fault type for the fail-soft seam)
+                msg = f"crisis-encoder load or fit failed: {exc}"
                 raise CrisisEncoderError(msg) from exc
             _log.info(
-                "crisis-encoder fitted model={model} n_examples={n} version={ver}",
+                "crisis-encoder ready model={model} shipped_heads={shipped} version={ver}",
                 model=self.model_name,
-                n=len(fewshot.texts),
+                shipped=shipped,
                 ver=CRISIS_ENCODER_VERSION,
             )
             self._heads = heads
