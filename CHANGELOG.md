@@ -48,6 +48,20 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_MEMORY_SECOND_SEARCH_TIMEOUT_S` (2 seconds), the first result is used. Typed chat only,
   while a chat has fewer than 5 earlier messages, and not together with the unified recall. Operators turn it on with
   `PERSONA_MEMORY_SECOND_SEARCH_ENABLED=true`.
+- **Chat prompts can be laid out so the provider reuses them. Off by default.** What the persona
+  recalls then stands in front of the message it was recalled for, not in the middle of its
+  instructions, and stays there, so each memory is brought into a chat once. Older messages are
+  summarised in steps. So most of a prompt starts like the one before it and costs less. A
+  memory that is deleted or corrected is gone from the next prompt. The first message of a chat,
+  and the first after a summary, bring up to 8 memories, and the others the best new one; none
+  repeats a message still in view, and a very long answer is cut. The second memory search then
+  runs at every length too. OpenRouter gets an opaque id per chat to stay with one provider, and
+  Claude models there get two cache markers. Typed chat only, and not with a model from
+  Anthropic itself. Operators turn it on with
+  `PERSONA_CACHE_FRIENDLY_PROMPT_ENABLED=true`. The log now shows how many prompt tokens of each
+  answer came from a cache, with or without this setting.
+- **The size of a typed chat's prompt can be set.** `PERSONA_CHAT_PROMPT_TOKENS` says how many tokens
+  it may take, so a long chat can keep more memories and messages. Unset, it stays 4096.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.

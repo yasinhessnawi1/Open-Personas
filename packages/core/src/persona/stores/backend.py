@@ -216,6 +216,20 @@ class Backend(Protocol):
         """
         ...
 
+    def current_by_ids(
+        self,
+        *,
+        persona_id: str,
+        store_kinds: Sequence[str],
+        ids: Sequence[str],
+    ) -> list[PersonaChunk]:
+        """The chunks with these physical ids that are current, from several kinds at once.
+
+        :meth:`get_by_ids` for a reader that shows them again: a version that was superseded
+        since is absent, as a deleted one is. In no guaranteed order.
+        """
+        ...
+
     def reinforce(
         self,
         *,

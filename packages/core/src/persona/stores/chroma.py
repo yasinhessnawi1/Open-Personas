@@ -399,6 +399,21 @@ class ChromaBackend:
         raw = collection.get(ids=list(ids), include=["documents", "metadatas"])
         return _materialise_get(raw)
 
+    def current_by_ids(
+        self,
+        *,
+        persona_id: str,
+        store_kinds: Sequence[str],
+        ids: Sequence[str],
+    ) -> list[PersonaChunk]:
+        """The current chunks with these ids. Each kind is a collection of its own."""
+        return [
+            chunk
+            for kind in store_kinds
+            for chunk in self.get_by_ids(persona_id=persona_id, store_kind=kind, ids=list(ids))
+            if chunk.provenance is None or chunk.provenance.superseded_by is None
+        ]
+
     def get_by_logical_ids(
         self,
         *,

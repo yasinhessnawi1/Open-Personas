@@ -81,6 +81,7 @@ class _StoreBackend(Protocol):
         self, owner_id: str, surrogates: Sequence[int]
     ) -> dict[int, ConceptNode]: ...
     def get_node(self, owner_id: str, node_id: str) -> ConceptNode | None: ...
+    def get_nodes(self, owner_id: str, node_ids: Sequence[str]) -> list[ConceptNode]: ...
     def get_node_versions(self, owner_id: str, node_id: str) -> list[NodeVersion]: ...
     def read_version_for_restore(
         self, owner_id: str, version_id: str
@@ -576,6 +577,10 @@ class PostgresGraphStore:
 
     def search_fts(self, owner_id: str, query: str, top_k: int) -> list[ConceptNode]:
         return self._backend.fts_query(owner_id, query, top_k)
+
+    def get_nodes(self, owner_id: str, node_ids: Sequence[str]) -> list[ConceptNode]:
+        """The owner's nodes with these ids, in one read. A merged or deleted one is absent."""
+        return self._backend.get_nodes(owner_id, node_ids)
 
     def flagged_nodes(self, owner_id: str) -> list[ConceptNode]:
         """The owner's wellbeing-tagged nodes — the K4 gate-eligible flagged read.
