@@ -950,7 +950,13 @@ export function useChat(
         )) {
           const frame = applyTurnFrame(raw, patch);
           if (frame) {
-            setFailure({ turnError: frame });
+            // It is about the answer in the way, not about the message that got a
+            // help line instead of an answer.
+            setFailure((now) =>
+              readHelpLine(now?.cause)
+                ? { cause: now?.cause, over: true, turnError: frame }
+                : { turnError: frame },
+            );
             break;
           }
         }
@@ -1203,7 +1209,9 @@ export function useChat(
   // tail on, which clears it.
   // R9-429: a message that could not be sent has its own reason, not that one.
   const savedFailure =
-    failure && !failure.reloaded ? null : savedTurnError(messages);
+    failure && !failure.reloaded && !failure.over
+      ? null
+      : savedTurnError(messages);
 
   return {
     messages,

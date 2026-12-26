@@ -70,6 +70,8 @@ let heldRead: Promise<void> | null;
 let heldTail: Promise<void> | null;
 /** The stream of the answer that runs in another tab breaks. */
 let brokenTail: boolean;
+/** That answer ends in this error. */
+let failedTail: string | null;
 /** Holds back the first look for a running answer. */
 let heldLook: Promise<void> | null;
 
@@ -197,6 +199,7 @@ beforeEach(() => {
   heldLook = null;
   heldTail = null;
   brokenTail = false;
+  failedTail = null;
   globalThis.fetch = vi.fn(
     async (input: string | URL | Request, init?: RequestInit) => {
       if (offline) throw new TypeError("Failed to fetch");
@@ -209,6 +212,11 @@ beforeEach(() => {
           });
         const answer = running;
         running = null;
+        if (failedTail)
+          return new Response(
+            `event: error\ndata: ${JSON.stringify({ error: failedTail })}\n\n`,
+            { headers: { "Content-Type": "text/event-stream" } },
+          );
         saved = saved.map((m) =>
           m.id === answer?.id ? { ...m, streaming_status: "complete" } : m,
         );
@@ -1174,6 +1182,16 @@ describe("useChat: why it failed (R9-430)", () => {
     await send("again");
     expect(chat.current.error).toBe(false);
     expect(chat.current.over).toBe(false);
+  });
+
+  it("keeps the help line when the other answer fails (R9-493)", async () => {
+    const { chat, send } = await openChat();
+    running = save("from another tab")[1];
+    failedTail = "turn_failed";
+    fates = ["busy, with a help line"];
+    await send("typed");
+    expect(chat.current.turnError?.code).toBe("turn_failed");
+    expect(readHelpLine(chat.current.cause)).toBe("A line.");
   });
 
   it("says that the conversation was reloaded when it was", async () => {

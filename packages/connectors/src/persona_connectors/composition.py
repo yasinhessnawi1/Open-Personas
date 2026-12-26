@@ -34,7 +34,10 @@ import yaml
 from persona.errors import CreditsExhaustedError
 from persona.logging import get_logger
 from persona_api.approvals import ApprovalStore
-from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
+from persona_api.billing.messages import (
+    CREDITS_EXHAUSTED_DETAIL,
+    FREE_CAPACITY_UNAVAILABLE_DETAIL,
+)
 from persona_api.config import Edition
 from persona_api.db.community import make_community_engine
 from persona_api.db.engine import create_db_engine
@@ -52,11 +55,13 @@ from persona_api.services.background_billing import bill_background_provider
 from persona_api.services.chat_service import start_chat_turn
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
-from persona_api.services.crisis_help import HELP_LINE, CrisisHelp
+from persona_api.services.crisis_help import HELP_LINE, REFUSALS, CrisisHelp
 from persona_api.services.origination_adapters import approvals_page_url
+from persona_runtime.errors import TierNotConfiguredError
 from sqlalchemy import text as _sql
 
 from persona_connectors.domain.flow import NotedReply
+from persona_connectors.domain.system_replies import TURN_FAILED_MESSAGE
 from persona_connectors.errors import ConnectorError, TurnFailedError
 from persona_connectors.rls_guard import guard_rls_engine_role
 from persona_connectors.sms.cost import record_sms_cost
@@ -440,6 +445,7 @@ def _refused(request: TurnRequest, sentence: str, refusal: PersonaError) -> Turn
         "the message was refused before its turn",
         context={
             "conversation_id": request.conversation_id,
+            "reason": type(refusal).__name__,
             "detail": sentence,
             "user_facing": "true",
         },
@@ -627,6 +633,10 @@ def build_reply_runner(
             raise _refused(request, sentence, exc) from exc
         except TurnAlreadyActiveError as exc:  # an answer that was asked for in the web app
             raise _refused(request, TURN_ALREADY_ACTIVE_DETAIL, exc) from exc
+        except TierNotConfiguredError as exc:
+            raise _refused(request, FREE_CAPACITY_UNAVAILABLE_DETAIL, exc) from exc
+        except REFUSALS as exc:  # every other one too: the flow logs the context of what it gets
+            raise _refused(request, TURN_FAILED_MESSAGE, exc) from exc
 
     async def run_turn(request: TurnRequest) -> str:
         """One reply. Once it stands in the chat, a yes there is about it (R9-405)."""

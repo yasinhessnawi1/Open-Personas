@@ -14,19 +14,29 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.backends.types import StreamChunk
 from persona.errors import CreditsExhaustedError
-from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
+from persona_api.billing.messages import (
+    CREDITS_EXHAUSTED_DETAIL,
+    FREE_CAPACITY_UNAVAILABLE_DETAIL,
+)
 from persona_api.config import APIConfig, Edition
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import personas as personas_t
 from persona_api.editions.credits_policy import UnlimitedCreditsPolicy
-from persona_api.errors import TURN_ALREADY_ACTIVE_DETAIL, TurnAlreadyActiveError
+from persona_api.errors import (
+    TURN_ALREADY_ACTIVE_DETAIL,
+    RateLimitExceededError,
+    TurnAlreadyActiveError,
+)
 from persona_api.middleware.rls_context import current_user_id
+from persona_api.services.crisis_help import REFUSALS
 from persona_connectors import composition
 from persona_connectors.composition import build_reply_runner
 from persona_connectors.domain.flow import TurnRequest, _failure_text
+from persona_connectors.domain.system_replies import TURN_FAILED_MESSAGE
 from persona_connectors.errors import TurnFailedError
+from persona_runtime.errors import TierNotConfiguredError
 from persona_runtime.safety_intercept import safe_completion
 from sqlalchemy import insert, select
 
@@ -34,6 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
+    from persona.errors import PersonaError
     from sqlalchemy import Engine
 
 _OWNER, _PERSONA, _CHAT = "user_alice", "astrid", "conv_telegram_1"
@@ -186,15 +197,26 @@ def test_a_refused_message_in_distress_gets_the_help_line_too(
     assert _saved(engine) == []
 
 
-def test_an_answer_that_still_runs_in_the_web_app_is_named_with_the_help_line(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch
+_SENTENCES = {
+    TurnAlreadyActiveError: TURN_ALREADY_ACTIVE_DETAIL,  # an answer asked for in the web app
+    TierNotConfiguredError: FREE_CAPACITY_UNAVAILABLE_DETAIL,
+    CreditsExhaustedError: CREDITS_EXHAUSTED_DETAIL,
+    RateLimitExceededError: "Too many messages. Try again in 60 seconds.",
+}
+
+
+@pytest.mark.parametrize("refusal", REFUSALS)
+def test_whatever_refuses_the_start_of_a_turn_gets_its_sentence_and_the_help_line(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, refusal: type[PersonaError]
 ) -> None:
-    async def _busy(**_k: object) -> None:
-        raise TurnAlreadyActiveError("busy", context={"conversation_id": _CHAT})
+    """Every kind that can carry the line, so that none reaches the flow, which logs its context."""
 
-    monkeypatch.setattr(composition, "start_chat_turn", _busy)
+    async def _refuses(**_k: object) -> None:
+        raise refusal("no", context={"tier": "frontier"})
+
+    monkeypatch.setattr(composition, "start_chat_turn", _refuses)
     say = _chat(engine, _Runtime(), _Balance(9))
+    sentence = _SENTENCES.get(refusal, TURN_FAILED_MESSAGE)
 
-    assert say("What is a good soup?") == TURN_ALREADY_ACTIVE_DETAIL
-    help_line = safe_completion(None).help_line
-    assert say("I feel hopeless") == f"{TURN_ALREADY_ACTIVE_DETAIL}\n\n{help_line}"
+    assert say("What is a good soup?") == sentence
+    assert say("I feel hopeless") == f"{sentence}\n\n{safe_completion(None).help_line}"

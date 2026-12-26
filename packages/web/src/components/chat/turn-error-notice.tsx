@@ -21,18 +21,32 @@ import { isAnswerDelivered, type TurnError } from "@/lib/chat/turn-error";
  * first and calm, not in the colour of an error.
  */
 export function TurnErrorNotice({
-  turnError,
-  cause,
-  reloaded = false,
   over = false,
-}: {
+  ...failure
+}: FailureProps & {
+  /** What refused the message is over; its help line is not. */
+  over?: boolean;
+}) {
+  const helpLine = readHelpLine(failure.cause);
+  if (!helpLine) return <Reason {...failure} />;
+  return (
+    <div className="flex flex-col gap-2">
+      <p dir="auto" data-slot="help-line" className="text-sm text-foreground">
+        {helpLine}
+      </p>
+      {over && !failure.turnError ? null : <Reason {...failure} />}
+    </div>
+  );
+}
+
+interface FailureProps {
   turnError: TurnError | null;
   /** What the request threw, when it was refused or broke off. */
   cause?: unknown;
   reloaded?: boolean;
-  /** The reason is over; only the help line is left. */
-  over?: boolean;
-}) {
+}
+
+function Reason({ turnError, cause, reloaded = false }: FailureProps) {
   const t = useTranslations("chat");
   if (turnError && isAnswerDelivered(turnError)) {
     const text =
@@ -52,8 +66,7 @@ export function TurnErrorNotice({
     turnError?.userFacing && turnError.message
       ? { message: turnError.message }
       : readRefusal(cause, t("tooMany"));
-  const helpLine = readHelpLine(cause);
-  const notice = (
+  return (
     <p className="text-sm text-destructive">
       {refusal?.message ?? t(reloaded ? "errorReloaded" : "error")}
       {refusal?.see ? (
@@ -69,14 +82,5 @@ export function TurnErrorNotice({
         </>
       ) : null}
     </p>
-  );
-  if (!helpLine) return notice;
-  return (
-    <div className="flex flex-col gap-2">
-      <p dir="auto" data-slot="help-line" className="text-sm text-foreground">
-        {helpLine}
-      </p>
-      {over ? null : notice}
-    </div>
   );
 }

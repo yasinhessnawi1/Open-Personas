@@ -61,13 +61,14 @@ if TYPE_CHECKING:
     from persona_api.middleware.rate_limit import RateLimiter
     from persona_api.schemas import ChannelContext, ImageRef
 
-__all__ = ["HELP_LINE", "CrisisHelp"]
+__all__ = ["HELP_LINE", "REFUSALS", "CrisisHelp"]
 
 #: Where a refusal carries the help line: in its ``context``, which the web shows it from.
 HELP_LINE = "help_line"
 
-#: What can turn a message away before its turn. Only these: their handlers do not log the context.
-_REFUSALS = (
+#: What can turn a message away before its turn, and can carry the help line. Whoever catches one
+#: must not log its context: the line tells what the message was about. The API's handlers do not.
+REFUSALS = (
     TierNotConfiguredError,
     ConcurrencyCappedError,
     CreditsExhaustedError,
@@ -164,7 +165,7 @@ class CrisisHelp:
         """
         try:
             yield
-        except _REFUSALS as exc:
+        except REFUSALS as exc:
             line = await asyncio.to_thread(self._help_line, conversation_id, message)
             if line is not None:
                 exc.context = {**exc.context, HELP_LINE: line}

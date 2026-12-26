@@ -138,6 +138,25 @@ describe("TurnErrorNotice: a help line (R9-493)", () => {
     expect(container.textContent).toBe("You are not alone.");
   });
 
+  it("stays beside what became of the other answer", () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <TurnErrorNotice
+          turnError={{
+            code: "turn_unsaved",
+            message: UNSAVED_MESSAGE,
+            userFacing: true,
+          }}
+          cause={cause({ help_line: "You are not alone." })}
+          over
+        />
+      </NextIntlClientProvider>,
+    );
+    expect(screen.getByText("You are not alone.")).toBeTruthy();
+    expect(screen.getByText(UNSAVED_MESSAGE)).toBeTruthy();
+    expect(screen.queryByText("No credits.")).toBeNull();
+  });
+
   it("is absent when the API sent none", () => {
     const { container } = show(cause({ balance: "0" }));
     expect(container.querySelector('[data-slot="help-line"]')).toBeNull();
