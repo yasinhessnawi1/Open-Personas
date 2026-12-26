@@ -2,7 +2,7 @@
 
 import { Sparkles } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { type ReactNode, useState } from "react";
+import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { HOLOGRAM_FIGURES, type Hologram } from "@/lib/hologram/figure";
 import {
@@ -15,6 +15,7 @@ import {
 } from "@/lib/hologram/look";
 import { cn } from "@/lib/utils";
 import { HOLOGRAM_BACKDROP, HologramStill } from "./hologram-still";
+import type { TriedPeople } from "./use-tried-people";
 
 /** Whether two choices are the same tile. */
 function sameChoice(a: Hologram | null, b: Hologram | null): boolean {
@@ -99,6 +100,7 @@ function LookEditor({
 export function HologramPicker({
   personaId,
   made,
+  tried,
   value,
   onChange,
   allowAutomatic = false,
@@ -107,24 +109,14 @@ export function HologramPicker({
   personaId: string;
   /** The one made for this persona, when there is one. */
   made: Hologram | null;
+  /** What `useTriedPeople` remembers. */
+  tried: TriedPeople;
   value: Hologram | null;
   onChange: (hologram: Hologram | null) => void;
   /** Before a persona exists: leave it open, and one is made for it. */
   allowAutomatic?: boolean;
 }) {
   const t = useTranslations("hologram");
-  // A face made here cannot be made again, so its tile stays while others are
-  // tried.
-  const [own, setOwn] = useState<Hologram | null>(null);
-  const [hadPerson, setHadPerson] = useState(false);
-  if (value?.figure === "person" && !hadPerson) setHadPerson(true);
-  if (
-    value?.figure === "human" &&
-    !sameChoice(value, own) &&
-    !PEOPLE.some((look) => sameLook(look, value.look))
-  ) {
-    setOwn(value);
-  }
   const tile = (
     key: string,
     name: string,
@@ -163,7 +155,7 @@ export function HologramPicker({
   );
   // The first person we had stays for the personas that have her.
   const library = HOLOGRAM_FIGURES.filter(
-    (figure) => figure !== "person" || hadPerson,
+    (figure) => figure !== "person" || tried.hadPerson,
   );
   const tiles = (
     <fieldset className="grid grid-cols-3 gap-2 sm:grid-cols-5">
@@ -186,7 +178,11 @@ export function HologramPicker({
             still(made),
           )
         : null}
-      {own ? tile("own", t("yourPerson"), own, still(own)) : null}
+      {tried.own.map((look, i) => {
+        const person: Hologram = { figure: "human", look };
+        const name = t("yourPerson", { number: i + 1 });
+        return tile(`own-${look.face.join()}`, name, person, still(person));
+      })}
       {PEOPLE.map((look, i) => {
         const person: Hologram = { figure: "human", look };
         const name = t("personNumber", { number: i + 1 });

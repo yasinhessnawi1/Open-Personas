@@ -891,7 +891,7 @@
     "hide": "Hide hologram",
     "show": "Show hologram",
     "personNumber": "Person {number}",
-    "yourPerson": "Your person",
+    "yourPerson": "Your person {number}",
     "hair": "Hair",
     "hairStyles": {
       "bald": "Bald",

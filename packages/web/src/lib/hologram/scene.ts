@@ -72,7 +72,9 @@ export function createHologram(
     const delta = Math.min(0.05, Math.max(0, (now - last) / 1000));
     last = now;
     time += delta;
-    const target = state === "speaking" ? (getLevel?.() ?? 0) : 0;
+    // A still picture would keep whatever shape the mouth had just then.
+    const speaking = state === "speaking" && !still;
+    const target = speaking ? (getLevel?.() ?? 0) : 0;
     level += (target - level) * Math.min(1, delta * 14);
     shared.time.value = time;
     shared.level.value = level;
@@ -85,9 +87,7 @@ export function createHologram(
     if (figure && shared.reveal.value < 1) {
       shared.reveal.value = Math.min(1, shared.reveal.value + delta / REVEAL_S);
     }
-    // A still picture would keep whatever shape the mouth had just then.
-    const mouth =
-      still || state !== "speaking" ? undefined : (getMouth?.() ?? undefined);
+    const mouth = (speaking && getMouth?.()) || undefined;
     figure?.tick({ time, delta, level, state, mouth });
     renderer.render(scene, camera);
   };

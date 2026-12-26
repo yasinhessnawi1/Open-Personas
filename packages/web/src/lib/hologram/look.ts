@@ -76,12 +76,16 @@ export const PEOPLE: readonly HologramLook[] = [
   preset(23, "swept", "shirt"),
 ];
 
+export function sameFace(a: HologramLook, b: HologramLook): boolean {
+  return a.face.every((value, i) => value === b.face[i]);
+}
+
 export function sameLook(a: HologramLook, b: HologramLook): boolean {
   return (
     a.hair === b.hair &&
     a.top === b.top &&
     a.shoulders === b.shoulders &&
-    a.face.every((value, i) => value === b.face[i])
+    sameFace(a, b)
   );
 }
 

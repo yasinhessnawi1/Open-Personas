@@ -6,6 +6,7 @@ import messages from "@/i18n/messages/en.json";
 import type { Hologram } from "@/lib/hologram/figure";
 import { PEOPLE } from "@/lib/hologram/look";
 import { HologramPicker } from "./hologram-picker";
+import { useTriedPeople } from "./use-tried-people";
 
 vi.mock("@/lib/hologram/still", () => ({
   hologramStill: () => new Promise(() => {}),
@@ -19,6 +20,7 @@ function Picker({ start }: { start: Hologram | null }) {
       <HologramPicker
         personaId="p1"
         made={null}
+        tried={useTriedPeople(value)}
         value={value}
         onChange={(next) => {
           seen(next);
@@ -51,7 +53,7 @@ it("picks a person, then changes the hair, the top and the face", () => {
     look: { ...PEOPLE[1], hair: "bun", top: "hoodie" },
   });
   // It is nobody from the list any more, and it has a place of its own.
-  expect([pressed("Person 2"), pressed("Your person")]).toEqual([
+  expect([pressed("Person 2"), pressed("Your person 1")]).toEqual([
     "false",
     "true",
   ]);
@@ -71,7 +73,11 @@ it("keeps a person made here while others are tried", () => {
   expect(pressed("Robot")).toBe("true");
   // The same buttons, so the keyboard keeps its place.
   expect(screen.getByRole("button", { name: "Person 1" })).toBe(first);
-  press("Your person");
+  // Another person with other hair is one more, not the first one's end.
+  press("Person 2");
+  press("Bun");
+  expect(pressed("Your person 2")).toBe("true");
+  press("Your person 1");
   expect(seen).toHaveBeenLastCalledWith(mine);
 });
 

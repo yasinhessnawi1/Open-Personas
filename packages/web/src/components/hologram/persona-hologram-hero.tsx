@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 import { HologramPicker } from "./hologram-picker";
 import { PersonaHologram } from "./persona-hologram";
 import { useMakeHologram } from "./use-make-hologram";
+import { useTriedPeople } from "./use-tried-people";
 
 /** The persona page's hologram, with the way to change it. */
 export function PersonaHologramHero({
@@ -43,6 +44,7 @@ export function PersonaHologramHero({
     pending,
     onMade,
   });
+  const tried = useTriedPeople(hologram);
   const what =
     (hologram.figure === "made"
       ? hologram.design.name
@@ -107,6 +109,7 @@ export function PersonaHologramHero({
             <HologramPicker
               personaId={personaId}
               made={made}
+              tried={tried}
               value={hologram}
               onChange={(next) => next && onChange(next)}
             />
