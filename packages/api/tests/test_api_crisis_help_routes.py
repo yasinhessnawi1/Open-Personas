@@ -41,6 +41,7 @@ from persona_api.middleware.rate_limit import (
 from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.crisis_help import CrisisHelp
 from persona_runtime.crisis_encoder import CrisisEncoderError
+from persona_runtime.errors import TierNotConfiguredError
 from persona_runtime.safety_intercept import InterceptAction, safe_completion
 from sqlalchemy import select
 
@@ -100,6 +101,16 @@ def _no_runtime(chat: Chat, patch: pytest.MonkeyPatch) -> None:
     patch.setattr(chat.state, "build_conversation_loop", None)
 
 
+class _NoTier:
+    def require_credits(self, *, rls_engine: object, user_id: str) -> int:  # noqa: ARG002
+        raise TierNotConfiguredError("no tier", context={"tier": "frontier"})
+
+
+def _no_tier(chat: Chat, patch: pytest.MonkeyPatch) -> None:
+    """No model for the plan. In the app it is the start of the turn that finds out."""
+    patch.setattr(chat.state, "credits_policy", _NoTier())
+
+
 def _live_turn(chat: Chat, patch: pytest.MonkeyPatch) -> None:
     handles = chat.state.chat_turn_registry._handles  # noqa: SLF001 - a turn that never ends
     patch.setitem(handles, chat.conversation_id, SimpleNamespace(task=None))
@@ -114,6 +125,7 @@ _REFUSALS: dict[str, _Refusal] = {
     "no credits": (_no_credits, 402),
     "message limit": (_message_limit, 429),
     "no runtime": (_no_runtime, 503),
+    "no tier": (_no_tier, 503),
     "live turn": (_live_turn, 409),
     "too many turns": (_too_many_turns, 429),
 }
@@ -366,6 +378,7 @@ def test_a_help_line_stands_beside_the_refusal_of_a_message_in_distress(
 
     assert answer.status_code == status, answer.text
     assert answer.json()["context"]["help_line"] == safe_completion("nb").help_line
+    assert "tier" not in answer.json()["context"]
     assert chat.shown() == before
     assert chat.loop.asked == []
 

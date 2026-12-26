@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readHelpLine } from "@/lib/api/refusal";
 import { keptWaiting } from "@/lib/chat/drafts";
 import { persistedToView } from "@/lib/chat/reduce-chat-event";
 import { isOwnId } from "@/lib/chat/unsent";
@@ -44,6 +45,7 @@ type Fate =
   | "cut off by a restart"
   | "begun"
   | "on its way"
+  | "busy, with a help line"
   | number;
 
 /** The saved conversation, and how many turns were ever saved. */
@@ -122,6 +124,11 @@ function ask(what: string, run: () => string): Response | Promise<Response> {
   asked.push(what);
   const fate = fates.shift() ?? "answered";
   if (typeof fate === "number") return json({ error: "refused" }, fate);
+  if (fate === "busy, with a help line")
+    return json(
+      { error: "turn_already_active", context: { help_line: "A line." } },
+      409,
+    );
   if (fate === "unreachable") throw new TypeError("Failed to fetch");
   // The turn ended without a word, so the server gave the old rows back.
   if (fate.endsWith("by a restart")) offline = true;
@@ -1153,6 +1160,20 @@ describe("useChat: why it failed (R9-430)", () => {
     expect(chat.current.error).toBe(false);
     expect(words().at(-2)).toBe("typed");
     expect(last().question.unsent).toBeTruthy();
+  });
+
+  it("keeps the help line when the other answer has ended (R9-493)", async () => {
+    const { chat, send } = await openChat();
+    fates = ["busy, with a help line"];
+    await send("typed");
+    expect(chat.current.streaming).toBe(false);
+    expect(chat.current.error).toBe(true);
+    expect(chat.current.over).toBe(true);
+    expect(readHelpLine(chat.current.cause)).toBe("A line.");
+
+    await send("again");
+    expect(chat.current.error).toBe(false);
+    expect(chat.current.over).toBe(false);
   });
 
   it("says that the conversation was reloaded when it was", async () => {

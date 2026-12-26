@@ -14,7 +14,8 @@ the word list decides alone, and a message that goes on to its turn is scored th
 
 A message that may show distress, but is no clear crisis, goes on to its turn, where the persona
 answers with care. If a door refuses it, nobody does. :meth:`CrisisHelp.beside_refusal` then puts
-one line with a help line beside the notice (R9-493). The message stays refused.
+one line with a help line beside the notice (R9-493). The message stays refused. Over the encoder's
+limit only the words count here too.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from weakref import WeakValueDictionary
 
 from persona.initiative import InitiativeSettings
 from persona.logging import get_logger
+from persona_runtime.errors import TierNotConfiguredError
 from persona_runtime.held_decision import hold
 from persona_runtime.safety_intercept import (
     InterceptAction,
@@ -66,6 +68,7 @@ HELP_LINE = "help_line"
 
 #: What can turn a message away before its turn. Only these: their handlers do not log the context.
 _REFUSALS = (
+    TierNotConfiguredError,
     ConcurrencyCappedError,
     CreditsExhaustedError,
     DailySpendCapExceededError,

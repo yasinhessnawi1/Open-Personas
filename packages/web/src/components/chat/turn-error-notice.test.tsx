@@ -113,10 +113,10 @@ describe("TurnErrorNotice: a help line (R9-493)", () => {
       { error: "credits_exhausted", detail: "No credits.", context },
       readRateLimit(new Headers()),
     );
-  const show = (error: unknown) =>
+  const show = (error: unknown, over = false) =>
     render(
       <NextIntlClientProvider locale="en" messages={messages}>
-        <TurnErrorNotice turnError={null} cause={error} />
+        <TurnErrorNotice turnError={null} cause={error} over={over} />
       </NextIntlClientProvider>,
     );
 
@@ -128,6 +128,14 @@ describe("TurnErrorNotice: a help line (R9-493)", () => {
     expect(screen.getByRole("link").getAttribute("href")).toBe(
       "/settings/billing",
     );
+  });
+
+  it("stays alone when the reason is over", () => {
+    const { container } = show(
+      cause({ help_line: "You are not alone." }),
+      true,
+    );
+    expect(container.textContent).toBe("You are not alone.");
   });
 
   it("is absent when the API sent none", () => {

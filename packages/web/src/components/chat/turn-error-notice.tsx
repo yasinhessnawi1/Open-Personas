@@ -24,11 +24,14 @@ export function TurnErrorNotice({
   turnError,
   cause,
   reloaded = false,
+  over = false,
 }: {
   turnError: TurnError | null;
   /** What the request threw, when it was refused or broke off. */
   cause?: unknown;
   reloaded?: boolean;
+  /** The reason is over; only the help line is left. */
+  over?: boolean;
 }) {
   const t = useTranslations("chat");
   if (turnError && isAnswerDelivered(turnError)) {
@@ -73,7 +76,7 @@ export function TurnErrorNotice({
       <p dir="auto" data-slot="help-line" className="text-sm text-foreground">
         {helpLine}
       </p>
-      {notice}
+      {over ? null : notice}
     </div>
   );
 }

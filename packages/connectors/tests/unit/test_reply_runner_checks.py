@@ -21,6 +21,7 @@ from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import personas as personas_t
 from persona_api.editions.credits_policy import UnlimitedCreditsPolicy
+from persona_api.errors import TURN_ALREADY_ACTIVE_DETAIL, TurnAlreadyActiveError
 from persona_api.middleware.rls_context import current_user_id
 from persona_connectors import composition
 from persona_connectors.composition import build_reply_runner
@@ -108,7 +109,9 @@ def _chat(
         try:
             return asyncio.run(run_turn(request))
         except TurnFailedError as exc:
-            return _failure_text(exc)
+            failure = exc
+        assert (failure.help_line or "no line") not in str(failure)  # which is logged
+        return _failure_text(failure)
 
     return _say
 
@@ -181,3 +184,17 @@ def test_a_refused_message_in_distress_gets_the_help_line_too(
     assert "\n\n" not in say("What is a good soup?")
     assert runtime.built == 0
     assert _saved(engine) == []
+
+
+def test_an_answer_that_still_runs_in_the_web_app_is_named_with_the_help_line(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _busy(**_k: object) -> None:
+        raise TurnAlreadyActiveError("busy", context={"conversation_id": _CHAT})
+
+    monkeypatch.setattr(composition, "start_chat_turn", _busy)
+    say = _chat(engine, _Runtime(), _Balance(9))
+
+    assert say("What is a good soup?") == TURN_ALREADY_ACTIVE_DETAIL
+    help_line = safe_completion(None).help_line
+    assert say("I feel hopeless") == f"{TURN_ALREADY_ACTIVE_DETAIL}\n\n{help_line}"

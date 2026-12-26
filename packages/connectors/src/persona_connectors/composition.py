@@ -38,7 +38,11 @@ from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
 from persona_api.config import Edition
 from persona_api.db.community import make_community_engine
 from persona_api.db.engine import create_db_engine
-from persona_api.errors import RateLimitExceededError
+from persona_api.errors import (
+    TURN_ALREADY_ACTIVE_DETAIL,
+    RateLimitExceededError,
+    TurnAlreadyActiveError,
+)
 from persona_api.middleware.rate_limit import build_rate_limiter
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.services import persona_service
@@ -432,14 +436,14 @@ async def _collect_reply(handle: ChatTurnHandle, *, cancel: Callable[[str], obje
 
 def _refused(request: TurnRequest, sentence: str, refusal: PersonaError) -> TurnFailedError:
     """No turn for this message. The person reads ``sentence``, then the help line if any."""
-    words = [sentence, refusal.context.get(HELP_LINE)]
     return TurnFailedError(
         "the message was refused before its turn",
         context={
             "conversation_id": request.conversation_id,
-            "detail": "\n\n".join(word for word in words if word),
+            "detail": sentence,
             "user_facing": "true",
         },
+        help_line=refusal.context.get(HELP_LINE),
     )
 
 
@@ -596,20 +600,33 @@ def build_reply_runner(
             approvals_url=approvals_page_url(api_config),
         )
 
-    async def refuse_like_the_web(request: TurnRequest) -> None:
-        """The web's checks in front of a turn: the balance and the message limit (R9-410)."""
+    async def start_like_the_web(request: TurnRequest) -> ChatTurnHandle:
+        """Start the turn behind the web's checks: the balance and the message limit (R9-410)."""
         try:
             async with crisis_help.beside_refusal(
                 conversation_id=request.conversation_id, message=request.text
             ):
                 credits_policy.require_credits(rls_engine=rls_engine, user_id=request.owner_id)
                 limiter.check(request.owner_id, "messages")
+                return await start_chat_turn(
+                    rls_engine=rls_engine,
+                    sink=sink,
+                    registry=registry,
+                    loop_builder=runtime_factory.build_conversation_loop,
+                    owner_id=request.owner_id,
+                    conversation_id=request.conversation_id,
+                    user_message=request.text,
+                    # R9-318: no cap is passed, so no slot is written; the name is required.
+                    long_op_instance=api_config.instance_id,
+                )
         except CreditsExhaustedError as exc:
             raise _refused(request, CREDITS_EXHAUSTED_DETAIL, exc) from exc
         except RateLimitExceededError as exc:
             wait = exc.context.get("retry_after", "60")
             sentence = f"Too many messages. Try again in {wait} seconds."
             raise _refused(request, sentence, exc) from exc
+        except TurnAlreadyActiveError as exc:  # an answer that was asked for in the web app
+            raise _refused(request, TURN_ALREADY_ACTIVE_DETAIL, exc) from exc
 
     async def run_turn(request: TurnRequest) -> str:
         """One reply. Once it stands in the chat, a yes there is about it (R9-405)."""
@@ -665,18 +682,7 @@ def build_reply_runner(
                 )
                 if answered is not None:
                     return answer_in_words(answered), answered.question_id
-                await refuse_like_the_web(request)
-                handle = await start_chat_turn(
-                    rls_engine=rls_engine,
-                    sink=sink,
-                    registry=registry,
-                    loop_builder=runtime_factory.build_conversation_loop,
-                    owner_id=request.owner_id,
-                    conversation_id=request.conversation_id,
-                    user_message=request.text,
-                    # R9-318: no cap is passed, so no slot is written; the name is required.
-                    long_op_instance=api_config.instance_id,
-                )
+                handle = await start_like_the_web(request)
             # The worker owns persistence + the owner scope from here; the collector
             # only drains the in-process queue (no DB touch), so it runs unscoped.
             return await _collect_reply(handle, cancel=registry.request_cancel), None

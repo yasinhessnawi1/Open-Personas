@@ -41,7 +41,13 @@ if TYPE_CHECKING:
 
 _log = get_logger("api.errors")
 
+#: What a person reads when they write while the answer before is still being written.
+TURN_ALREADY_ACTIVE_DETAIL = (
+    "This conversation is still getting an answer. Wait until it is done, then try again."
+)
+
 __all__ = [
+    "TURN_ALREADY_ACTIVE_DETAIL",
     "AuthenticationError",
     "BillingProviderUnavailableError",
     "CloudConfigRefusedError",
@@ -858,8 +864,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=status.HTTP_409_CONFLICT,
             content=_body(
                 "turn_already_active",
-                "This conversation is still getting an answer. Wait until it is done, then try "
-                "again.",
+                TURN_ALREADY_ACTIVE_DETAIL,
                 exc.context,
             ),
         )
@@ -1124,7 +1129,8 @@ def register_exception_handlers(app: FastAPI) -> None:
         Fires on the fail-closed free-tier path (a Free user whose ``PERSONA_FREE_*_MODELS``
         is unconfigured → the T5a free registry is empty → ``get`` raises), and on a
         misconfigured paid tier. Either way a first-class 503 + upgrade hint, never a leaked
-        stack trace / a silent paid completion. Type-only log (never the context).
+        stack trace / a silent paid completion. Type-only log (never the context). Of the
+        context only the help line goes out (R9-493), not the names of tiers.
         """
         from persona_api.billing.messages import (
             FREE_CAPACITY_UNAVAILABLE_DETAIL,
@@ -1132,7 +1138,8 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
 
         _log.warning("model tier unavailable ({kind})", kind=type(exc).__name__)
-        body = _body("model_capacity_unavailable", FREE_CAPACITY_UNAVAILABLE_DETAIL, {})
+        shown = {k: v for k, v in exc.context.items() if k == "help_line"}
+        body = _body("model_capacity_unavailable", FREE_CAPACITY_UNAVAILABLE_DETAIL, shown)
         body["action"] = UPGRADE_ACTION
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

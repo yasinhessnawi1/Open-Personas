@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import type { ChatMessageView } from "@/components/chat/message-element";
 import { ApiError, createApiClient, unwrap } from "@/lib/api/client";
+import { readHelpLine } from "@/lib/api/refusal";
 import type { components } from "@/lib/api/schema";
 import { persistedToView, reduceChatEvent } from "@/lib/chat/reduce-chat-event";
 import { savedTailTarget } from "@/lib/chat/tail-target";
@@ -89,6 +90,8 @@ interface Failure {
   cause?: unknown;
   /** The saved conversation was loaded because of it. */
   reloaded?: boolean;
+  /** What refused it is over; only the help line beside it still counts (R9-493). */
+  over?: boolean;
 }
 
 /** A 409: another answer was still running. */
@@ -844,7 +847,10 @@ export function useChat(
       const clean = savedTurnEndedCleanly(fresh.map((m) => persistedToView(m)));
       setFailure((now) => {
         // The answer that was in the way has ended, and the reason with it.
-        if (!now || isBusy(now.cause)) return null;
+        // A help line stays: nobody has answered that message yet.
+        if (!now) return null;
+        if (isBusy(now.cause))
+          return readHelpLine(now.cause) ? { ...now, over: true } : null;
         if (notSent) return now;
         return clean ? null : { ...now, reloaded: true };
       });
@@ -1210,6 +1216,8 @@ export function useChat(
     cause: failure?.cause,
     /** Whether the saved conversation was loaded because of the failure. */
     reloaded: failure?.reloaded === true,
+    /** The reason is over, and only its help line is left to show. */
+    over: failure?.over === true,
     send,
     reload,
     reattach,
