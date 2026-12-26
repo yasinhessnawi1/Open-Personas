@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -44,6 +45,16 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:  # exists, owned by another user
         return True
+    return True
+
+
+def _ends(pid: int, within_s: float = 10.0) -> bool:
+    """Whether the process ends in time. It can outlive ``pg_ctl stop`` by a moment (R9-495)."""
+    deadline = time.monotonic() + within_s
+    while _pid_alive(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
     return True
 
 
@@ -98,8 +109,12 @@ def test_embedded_manager_provisions_migrates_seeds_stops_and_restarts(
         pid = mgr._server.get_pid()  # noqa: SLF001 — lifecycle assertion
         assert pid is not None
         assert _pid_alive(pid)
+        assert mgr._datadir is not None  # noqa: SLF001
+        lock = mgr._datadir / "postmaster.pid"  # noqa: SLF001
+        assert lock.exists()
         mgr.stop()
-        assert not _pid_alive(pid), "pg_ctl stop -m fast must actually stop the postmaster"
+        assert not lock.exists(), "stop() must wait until Postgres is shut down"
+        assert _ends(pid), "pg_ctl stop -m fast must actually stop the postmaster"
 
         # Cold restart reattaches a DURABLE datadir — the seeded owner survives.
         url2 = mgr.start()
