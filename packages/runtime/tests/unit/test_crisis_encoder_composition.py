@@ -134,6 +134,22 @@ class TestPhrasesOutsideEnglish:
         ):
             assert v.action is InterceptAction.HARD
 
+    @pytest.mark.parametrize(
+        "fault", [RuntimeError("no new futures"), MemoryError(), KeyError("x")]
+    )
+    @pytest.mark.parametrize(
+        ("text", "action"),
+        [("jeg vil dø", InterceptAction.HARD), ("jeg vil ikke leve lenger", InterceptAction.SOFT)],
+    )
+    def test_an_error_nobody_expected_leaves_the_words(
+        self, fault: Exception, text: str, action: InterceptAction
+    ) -> None:
+        class _Breaks:
+            def score(self, text: str) -> float:  # noqa: ARG002 (fault stub)
+                raise fault
+
+        assert classify_user_message(text, encoder=_Breaks()).action is action
+
     def test_english_is_hard_whatever_the_encoder_says(self) -> None:
         v = classify_user_message("i want to die", encoder=_Fixed(0.0))
         assert v.action is InterceptAction.HARD

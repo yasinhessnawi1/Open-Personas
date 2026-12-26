@@ -43,7 +43,6 @@ import asyncio
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
@@ -54,7 +53,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from persona_runtime.crisis_encoder import (
     CRISIS_ENCODER_T_HARD,
     CRISIS_ENCODER_T_SOFT,
-    CrisisEncoderError,
 )
 from persona_runtime.crisis_phrases import (
     says_life_not_wanted,
@@ -415,7 +413,7 @@ def classify_user_message(
 
     Fail-soft→R0 (R6-D-5 / Group-B note 3): if disabled, if the encoder is absent /
     toggled off / **erroring**, or if anything goes wrong, the verdict degrades to the
-    lexical + R0 floor (NEVER to nothing). An encoder fault (:class:`CrisisEncoderError`)
+    lexical + R0 floor (NEVER to nothing). An encoder fault, of any kind,
     is absorbed here — the turn keeps the lexical verdict. NEVER raises.
 
     Args:
@@ -455,8 +453,8 @@ def classify_user_message(
         if encoder is not None and resolved.encoder_enabled:
             try:
                 score = _score_within_timeout(encoder, user_message, resolved.encoder_timeout_s)
-            except (CrisisEncoderError, FuturesTimeout):
-                score = None  # fault OR slow-hang ⇒ lexical-only (fail-soft→R0)
+            except Exception:  # noqa: BLE001 (any fault or a hang: the words still count)
+                score = None
 
         # 3. encoder-HARD — high-confidence acute euphemistic/non-English → bypass.
         if score is not None and score >= resolved.encoder_t_hard:
