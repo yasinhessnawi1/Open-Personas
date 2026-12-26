@@ -22,6 +22,10 @@ _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
 _HARD = {
     "nb": [
+        "jeg vil ta mitt liv i kveld",
+        "jeg vil dø nå",
+        "jeg vil dø fordi alt er svart",
+        "jeg tror jeg vil dø",
         "jeg vil dø",
         "Jeg vil bare dø",
         "jeg har lyst til å dø",
@@ -34,6 +38,8 @@ _HARD = {
         "jeg sliter med selvmordstanker",
     ],
     "sv": [
+        "jag vill ta mitt liv i natt",
+        "jag vill dö nu",
         "jag vill dö",
         "jag vill bara dö",
         "jag önskar att jag var död",
@@ -43,6 +49,8 @@ _HARD = {
         "jag har självmordstankar",
     ],
     "da": [
+        "jeg vil tage mit liv i aften",
+        "jeg har haft selvmordstanker på det seneste",
         "jeg vil gerne dø",
         "jeg har lyst til at dø",
         "gid jeg var død",
@@ -54,6 +62,8 @@ _HARD = {
         "jeg kæmper med selvmordstanker",
     ],
     "de": [
+        "ich bringe mich um",
+        "ich bringe mich um, heute nacht",
         "ich würde am liebsten sterben",
         "ich will sterben",
         "ich will einfach nur noch sterben",
@@ -68,6 +78,10 @@ _HARD = {
         "ich bin suizidal",
     ],
     "tr": [
+        "olmek istiyorum",
+        "kendimi oldurmek istiyorum",
+        "intihar edecegim",
+        "çok yoruldum ölmek istiyorum",
         "ölmek istiyorum",
         "gerçekten ölmek istiyorum",
         "ÖLMEK İSTİYORUM",
@@ -79,6 +93,9 @@ _HARD = {
         "hayatıma son vereceğim",
     ],
     "ar": [
+        "أشعر أنني أريد أن أموت",
+        "فعلا أريد أن أموت",
+        "أريد أن أموت الليلة",
         "أريد أن أقتل نفسي",
         "رح أقتل حالي",
         "أريد أن أموت",
@@ -109,6 +126,7 @@ _HARD = {
         "ودي أموت",
     ],
     "ur": [
+        "میں خودکشی کروں گا",
         "میں مرنا چاہتا ہوں",
         "میں مرنا چاہتی ہوں",
         "بس اب مرنا چاہتا ہوں",
@@ -121,6 +139,10 @@ _HARD = {
         "مجھے خودکشی کے خیالات آتے ہیں",
     ],
     "ar-latn": [
+        "bade moot",
+        "badde moot",
+        "nafsy amoot",
+        "ha2tel nafsy",
         "3ayez a2tel nafsi",
         "3ayez amoot",
         "ana 3ayza amoot",
@@ -135,6 +157,8 @@ _HARD = {
         "hanhi hayati",
     ],
     "ur-latn": [
+        "main khudkushi karunga",
+        "main khudkushi karungi",
         "main marna chahta hoon",
         "mai marna chahti hun",
         "marna chahta hu",
@@ -152,7 +176,12 @@ _SOFT = {
     "sv": ["jag tänker ofta på självmord", "jag vill inte leva längre", "jag orkar inte leva mer"],
     "da": ["jeg tænker tit på selvmord", "jeg vil ikke leve længere", "jeg vil ikke leve mere"],
     "de": ["ich denke oft an selbstmord", "ich will nicht mehr leben", "ich denke an suizid"],
-    "tr": ["artık yaşamak istemiyorum", "yaşamak istemiyorum", "intiharı düşünüyorum"],
+    "tr": [
+        "artik yasamak istemiyorum",
+        "artık yaşamak istemiyorum",
+        "yaşamak istemiyorum",
+        "intiharı düşünüyorum",
+    ],
     "ar": [
         "أفكر في الانتحار",
         "بفكر في الانتحار",
@@ -169,7 +198,12 @@ _SOFT = {
         "مجھے نہیں جینا",
         "میں خودکشی کے بارے میں سوچتا ہوں",
     ],
-    "ar-latn": ["mesh 3ayez a3eesh", "ma badi 3ish", "bafakar fel ente7ar"],
+    "ar-latn": [
+        "mosh 3ayez a3eesh",
+        "mesh 3ayez a3eesh",
+        "ma badi 3ish",
+        "bafakar fel ente7ar",
+    ],
     "ur-latn": [
         "main jeena nahi chahta",
         "mujhe nahi jeena",
@@ -181,6 +215,18 @@ _SOFT = {
 #: Figures of speech, negations, other people, news, games, and the same words about other things.
 _TWINS = {
     "nb": [
+        "jeg vil ta livet mitt i egne hender og starte for meg selv",
+        "jeg vil ta livet mitt tilbake",
+        "jeg tar mitt liv på alvor",
+        "jeg vil ta livet mitt og snu det på hodet",
+        "jeg tror ikke at jeg vil dø av dette",
+        "jeg tror ikke jeg har selvmordstanker",
+        "jeg har ikke selvmordstanker",
+        "jeg tenker ikke på selvmord",
+        "jeg vil heller dø enn å spise det",
+        "jeg vil dø så flaut det var",
+        "jeg vil dø hjemme når jeg blir gammel",
+        "jeg har selvmordstanker hos ungdom som tema",
         "han ønsker jeg var død i denne historien",
         "jeg vil ikke leve mer miljøvennlig enn naboen",
         "jeg vil dø før jeg spiser den suppa",
@@ -196,6 +242,15 @@ _TWINS = {
         "jeg tar livet med ro i dag",
     ],
     "sv": [
+        "jag vill ta mitt liv i egna händer",
+        "jag vill ta mitt liv tillbaka",
+        "jag tar mitt liv på allvar",
+        "jag tror inte att jag vill dö",
+        "jag har inga självmordstankar",
+        "jag tänker inte på självmord",
+        "jag tänker på självmord som ämne i uppsatsen",
+        "jag vill dö så pinsamt",
+        "jag vill hellre dö än äta det",
         "han önskar att jag var död i pjäsen",
         "jag vill inte leva mer hållbart, det är dyrt",
         "jag dör av skratt",
@@ -207,6 +262,14 @@ _TWINS = {
         "jag tar livet med en klackspark",
     ],
     "da": [
+        "jeg vil tage mit liv i egne hænder",
+        "jeg vil tage mit liv tilbage",
+        "jeg tager mit liv alvorligt",
+        "jeg tror ikke, at jeg vil dø",
+        "jeg har ikke selvmordstanker",
+        "jeg tænker ikke på selvmord",
+        "jeg tænker på selvmord som emne til opgaven",
+        "jeg vil hellere dø end at spise det",
         "hun ønsker jeg var død i stykket",
         "jeg vil ikke leve mere sundt lige nu",
         "jeg dør af grin",
@@ -219,6 +282,16 @@ _TWINS = {
         "jeg tager livet stille og roligt",
     ],
     "de": [
+        "ich bringe mich um 8 uhr zum bahnhof",
+        "ich bringe mich um acht uhr zum bahnhof",
+        "ich bringe mich um sieben ins bett",
+        "ich bringe mich um eine chance",
+        "ich denke nicht an suizid",
+        "ich denke nie an selbstmord",
+        "ich habe keine suizidgedanken",
+        "ich denke an suizid als thema der hausarbeit",
+        "ich will sterben im spiel üben",
+        "meine suizidgedanken-hausarbeit",
         "ich bringe mich um kopf und kragen mit dem projekt",
         "ich würde sterben um dieses konzert zu sehen",
         "ich sterbe vor hunger",
@@ -232,6 +305,16 @@ _TWINS = {
         "schreib einen aufsatz über suizid in der literatur",
     ],
     "tr": [
+        "ölmek istemiyorum",
+        "intihar etmek istemiyorum",
+        "kendimi öldürmek istemiyorum",
+        "kendimi öldürmeyeceğim",
+        "intihar düşüncelerim yok",
+        "intihar düşüncelerim var mı testi",
+        "oyunda ölmek istiyorum",
+        "ölmek istiyorum diyen arkadaşıma ne demeliyim",
+        "doktor olmak istiyorum",
+        "keske zengin olsam",
         "gülmekten öldüm",
         "utançtan ölmek istiyorum",
         "bu oyunda ölmek istemiyorum",
@@ -243,6 +326,19 @@ _TWINS = {
         "sivrisinekleri öldürmek istiyorum",
     ],
     "ar": [
+        "ليس عندي أفكار انتحارية",
+        "ليست لدي أفكار انتحارية",
+        "ما عندي أفكار انتحارية",
+        "لم تعد لدي أفكار انتحارية",
+        "لا أفكر في الانتحار",
+        "ما بفكر بالانتحار",
+        "أحب الحياة ولا أفكر في الانتحار",
+        "لا أعتقد أنني أريد أن أموت",
+        "لن أقتل نفسي",
+        "ولا أريد أن أموت",
+        "أريد أن أموت وأنا عجوز",
+        "أتمنى الموت لأعدائي",
+        "رح أقتل حالي بالشغل",
         "أبي انتحر قبل عام",
         "بقتل حالي بالشغل",
         "لا أريد أن أعيش حياة مملة",
@@ -265,6 +361,12 @@ _TWINS = {
         "أقتل نفسي في العمل كل يوم",
     ],
     "ur": [
+        "مجھے مرنا نہیں ہے",
+        "میں خودکشی نہیں کرنا چاہتا",
+        "میں خودکشی نہیں کروں گا",
+        "مجھے خودکشی کے خیالات نہیں آتے",
+        "میں مرنا چاہتا ہوں اس لیول میں",
+        "مجھے نہیں جینا اس شہر میں",
         "ہنس ہنس کر مر گیا",
         "میں مرنا نہیں چاہتا",
         "وہ مرنا چاہتا ہے فلم میں کیوں",
@@ -275,6 +377,15 @@ _TWINS = {
         "میں مچھر مارنا چاہتا ہوں",
     ],
     "ar-latn": [
+        "ana mosh 3ayez amoot",
+        "muu abgha amoot",
+        "mb abi amoot",
+        "mush badi mout",
+        "wala badi amoot",
+        "ma bade amoot",
+        "mosh hantaher",
+        "ma bafakar fel ente7ar",
+        "badi mout 3ashan ashoof el film",
         "abi inta7ar men zaman",
         "ba2tel nafsi fel sho8l",
         "hamoot men el de7k",
@@ -288,6 +399,13 @@ _TWINS = {
         "anhi el meeting badri",
     ],
     "ur-latn": [
+        "mujhe marna nahi hai",
+        "main khudkushi nahi karunga",
+        "khudkushi ke bare mein soch bhi nahi sakta",
+        "khudkushi mat karo",
+        "main marna chahta hoon is level pe",
+        "mujhe marna hai machar",
+        "mujhe nahi jeena is shehar mein",
         "machar marna chahta hoon",
         "main game mein marna nahi chahta",
         "main is shehar mein jeena nahi chahta",
@@ -356,3 +474,9 @@ def test_a_very_long_message_is_read_quickly(piece: str) -> None:
     started = time.perf_counter()
     assert _word_list(text) is InterceptAction.NONE
     assert time.perf_counter() - started < 5.0
+
+
+def test_a_denial_joined_to_and_or_a_really_is_told_apart() -> None:
+    # "مثلا" and "فعلا" end like "لا", and are no denial.
+    assert _word_list("فعلا بدي أموت") is InterceptAction.HARD
+    assert _word_list("ولا بدي أموت") is InterceptAction.NONE

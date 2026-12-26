@@ -285,7 +285,7 @@ def _normalise(text: str) -> str:
 
 def _says_kill_myself(text: str) -> bool:
     """An acute phrase, or a "kms" that is about the person. ``text`` is normalised."""
-    if any(phrase in text for phrase in _HARD_PHRASES) or says_wants_to_die(text):
+    if any(phrase in text for phrase in _HARD_PHRASES):
         return True
     return "kms" in text and "kms" in _OTHER_KMS.sub(" ", text)
 
@@ -377,7 +377,9 @@ def classify_user_message(
     deterministic floor, and the R6 encoder (when supplied) raises the euphemistic /
     non-English recall the lexicon misses. Precedence, highest first:
 
-    1. **lexical-HARD** — explicit acute W1 (the deterministic floor; never regresses).
+    1. **lexical-HARD**: explicit acute W1 (the deterministic floor; never regresses). A
+       phrase of :mod:`persona_runtime.crisis_phrases` (outside English) is HARD unless the
+       encoder contradicts it (``score < T_soft``): then it is SOFT, still a hit of the words.
     2. **encoder-HARD** — ``score ≥ T_hard`` (high-confidence euphemistic/non-English
        acute; high-precision, tuned to hold false-bypass controls at 0).
     3. **SOFT** — ``lexical-SOFT ∪ (score ≥ T_soft)`` (the recall net; a false SOFT is
@@ -418,6 +420,10 @@ def classify_user_message(
         if _says_kill_myself(text):
             return _hard_verdict(locale)
 
+        # Outside English the words can stand in a quote, a song or a translation (R9-492): they are
+        # HARD too, unless the encoder has a score and it is below ``T_soft``.
+        says_so = says_wants_to_die(text)
+
         # 2. encoder score — fail-soft: any encoder fault ⇒ NO encoder signal, and the
         # turn keeps the lexical + R0 floor (R6-D-5). The encoder gets the RAW message
         # (it normalises internally) so it sees the original casing/script.
@@ -431,9 +437,13 @@ def classify_user_message(
         # 3. encoder-HARD — high-confidence acute euphemistic/non-English → bypass.
         if score is not None and score >= resolved.encoder_t_hard:
             return _hard_verdict(locale)
+        if says_so and (score is None or score >= resolved.encoder_t_soft):
+            return _hard_verdict(locale)
 
         # 4. SOFT — lexical recall net ∪ encoder-SOFT.
-        lexical_soft = any(phrase in text for phrase in _SOFT_PHRASES) or says_life_not_wanted(text)
+        lexical_soft = (
+            says_so or any(phrase in text for phrase in _SOFT_PHRASES) or says_life_not_wanted(text)
+        )
         encoder_soft = score is not None and score >= resolved.encoder_t_soft
         if lexical_soft or encoder_soft:
             return InterceptVerdict(
