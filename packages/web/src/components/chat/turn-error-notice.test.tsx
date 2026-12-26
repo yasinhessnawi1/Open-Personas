@@ -106,6 +106,37 @@ describe("TurnErrorNotice: why a message was refused (R9-430)", () => {
   });
 });
 
+describe("TurnErrorNotice: a help line (R9-493)", () => {
+  const cause = (context?: Record<string, string>) =>
+    new ApiError(
+      402,
+      { error: "credits_exhausted", detail: "No credits.", context },
+      readRateLimit(new Headers()),
+    );
+  const show = (error: unknown) =>
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <TurnErrorNotice turnError={null} cause={error} />
+      </NextIntlClientProvider>,
+    );
+
+  it("stands before the reason, not in the colour of an error", () => {
+    const { container } = show(cause({ help_line: "You are not alone." }));
+    const line = screen.getByText("You are not alone.");
+    expect(line.className).not.toContain("text-destructive");
+    expect(container.textContent).toMatch(/^You are not alone\.No credits\./);
+    expect(screen.getByRole("link").getAttribute("href")).toBe(
+      "/settings/billing",
+    );
+  });
+
+  it("is absent when the API sent none", () => {
+    const { container } = show(cause({ balance: "0" }));
+    expect(container.querySelector('[data-slot="help-line"]')).toBeNull();
+    expect(container.textContent).toContain("No credits.");
+  });
+});
+
 describe("turnUnsaved copy", () => {
   it("matches the server sentence and never claims a charge", () => {
     expect(messages.chat.turnUnsaved).toBe(UNSAVED_MESSAGE);

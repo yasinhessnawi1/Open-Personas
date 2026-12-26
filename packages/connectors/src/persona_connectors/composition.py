@@ -48,7 +48,7 @@ from persona_api.services.background_billing import bill_background_provider
 from persona_api.services.chat_service import start_chat_turn
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
-from persona_api.services.crisis_help import CrisisHelp
+from persona_api.services.crisis_help import HELP_LINE, CrisisHelp
 from persona_api.services.origination_adapters import approvals_page_url
 from sqlalchemy import text as _sql
 
@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 
     from persona.backends import StreamChunk
+    from persona.errors import PersonaError
     from persona_api.background.chat_turn_worker import ChatTurnHandle
     from persona_api.billing import StripeGateway
     from persona_api.config import APIConfig
@@ -429,13 +430,14 @@ async def _collect_reply(handle: ChatTurnHandle, *, cancel: Callable[[str], obje
     return "".join(parts)
 
 
-def _refused(request: TurnRequest, sentence: str) -> TurnFailedError:
-    """No turn for this message. ``sentence`` is what the person reads."""
+def _refused(request: TurnRequest, sentence: str, refusal: PersonaError) -> TurnFailedError:
+    """No turn for this message. The person reads ``sentence``, then the help line if any."""
+    words = [sentence, refusal.context.get(HELP_LINE)]
     return TurnFailedError(
         "the message was refused before its turn",
         context={
             "conversation_id": request.conversation_id,
-            "detail": sentence,
+            "detail": "\n\n".join(word for word in words if word),
             "user_facing": "true",
         },
     )
@@ -594,16 +596,20 @@ def build_reply_runner(
             approvals_url=approvals_page_url(api_config),
         )
 
-    def refuse_like_the_web(request: TurnRequest) -> None:
+    async def refuse_like_the_web(request: TurnRequest) -> None:
         """The web's checks in front of a turn: the balance and the message limit (R9-410)."""
         try:
-            credits_policy.require_credits(rls_engine=rls_engine, user_id=request.owner_id)
-            limiter.check(request.owner_id, "messages")
+            async with crisis_help.beside_refusal(
+                conversation_id=request.conversation_id, message=request.text
+            ):
+                credits_policy.require_credits(rls_engine=rls_engine, user_id=request.owner_id)
+                limiter.check(request.owner_id, "messages")
         except CreditsExhaustedError as exc:
-            raise _refused(request, CREDITS_EXHAUSTED_DETAIL) from exc
+            raise _refused(request, CREDITS_EXHAUSTED_DETAIL, exc) from exc
         except RateLimitExceededError as exc:
             wait = exc.context.get("retry_after", "60")
-            raise _refused(request, f"Too many messages. Try again in {wait} seconds.") from exc
+            sentence = f"Too many messages. Try again in {wait} seconds."
+            raise _refused(request, sentence, exc) from exc
 
     async def run_turn(request: TurnRequest) -> str:
         """One reply. Once it stands in the chat, a yes there is about it (R9-405)."""
@@ -659,7 +665,7 @@ def build_reply_runner(
                 )
                 if answered is not None:
                     return answer_in_words(answered), answered.question_id
-                refuse_like_the_web(request)
+                await refuse_like_the_web(request)
                 handle = await start_chat_turn(
                     rls_engine=rls_engine,
                     sink=sink,

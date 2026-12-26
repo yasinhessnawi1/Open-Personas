@@ -164,3 +164,20 @@ def test_a_person_in_crisis_gets_the_help_text_anyway(
     assert say("I want to kill myself") == help_text
     assert _saved(engine) == ["I want to kill myself", help_text]
     assert runtime.built == 0
+
+
+@pytest.mark.parametrize(("credits_left", "limit"), [(0, 20), (9, 0)])
+def test_a_refused_message_in_distress_gets_the_help_line_too(
+    engine: Engine, credits_left: int, limit: int
+) -> None:
+    """R9-493: after the sentence it got before, as a paragraph of its own."""
+    runtime = _Runtime()
+    say = _chat(engine, runtime, _Balance(credits_left), limit=limit)
+
+    notice, line = say("I feel hopeless").split("\n\n")
+
+    assert notice == CREDITS_EXHAUSTED_DETAIL or notice.startswith("Too many messages.")
+    assert line == safe_completion(None).help_line
+    assert "\n\n" not in say("What is a good soup?")
+    assert runtime.built == 0
+    assert _saved(engine) == []

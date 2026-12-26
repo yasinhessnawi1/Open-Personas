@@ -322,6 +322,7 @@ def test_an_ordinary_message_is_still_refused(
     answer = ask()
 
     assert answer.status_code == status, answer.text
+    assert "help_line" not in answer.json().get("context", {})
     assert chat.loop.asked == []
 
 
@@ -348,6 +349,84 @@ def test_milder_distress_without_credits_gets_the_credits_sentence(
     answer = chat.send(_DISTRESS)
 
     assert (answer.status_code, answer.json()["detail"]) == (402, CREDITS_EXHAUSTED_DETAIL)
+
+
+@_ways
+@_refused
+def test_a_help_line_stands_beside_the_refusal_of_a_message_in_distress(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, refusal: str, way: str
+) -> None:
+    """R9-493. Still refused, nothing is saved, and the line speaks the persona's language."""
+    ask = _ask(chat, way, _DISTRESS, finished=refusal != "live turn")
+    arrange, status = _REFUSALS[refusal]
+    arrange(chat, monkeypatch)
+    before = chat.shown()
+
+    answer = ask()
+
+    assert answer.status_code == status, answer.text
+    assert answer.json()["context"]["help_line"] == safe_completion("nb").help_line
+    assert chat.shown() == before
+    assert chat.loop.asked == []
+
+
+@_ways
+def test_distress_only_the_encoder_sees_gets_the_help_line_and_is_scored_once(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    encoder = _Scorer(0.5)
+    _door(chat, monkeypatch, encoder)
+    ask = _ask(chat, way, _ORDINARY)
+    _no_credits(chat, monkeypatch)
+
+    assert ask().json()["context"]["help_line"] == safe_completion("nb").help_line
+    assert encoder.scored == [_ORDINARY]
+
+
+def test_the_help_line_is_english_when_the_language_cannot_be_read(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fails(*_a: object, **_k: object) -> str:
+        raise RuntimeError(f"SELECT failed, parameters: {_DISTRESS}")
+
+    monkeypatch.setattr(CrisisHelp, "_language", _fails)
+    _no_credits(chat, monkeypatch)
+    lines: list[str] = []
+    sink_id = logger.add(lambda line: lines.append(str(line)), level=0, format="{message} {extra}")
+    try:
+        answer = chat.send(_DISTRESS)
+    finally:
+        logger.remove(sink_id)
+
+    assert answer.status_code == 402
+    assert answer.json()["context"]["help_line"] == safe_completion(None).help_line
+    log = "\n".join(lines)
+    assert "RuntimeError" in log
+    for private in (_DISTRESS, "distress", "crisis", "crisis line"):
+        assert private not in log.lower()
+
+
+def test_a_check_that_fails_leaves_the_refusal_as_it_was(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _user_id, reply_id = chat.seed(_DISTRESS)
+    _no_credits(chat, monkeypatch)
+    calls: list[str] = []
+    real = CrisisHelp._last_message  # noqa: SLF001
+
+    def _fails_later(self: CrisisHelp, conversation_id: str) -> str | None:
+        calls.append(conversation_id)
+        if len(calls) > 1:  # the first read is the door's own
+            raise RuntimeError("the database is away")
+        return real(self, conversation_id)
+
+    monkeypatch.setattr(CrisisHelp, "_last_message", _fails_later)
+
+    answer = chat.retry(reply_id)
+
+    assert answer.status_code == 402
+    assert "help_line" not in answer.json()["context"]
+    assert len(calls) == 2
 
 
 @_ways

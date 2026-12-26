@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { readRefusal } from "@/lib/api/refusal";
+import { readHelpLine, readRefusal } from "@/lib/api/refusal";
 import { isAnswerDelivered, type TurnError } from "@/lib/chat/turn-error";
 
 /**
@@ -16,6 +16,9 @@ import { isAnswerDelivered, type TurnError } from "@/lib/chat/turn-error";
  * R9-430: a refused message, and a failed turn whose sentence the server marked
  * as meant for people, say why. Any other failure keeps the generic line, which
  * says that the conversation was reloaded only when it was.
+ *
+ * R9-493: a refused message that may show distress brings a help line. It stands
+ * first and calm, not in the colour of an error.
  */
 export function TurnErrorNotice({
   turnError,
@@ -46,7 +49,8 @@ export function TurnErrorNotice({
     turnError?.userFacing && turnError.message
       ? { message: turnError.message }
       : readRefusal(cause, t("tooMany"));
-  return (
+  const helpLine = readHelpLine(cause);
+  const notice = (
     <p className="text-sm text-destructive">
       {refusal?.message ?? t(reloaded ? "errorReloaded" : "error")}
       {refusal?.see ? (
@@ -62,5 +66,14 @@ export function TurnErrorNotice({
         </>
       ) : null}
     </p>
+  );
+  if (!helpLine) return notice;
+  return (
+    <div className="flex flex-col gap-2">
+      <p dir="auto" data-slot="help-line" className="text-sm text-foreground">
+        {helpLine}
+      </p>
+      {notice}
+    </div>
   );
 }

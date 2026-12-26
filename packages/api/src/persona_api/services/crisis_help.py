@@ -11,11 +11,16 @@ The word list reads every message. The English one answers at once. A statement 
 gets the help text unless the encoder contradicts it (a quote, a song, a translation). The encoder
 is heavier, and here no other limit stands in front of it, so it has one per person. Over that limit
 the word list decides alone, and a message that goes on to its turn is scored there.
+
+A message that may show distress, but is no clear crisis, goes on to its turn, where the persona
+answers with care. If a door refuses it, nobody does. :meth:`CrisisHelp.beside_refusal` then puts
+one line with a help line beside the notice (R9-493). The message stays refused.
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, cast
 from weakref import WeakValueDictionary
 
@@ -30,7 +35,15 @@ from persona_runtime.safety_intercept import (
     safe_completion,
 )
 
-from persona_api.errors import ConversationNotFoundError, RateLimitExceededError
+from persona_api.errors import (
+    ConcurrencyCappedError,
+    ConversationNotFoundError,
+    CreditsExhaustedError,
+    DailySpendCapExceededError,
+    ModelBackendUnavailableError,
+    RateLimitExceededError,
+    TurnAlreadyActiveError,
+)
 from persona_api.initiative.store import InitiativeLedger
 from persona_api.middleware.rate_limit import MESSAGE_CHECK
 from persona_api.services import chat_service, persona_service
@@ -38,13 +51,28 @@ from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.message_metadata import metadata_from_channel
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from persona_runtime.crisis_encoder import CrisisScorer
     from sqlalchemy import Engine
 
     from persona_api.middleware.rate_limit import RateLimiter
     from persona_api.schemas import ChannelContext, ImageRef
 
-__all__ = ["CrisisHelp"]
+__all__ = ["HELP_LINE", "CrisisHelp"]
+
+#: Where a refusal carries the help line: in its ``context``, which the web shows it from.
+HELP_LINE = "help_line"
+
+#: What can turn a message away before its turn. Only these: their handlers do not log the context.
+_REFUSALS = (
+    ConcurrencyCappedError,
+    CreditsExhaustedError,
+    DailySpendCapExceededError,
+    ModelBackendUnavailableError,
+    RateLimitExceededError,
+    TurnAlreadyActiveError,
+)
 
 # Named for the chat, not for the crisis: a log line must not say what a message was about.
 _log = get_logger("api.chat")
@@ -121,6 +149,48 @@ class CrisisHelp:
             return await asyncio.to_thread(
                 self._respond, user_id, conversation_id, message, retry_of=reply_id
             )
+
+    @asynccontextmanager
+    async def beside_refusal(
+        self, *, conversation_id: str, message: str | None = None
+    ) -> AsyncIterator[None]:
+        """Put a help line beside a refusal in this block, if the message may show distress.
+
+        For the doors behind :meth:`answer`, whose verdict is used again: nothing is scored twice.
+        ``message`` is ``None`` for a Retry, which is about the last message.
+        """
+        try:
+            yield
+        except _REFUSALS as exc:
+            line = await asyncio.to_thread(self._help_line, conversation_id, message)
+            if line is not None:
+                exc.context = {**exc.context, HELP_LINE: line}
+            raise
+
+    def _help_line(self, conversation_id: str, message: str | None) -> str | None:
+        """The line in the persona's language. A failure here must not hide the refusal."""
+        try:
+            text = self._last_message(conversation_id) if message is None else message
+            if text is None or classify_user_message(text).action is InterceptAction.NONE:
+                return None
+        except Exception as exc:  # noqa: BLE001 - the notice goes out as before
+            _log.warning("a refused message was not read ({kind})", kind=type(exc).__name__)
+            return None
+        try:
+            language = self._language(conversation_id)
+        except Exception as exc:  # noqa: BLE001 - then in English
+            _log.warning("a persona's language was not read ({kind})", kind=type(exc).__name__)
+            language = None
+        return safe_completion(language).help_line
+
+    def _language(self, conversation_id: str) -> str | None:
+        conversation = chat_service.get_conversation(
+            rls_engine=self._engine, conversation_id=conversation_id
+        )
+        persona = persona_service.get_persona(
+            rls_engine=self._engine, persona_id=str(conversation["persona_id"])
+        )
+        return persona_service.summary_of(persona).language
 
     def _one_save(self, conversation_id: str) -> asyncio.Lock:
         return self._saving.setdefault(conversation_id, asyncio.Lock())
