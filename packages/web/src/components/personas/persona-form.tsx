@@ -204,7 +204,9 @@ export function PersonaForm({
               {t("figureHint")}
             </p>
             <HologramPicker
-              personaId={identity.name}
+              // One colour for all: with the name's own colour, every letter
+              // typed would draw all the pictures again.
+              personaId="new"
               made={null}
               value={chosenHologram(doc)}
               onChange={(hologram) => onChange(writeHologram(doc, hologram))}

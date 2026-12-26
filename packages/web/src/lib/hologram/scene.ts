@@ -36,6 +36,8 @@ export interface HologramOptions {
 const REST_YAW = 0.35;
 /** Seconds a figure takes to build up from the floor. */
 const REVEAL_S = 1.1;
+/** Under this width, in pixels, half the hair is enough. */
+const SMALL_SCREEN = 768;
 
 export function createHologram(
   canvas: HTMLCanvasElement,
@@ -83,7 +85,9 @@ export function createHologram(
     if (figure && shared.reveal.value < 1) {
       shared.reveal.value = Math.min(1, shared.reveal.value + delta / REVEAL_S);
     }
-    const mouth = (state === "speaking" && getMouth?.()) || undefined;
+    // A still picture would keep whatever shape the mouth had just then.
+    const mouth =
+      still || state !== "speaking" ? undefined : (getMouth?.() ?? undefined);
     figure?.tick({ time, delta, level, state, mouth });
     renderer.render(scene, camera);
   };
@@ -103,7 +107,12 @@ export function createHologram(
     shared.reveal.value = still ? 1 : 0;
     redraw();
   };
-  const ready = buildFigure(hologram, shared, abort.signal).then(show);
+  const ready = buildFigure(
+    hologram,
+    shared,
+    abort.signal,
+    window.innerWidth < SMALL_SCREEN ? 0.5 : 1,
+  ).then(show);
   run();
 
   return {

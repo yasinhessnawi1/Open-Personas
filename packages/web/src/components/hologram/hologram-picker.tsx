@@ -2,7 +2,7 @@
 
 import { Sparkles } from "lucide-react";
 import { useTranslations } from "next-intl";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { HOLOGRAM_FIGURES, type Hologram } from "@/lib/hologram/figure";
 import {
@@ -113,6 +113,18 @@ export function HologramPicker({
   allowAutomatic?: boolean;
 }) {
   const t = useTranslations("hologram");
+  // A face made here cannot be made again, so its tile stays while others are
+  // tried.
+  const [own, setOwn] = useState<Hologram | null>(null);
+  const [hadPerson, setHadPerson] = useState(false);
+  if (value?.figure === "person" && !hadPerson) setHadPerson(true);
+  if (
+    value?.figure === "human" &&
+    !sameChoice(value, own) &&
+    !PEOPLE.some((look) => sameLook(look, value.look))
+  ) {
+    setOwn(value);
+  }
   const tile = (
     key: string,
     name: string,
@@ -149,14 +161,9 @@ export function HologramPicker({
       }
     />
   );
-  const own =
-    value?.figure === "human" &&
-    !PEOPLE.some((look) => sameLook(look, value.look))
-      ? value
-      : null;
   // The first person we had stays for the personas that have her.
   const library = HOLOGRAM_FIGURES.filter(
-    (figure) => figure !== "person" || value?.figure === "person",
+    (figure) => figure !== "person" || hadPerson,
   );
   const tiles = (
     <fieldset className="grid grid-cols-3 gap-2 sm:grid-cols-5">
@@ -190,14 +197,15 @@ export function HologramPicker({
       )}
     </fieldset>
   );
-  if (value?.figure !== "human") return tiles;
   return (
     <div className="flex flex-col gap-4">
       {tiles}
-      <LookEditor
-        look={value.look}
-        onChange={(look) => onChange({ figure: "human", look })}
-      />
+      {value?.figure === "human" ? (
+        <LookEditor
+          look={value.look}
+          onChange={(look) => onChange({ figure: "human", look })}
+        />
+      ) : null}
     </div>
   );
 }

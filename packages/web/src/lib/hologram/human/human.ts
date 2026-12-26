@@ -98,19 +98,34 @@ function blinker(): (time: number) => number {
   };
 }
 
+/** The download goes on for the other figures; this one stops waiting for it. */
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let stop = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop);
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
 /** A person: head and shoulders, with a face that speaks, blinks and smiles. */
 export async function createHuman(
   look: HologramLook,
   shared: HologramUniforms,
   signal: AbortSignal,
+  detail = 1,
 ): Promise<Figure> {
-  const model = await loadModel();
-  signal.throwIfAborted();
+  const model = await untilAborted(loadModel(), signal);
   const { geometry, points, normals } = headGeometry(model, look);
   const head = new THREE.Group();
   const faces = addGlow(head, geometry, shared, { shaded: true });
   for (const mesh of faces) mesh.updateMorphTargets();
-  const threads = hair(model, points, normals, look.hair);
+  const threads = hair(model, points, normals, look.hair, detail);
   if (threads) addGlow(head, threads, shared, { ribbon: true });
   const brows = addGlow(head, eyebrows(model, points, normals), shared, {
     gain: 0.95,

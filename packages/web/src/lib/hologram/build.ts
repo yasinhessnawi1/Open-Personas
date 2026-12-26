@@ -10,6 +10,8 @@ export async function buildFigure(
   hologram: Hologram,
   shared: HologramUniforms,
   signal: AbortSignal,
+  /** The share of the hair to draw; less for small pictures and screens. */
+  detail = 1,
 ): Promise<Figure> {
   switch (hologram.figure) {
     case "made":
@@ -17,7 +19,7 @@ export async function buildFigure(
       shared.floor.value.set(-0.78, -0.69);
       return createMade(hologram.design, shared);
     case "human":
-      return createHuman(hologram.look, shared, signal);
+      return createHuman(hologram.look, shared, signal, detail);
     case "person":
       return loadPerson(shared, signal);
     case "robot":

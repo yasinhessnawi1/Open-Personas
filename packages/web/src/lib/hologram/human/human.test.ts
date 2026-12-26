@@ -114,6 +114,14 @@ it("tries the download again after it failed once", async () => {
   await expect(make()).resolves.toBeDefined();
 });
 
+it("stops waiting for the download when the figure goes away", async () => {
+  fetched.mockImplementationOnce(() => new Promise(() => {}));
+  const gone = new AbortController();
+  const making = createHuman(PEOPLE[0], createUniforms(), gone.signal);
+  gone.abort();
+  await expect(making).rejects.toThrow();
+});
+
 it("builds nothing for a figure that has gone away", async () => {
   await expect(
     createHuman(PEOPLE[0], createUniforms(), AbortSignal.abort()),

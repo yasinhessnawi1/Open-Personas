@@ -327,15 +327,20 @@ function curl(path: Float32Array, steps: number, random: () => number): void {
   }
 }
 
-/** Hair as thin ribbons that grow from the scalp, fall, and stay off the head. */
+/** Hair as thin ribbons that grow from the scalp, fall, and stay off the head.
+ * `detail` is the share of the threads to make. */
 export function hair(
   model: HeadModel,
   points: Float32Array,
   normals: Float32Array,
   style: HairStyle,
+  detail = 1,
 ): THREE.BufferGeometry | null {
   if (style === "bald") return null;
-  const { count, length, steps, lift, wide } = STYLES[style];
+  const { length, steps, lift, ...full } = STYLES[style];
+  // Fewer threads are wider, so they still cover the head.
+  const count = Math.round(full.count * detail);
+  const wide = full.wide / detail ** 0.7;
   const random = chance(7);
   const pickRoot = rootPicker(model, points, normals, random);
   const reach = headReach(points, model.part);
@@ -397,6 +402,25 @@ export function hair(
 
 const BROW_HAIRS = 520;
 
+/** The three of `near` closest to a place on the face, nearer ones weighing more. */
+function threeClosest(
+  base: Float32Array,
+  near: number[],
+  x: number,
+  y: number,
+) {
+  const best = [0, 1, 2].map(() => ({ i: 0, weight: 0 }));
+  for (const i of near) {
+    const d = (base[i * 3] - x) ** 2 + (base[i * 3 + 1] - y) ** 2;
+    const weight = 1 / (d + 1e-8);
+    const place = best.findIndex((other) => weight > other.weight);
+    if (place < 0) continue;
+    best.splice(place, 0, { i, weight });
+    best.pop();
+  }
+  return best;
+}
+
 /** Eyebrows: short hairs on the skin above each eye. */
 export function eyebrows(
   { base, part }: HeadModel,
@@ -419,14 +443,7 @@ export function eyebrows(
     const x = side * (0.0105 + u * 0.034);
     const arch = Math.sin(Math.min(1, u * 1.25) * 2) * 0.0058;
     const y = 0.3172 + arch - smooth(u, 0.6, 1) * 0.0052 + spread;
-    const closest = near
-      .map((i) => ({
-        i,
-        d: (base[i * 3] - x) ** 2 + (base[i * 3 + 1] - y) ** 2,
-      }))
-      .sort((a, b) => a.d - b.d)
-      .slice(0, 3)
-      .map(({ i, d }) => ({ i, weight: 1 / (d + 1e-8) }));
+    const closest = threeClosest(base, near, x, y);
     const sum = closest.reduce((total, { weight }) => total + weight, 0);
     const long = 0.0062 + random() * 0.003;
     const way = [side * mix(0.45, 1, u), mix(0.75, -0.25, u), -0.75 * u];

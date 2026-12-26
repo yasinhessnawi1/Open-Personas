@@ -19,6 +19,8 @@ const VIEWS: Partial<Record<Hologram["figure"], typeof WHOLE>> = {
   // Room for the hair.
   human: { height: 0.12, distance: 2.3 },
 };
+/** A picture this small does not show single hairs. */
+const HAIR_SHARE = 0.4;
 const IDLE_MS = 4000;
 const LOAD_MS = 20_000;
 
@@ -51,6 +53,7 @@ async function draw(
       shared,
       // One stalled download must not hold up every later picture.
       AbortSignal.timeout(LOAD_MS),
+      HAIR_SHARE,
     );
     tick({ time: 1, delta: 1, level: 0, state: "listening" });
     const turned = new THREE.Group();

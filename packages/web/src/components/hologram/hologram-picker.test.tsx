@@ -62,10 +62,25 @@ it("picks a person, then changes the hair, the top and the face", () => {
   expect([look.hair, look.top]).toEqual(["bun", "hoodie"]);
 });
 
+it("keeps a person made here while others are tried", () => {
+  render(<Picker start={{ figure: "human", look: PEOPLE[0] }} />);
+  const first = screen.getByRole("button", { name: "Person 1" });
+  press("New face");
+  const mine = seen.mock.lastCall?.[0];
+  press("Robot");
+  expect(pressed("Robot")).toBe("true");
+  // The same buttons, so the keyboard keeps its place.
+  expect(screen.getByRole("button", { name: "Person 1" })).toBe(first);
+  press("Your person");
+  expect(seen).toHaveBeenLastCalledWith(mine);
+});
+
 it("offers the first person only to a persona that has her", () => {
   const { unmount } = render(<Picker start={{ figure: "oak" }} />);
   expect(screen.queryByRole("button", { name: "Person" })).toBeNull();
   unmount();
   render(<Picker start={{ figure: "person" }} />);
   expect(pressed("Person")).toBe("true");
+  press("Oak tree");
+  expect(pressed("Person")).toBe("false");
 });
