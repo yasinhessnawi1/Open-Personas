@@ -1,7 +1,9 @@
 import * as THREE from "three";
 import type { Hologram } from "./figure";
-import { createWhole } from "./human/body";
-import { createHuman } from "./human/human";
+import { createBust, createHeadAlone, createWhole } from "./human/body";
+import { loadModel } from "./human/model";
+import { untilAborted } from "./human/packed";
+import { loadBody } from "./human/skeleton";
 import { createMade } from "./made";
 import { createUniforms, type HologramUniforms } from "./material";
 import { loadPerson } from "./person";
@@ -21,16 +23,26 @@ export async function buildFigure(
       // A whole object stands on the floor; the others fade out below the chest.
       shared.floor.value.set(-0.78, -0.69);
       return createMade(hologram.design, shared);
-    case "human":
-      if (whole) {
-        try {
-          return await createWhole(hologram.look, shared, signal, detail);
-        } catch {
-          // The body did not load: head and shoulders are better than nothing.
-          signal.throwIfAborted();
-        }
-      }
-      return createHuman(hologram.look, shared, signal, detail);
+    case "human": {
+      // Both at once. Without a body a head is better than nothing; without a
+      // head there is no person.
+      const [hasBody] = await untilAborted(
+        Promise.all([
+          loadBody().then(
+            () => true,
+            () => false,
+          ),
+          loadModel(),
+        ]),
+        signal,
+      );
+      const create = !hasBody
+        ? createHeadAlone
+        : whole
+          ? createWhole
+          : createBust;
+      return create(hologram.look, shared, signal, detail);
+    }
     case "person":
       return loadPerson(shared, signal);
     case "robot":

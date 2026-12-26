@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { FABRIC_GLSL, FABRICS, type Fabric } from "./human/fabric";
 
 /** Values every material of one scene shares, updated once per frame. */
 export interface HologramUniforms {
@@ -40,6 +41,11 @@ attribute vec3 along, strand;
 #endif
 varying vec3 vNormalView, vToEye, vNormalObject;
 varying float vHeight, vShade, vAlong;
+#ifdef FABRIC
+attribute float sleeve;
+varying vec3 vRest, vView;
+varying float vSleeve;
+#endif
 invariant gl_Position;
 void main() {
   vec3 transformed = position;
@@ -74,6 +80,9 @@ void main() {
   vNormalView = normalize(normalMatrix * objectNormal);
   #endif
   vToEye = normalize(-view.xyz);
+  #ifdef FABRIC
+  vRest = position; vView = view.xyz; vSleeve = sleeve * 2.0;
+  #endif
   gl_Position = projectionMatrix * view;
 }`;
 
@@ -84,10 +93,17 @@ uniform vec2 floor;
 uniform vec3 tint, edge;
 varying vec3 vNormalView, vToEye, vNormalObject;
 varying float vHeight, vShade, vAlong;
+#ifdef FABRIC
+${FABRIC_GLSL}
+#endif
 void main() {
   float above = vHeight - mix(-0.85, 1.0, reveal);
   if (reveal < 1.0 && above > 0.0) discard;
   vec3 n = normalize(vNormalView);
+  float ink = 1.0;
+  #ifdef FABRIC
+  n = tailor(n, normalize(vToEye), ink);
+  #endif
   vec3 sun = normalize(vec3(-0.45, 0.6, 0.65));
   float scan = 0.88 + 0.12 * sin(vHeight * 210.0 * fine - time * 2.5);
   float band = 1.0 - smoothstep(0.0, 0.06, abs(fract(vHeight * 0.35 - time * 0.11) - 0.5) * 2.0);
@@ -101,7 +117,7 @@ void main() {
   float rim = pow(clamp(1.0 - abs(dot(n, normalize(vToEye))), 0.0, 1.0), 2.2);
   float light = max(dot(n, sun), 0.0);
   float strength = (rim * 1.05 + light * 0.62 + 0.09 + band * 0.12)
-    * scan * gain * vShade * (1.0 + level * 0.3 - glitch * 0.25);
+    * ink * scan * gain * vShade * (1.0 + level * 0.3 - glitch * 0.25);
   #endif
   float front = normalize(vNormalObject).z;
   strength *= 1.0 - iris * (0.3 * smoothstep(0.93, 0.95, front) + 0.6 * smoothstep(0.975, 0.985, front));
@@ -121,6 +137,8 @@ export interface GlowOptions {
   shaded?: boolean;
   /** The geometry is threads of hair (`along` and `strand`). */
   ribbon?: boolean;
+  /** Draws the folds and seams of this cloth. */
+  fabric?: Fabric;
   /** The bones that move the geometry (`skinIndex` and `skinWeight`). */
   skeleton?: THREE.Skeleton;
 }
@@ -138,6 +156,7 @@ export function addGlow(
     shaded = false,
     ribbon = false,
     skeleton,
+    fabric,
   }: GlowOptions = {},
 ): THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[] {
   const uniforms = {
@@ -148,7 +167,11 @@ export function addGlow(
   };
   const program = {
     uniforms,
-    defines: { ...(shaded && { SHADED: 1 }), ...(ribbon && { RIBBON: 1 }) },
+    defines: {
+      ...(shaded && { SHADED: 1 }),
+      ...(ribbon && { RIBBON: 1 }),
+      ...(fabric && { FABRIC: FABRICS[fabric] }),
+    },
     vertexShader: VERTEX,
     fragmentShader: FRAGMENT,
     side: THREE.DoubleSide,

@@ -2,7 +2,8 @@ import * as THREE from "three";
 import type { HologramLook } from "../look";
 import { addGlow, type HologramUniforms } from "../material";
 import type { Body, Figure, FigureFrame } from "../shapes";
-import { details } from "./clothes";
+import { dress } from "./dress";
+import type { Fabric } from "./fabric";
 import { createHead, PIVOT } from "./human";
 import { untilAborted } from "./packed";
 import {
@@ -16,10 +17,12 @@ import {
 } from "./pose";
 import { Bones, loadBody } from "./skeleton";
 
-const GAIN: Record<string, number> = { top: 0.62, legs: 0.42, shoes: 0.75 };
 /** From metres to the stage, where a person of 1.7 m just fits. */
 const SCALE = 0.92;
 const FLOOR = -0.8;
+/** The same for head and shoulders, which fill the picture. */
+const BUST_SCALE = 2.7;
+const BUST_BASE = -0.6;
 /** Metres per second: a stroll. */
 const WALK_SPEED = 0.62;
 /** From the top of the neck to the middle of the face. */
@@ -100,6 +103,8 @@ export async function createWhole(
   shared: HologramUniforms,
   signal: AbortSignal,
   detail = 1,
+  /** Only head and shoulders are looked at: nearer, and it stays in its place. */
+  bust = false,
 ): Promise<Figure & { body: Body }> {
   const [model, head] = await Promise.all([
     untilAborted(loadBody(), signal),
@@ -109,34 +114,40 @@ export async function createWhole(
   const { bone, at } = bones;
   const person = new THREE.Group();
   person.add(bones.root);
-  for (const { name, geometry } of model.parts) {
-    addGlow(person, geometry, shared, {
-      gain: GAIN[name] ?? 1,
-      skeleton: bones.skeleton,
-    });
+  const { skeleton } = bones;
+  const wear = (name: string, gain: number, fabric?: Fabric) =>
+    addGlow(person, model.parts[name], shared, { gain, fabric, skeleton });
+  addGlow(person, dress(model.parts.top, look.top), shared, {
+    gain: 0.78,
+    fabric: look.top,
+    skeleton,
+  });
+  if (!bust) {
+    wear("legs", 0.56, "legs");
+    wear("shoes", 0.8, "shoes");
+    wear("hands", 1);
   }
+  if (look.top === "round") wear("arms", 1);
+  if (look.top in model.parts) wear(look.top, 0.9, "plain");
   head.object.position
     .copy(model.shift)
     .add(new THREE.Vector3(0, PIVOT, 0))
     .sub(at.neck);
   bone.neck.add(head.object);
-  const collar = new THREE.Group();
-  collar.position.copy(model.shift).sub(at.spine_3);
-  bone.spine_3.add(collar);
-  for (const { geometry, gain } of details(look.top)) {
-    addGlow(collar, geometry, shared, { gain });
-  }
   const wider = (look.shoulders - 1) * 0.16;
   bone.right_arm.position.x -= wider;
   bone.left_arm.position.x += wider;
 
   const object = new THREE.Group();
   object.add(person);
-  object.scale.setScalar(SCALE);
-  object.position.y = FLOOR;
-  // Nothing fades out above the floor, and the lines are finer from afar.
-  shared.floor.value.set(FLOOR - 0.2, FLOOR - 0.1);
-  shared.fine.value = 2.4;
+  const scale = bust ? BUST_SCALE : SCALE;
+  object.scale.setScalar(scale);
+  object.position.y = bust ? BUST_BASE - model.shift.y * BUST_SCALE : FLOOR;
+  if (!bust) {
+    // Nothing fades out above the floor, and the lines are finer from afar.
+    shared.floor.value.set(FLOOR - 0.2, FLOOR - 0.1);
+    shared.fine.value = 2.4;
+  }
 
   const feet = walker();
   const ankle = Math.min(at.right_foot.y, at.left_foot.y);
@@ -159,7 +170,7 @@ export async function createWhole(
       face: () =>
         head.object
           .getWorldPosition(new THREE.Vector3())
-          .add(new THREE.Vector3(0, FACE * SCALE, 0)),
+          .add(new THREE.Vector3(0, FACE * scale, 0)),
     },
     tick(frame) {
       const { time, delta } = frame;
@@ -167,6 +178,7 @@ export async function createWhole(
       const steps = feet.step(delta);
       const wanted = wantedPose(frame, steps, gesture(doing, since));
       // The legs follow the steps exactly, or the feet would slide.
+      if (bust) wanted.weight = 0;
       const { rightLeg, leftLeg } = wanted;
       const share = Math.min(1, delta * 7);
       pose = { ...toward(pose, wanted, share), rightLeg, leftLeg };
@@ -184,4 +196,31 @@ export async function createWhole(
       object.updateWorldMatrix(false, true);
     },
   };
+}
+
+/** Head and shoulders of the same person, who stays in place. */
+export async function createBust(
+  ...[look, shared, signal, detail]: Parameters<typeof createWhole>
+): Promise<Figure> {
+  const { object, tick } = await createWhole(
+    look,
+    shared,
+    signal,
+    detail,
+    true,
+  );
+  return { object, tick };
+}
+
+/** The head in the same place, for when the body does not load. */
+export async function createHeadAlone(
+  ...[look, shared, signal, detail]: Parameters<typeof createWhole>
+): Promise<Figure> {
+  const head = await createHead(look, shared, signal, detail);
+  head.object.position.y = PIVOT;
+  const object = new THREE.Group();
+  object.add(head.object);
+  object.scale.setScalar(BUST_SCALE);
+  object.position.y = BUST_BASE;
+  return { object, tick: head.tick };
 }

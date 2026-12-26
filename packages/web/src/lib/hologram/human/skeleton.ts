@@ -6,10 +6,12 @@ export interface BodyModel {
   /** From the head's own numbers to the body's. */
   shift: THREE.Vector3;
   joints: { name: string; parent: number; at: number[] }[];
-  parts: { name: string; geometry: THREE.BufferGeometry }[];
+  parts: Record<string, THREE.BufferGeometry>;
 }
 
-type PackedPart = Record<"base" | "index" | "joint" | "weight", PackedArray>;
+type PackedPart = Record<"base" | "index" | "joint" | "weight", PackedArray> & {
+  sleeve?: PackedArray;
+};
 interface Header {
   shift: number[];
   joints: BodyModel["joints"];
@@ -31,17 +33,23 @@ export function readBody(file: ArrayBuffer): BodyModel {
       "skinWeight",
       new THREE.BufferAttribute(get(part.weight), 4, true),
     );
+    if (part.sleeve) {
+      geometry.setAttribute(
+        "sleeve",
+        new THREE.BufferAttribute(get(part.sleeve), 1, true),
+      );
+    }
     geometry.computeVertexNormals();
-    return { name, geometry };
+    return [name, geometry];
   });
   const shift = new THREE.Vector3().fromArray(header.shift);
-  return { shift, joints: header.joints, parts };
+  return { shift, joints: header.joints, parts: Object.fromEntries(parts) };
 }
 
 /** Shorter than the wait for a small picture, so a body that does not come leaves
- * time to draw the head and shoulders instead. */
+ * time to draw the head instead. */
 const BODY_MS = 12_000;
-export const loadBody = sharedFile("/holograms/body.bin", readBody, {
+export const loadBody = sharedFile("/holograms/body-2.bin", readBody, {
   timeout: BODY_MS,
   rest: 60_000,
 });
