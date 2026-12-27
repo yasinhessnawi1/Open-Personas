@@ -195,18 +195,23 @@ def test_a_field_that_is_level_or_upside_down_is_filled(turn: bytes) -> None:
     assert b"Tj" in _operators(operations)
 
 
-@pytest.mark.parametrize(
-    "extra", [b"/MK null", b"/MK << /R null >>"], ids=["no colours", "no turn"]
-)
-def test_an_empty_entry_means_the_same_as_none(extra: bytes) -> None:
+def test_an_empty_entry_means_the_same_as_none() -> None:
     op = {"op": "fill_fields", "fields": [{"name": "name", "value": "new"}]}
-    assert PDF.apply(_data(TEXT, extra=extra), edit("pdf", op)).data
+    assert PDF.apply(_data(TEXT, extra=b"/MK null"), edit("pdf", op)).data
 
 
-@pytest.mark.parametrize("matrix", [b"null", b"[]", b"[1]"])
-def test_a_matrix_no_viewer_can_use_is_not_a_turn(matrix: bytes) -> None:
+@pytest.mark.parametrize(
+    ("entries", "extra"),
+    [
+        (b"/BBox [0 0 200 20] /Matrix null", b""),
+        (b"/BBox [0 0 200 20] /Matrix []", b""),
+        (b"/BBox [0 0 200 20] /Matrix [1]", b""),
+        (b"/BBox [0 0 200 20]", b"/MK << /R null >>"),
+    ],
+)
+def test_an_entry_no_viewer_can_use_is_not_a_turn(entries: bytes, extra: bytes) -> None:
     from persona.files.engines._pdfbox import turned
 
-    data = _data(TEXT, entries=b"/BBox [0 0 200 20] /Matrix " + matrix)
+    data = _data(TEXT, entries=entries, extra=extra)
     (widget,) = pypdf.PdfReader(io.BytesIO(data)).pages[0]["/Annots"]
     assert turned(widget.get_object()) is False
