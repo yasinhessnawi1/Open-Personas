@@ -61,6 +61,7 @@ def _trueup(policy: _RecordingPolicy, result: GenerationResult, *, ceiling: int)
         "u1",
         result=result,
         saved=len(result.images),
+        hold_key="image_gen:t:pre",
         ceiling=ceiling,
         floor=1,
         cost_source=None,
@@ -75,6 +76,7 @@ def test_overage_refunds_the_difference() -> None:
     method, kw = policy.calls[-1]
     assert method == "refund"
     assert kw["amount"] == 47
+    assert (kw["hold_key"], kw["billing_key"]) == ("image_gen:t:pre", "image_gen:t:pre:close")
     assert kw["reason"] == "image_gen_trueup:actual_openrouter"
     assert kw["cost_cents"] == pytest.approx(3.0)
     assert kw["cost_basis"] == "actual_openrouter"
@@ -363,6 +365,7 @@ def test_a_token_priced_estimate_for_a_two_image_call_is_not_doubled() -> None:
         "u1",
         result=two,
         saved=2,
+        hold_key="image_gen:t:pre",
         ceiling=100,
         floor=1,
         cost_source=_TokenPricedSource(),  # type: ignore[arg-type]

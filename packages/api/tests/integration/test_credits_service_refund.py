@@ -1,231 +1,245 @@
-"""Integration tests for :func:`persona_api.services.credits_service.refund` (spec 15 T13).
+"""``refund`` on Postgres: held credits go back where they came from, exactly once (R9-487).
 
-``refund`` is the reverse-deduct ledger mechanic that lets the spec-15 image
-service un-do the pre-deduct (D-15-X-pre-deduct-credits) when the provider
-call fails: a single transaction writes ``credit_transactions(delta=+amount)``
-and ``UPDATE credits SET balance = balance + amount`` so the ledger and the
-running balance move atomically (D-15-X-credit-flow-semantics pattern (a)).
-
-The schema is unchanged (research §0.1: ``credit_transactions.delta`` is
-``Integer, nullable=False`` with no ``CheckConstraint`` — positive deltas
-physically allowed); no Alembic migration was needed.
-
-Tests run against a superuser ``pg_engine`` fixture (mirrors
-``test_postgres_store.py``), which freshly creates the schema for each test —
-RLS bypass via superuser is intentional: the per-engine RLS context listener
-is exercised in the route-level integration tests (T18); this file pins the
-ledger/balance arithmetic.
+What goes where is worked out case by case on SQLite in
+``tests/unit/services/test_credits_go_back_where_they_came_from.py``. Here is what only
+Postgres shows: its own clock and types, row locks between requests, and row level security.
 """
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import pytest
-from persona_api.db.models import credit_transactions as credit_tx_t
-from persona_api.db.models import credits as credits_t
-from persona_api.services import credits_service
-from sqlalchemy import select, text
+from persona.credits import capture_up_to_idempotent, deduct, deduct_idempotent, refund
+from persona_api.middleware.rls_context import current_user_id, make_rls_engine
+from sqlalchemy import text
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from sqlalchemy import Engine
 
 pytestmark = pytest.mark.integration
 
-
 _USER = "u_refund"
+_OTHER = "u_refund_other"
+_CAP = 1_000
+_BEFORE = (4, {"first": 5, "second": 50})
+_COUNTED = "SELECT COALESCE(SUM(spent), 0) FROM day_spend WHERE user_id = :u"
 
 
 @pytest.fixture
-def seeded_engine(pg_engine: Engine) -> Engine:
-    """Insert the FK target user row so credits writes satisfy the constraint."""
-    with pg_engine.begin() as conn:
-        conn.execute(
-            text("INSERT INTO users (id, email) VALUES (:i, :e) ON CONFLICT DO NOTHING"),
-            {"i": _USER, "e": f"{_USER}@x.test"},
-        )
-    return pg_engine
-
-
-def _balance(engine: Engine, user_id: str) -> int:
-    with engine.begin() as conn:
-        row = conn.execute(
-            select(credits_t.c.balance).where(credits_t.c.user_id == user_id)
-        ).first()
-    assert row is not None, "credits row missing for user"
-    return int(row[0])
-
-
-def _tx_rows(engine: Engine, user_id: str) -> list[dict[str, object]]:
-    with engine.begin() as conn:
-        rows = (
+def engine(migrated_engine: Engine) -> Engine:
+    """4 monthly credits, 5 bought ones that run out first and 50 that run out later."""
+    with migrated_engine.begin() as conn:
+        for user in (_USER, _OTHER):
             conn.execute(
-                select(credit_tx_t)
-                .where(credit_tx_t.c.user_id == user_id)
-                .order_by(credit_tx_t.c.created_at.asc(), credit_tx_t.c.id.asc())
+                text("INSERT INTO users (id, email) VALUES (:u, :e)"),
+                {"u": user, "e": f"{user}@x.test"},
             )
-            .mappings()
-            .all()
+            conn.execute(text("INSERT INTO credits (user_id, balance) VALUES (:u, 4)"), {"u": user})
+        for name, amount, days in (("first", 5, 30), ("second", 50, 60)):
+            conn.execute(
+                text(
+                    "INSERT INTO payg_grants (id, user_id, credits_total, credits_remaining, "
+                    "expires_at, source_billing_key) "
+                    "VALUES (:i, :u, :n, :n, now() + make_interval(days => :d), :i)"
+                ),
+                {"i": name, "u": _USER, "n": amount, "d": days},
+            )
+    return migrated_engine
+
+
+@pytest.fixture
+def app_engine(engine: Engine) -> Iterator[Engine]:  # noqa: ARG001 (the rows first)
+    """The role the api runs as, which row level security applies to."""
+    app_url = os.environ.get("APP_DATABASE_URL")
+    if not app_url:
+        pytest.skip("APP_DATABASE_URL (non-superuser role) not set")
+    scoped = make_rls_engine(app_url.replace("+asyncpg", "+psycopg"))
+    yield scoped
+    scoped.dispose()
+
+
+def _hold(engine: Engine, amount: int = 11, *, user: str = _USER, key: str = "p:pre") -> None:
+    deduct_idempotent(
+        rls_engine=engine,
+        user_id=user,
+        amount=amount,
+        reason="image_gen_pre",
+        billing_key=key,
+        daily_cap=_CAP,
+    )
+
+
+def _give_back(
+    engine: Engine, amount: int = 11, *, user: str = _USER, hold: str = "p:pre", key: str = "close"
+) -> int:
+    return refund(
+        rls_engine=engine,
+        user_id=user,
+        amount=amount,
+        reason="image_gen_refund:backend_failure",
+        hold_key=hold,
+        billing_key=key,
+        cost_cents=1.5,
+        cost_basis="estimate_static",
+    )
+
+
+def _wallet(engine: Engine) -> tuple[int, dict[str, int]]:
+    with engine.begin() as conn:
+        monthly = conn.execute(
+            text("SELECT balance FROM credits WHERE user_id = :u"), {"u": _USER}
+        ).scalar_one()
+        lots = conn.execute(text("SELECT id, credits_remaining FROM payg_grants")).all()
+    return monthly, {row[0]: row[1] for row in lots}
+
+
+def _counted(engine: Engine) -> int:
+    with engine.begin() as conn:
+        return int(conn.execute(text(_COUNTED), {"u": _USER}).scalar_one())
+
+
+def _deltas(engine: Engine) -> list[int]:
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text("SELECT delta FROM credit_transactions WHERE user_id = :u ORDER BY delta"),
+            {"u": _USER},
         )
-    return [dict(r) for r in rows]
+        return list(rows.scalars())
 
 
-# ---------------------------------------------------------------------------
-# Happy path: deduct → refund restores balance and ledger has both rows
-# ---------------------------------------------------------------------------
+def test_a_hold_says_where_it_came_from_and_goes_back_there(engine: Engine) -> None:
+    _hold(engine)
+    assert _wallet(engine) == (0, {"first": 0, "second": 48})
+    with engine.begin() as conn:
+        taken, today = conn.execute(
+            text(
+                "SELECT taken_from, (now() AT TIME ZONE 'UTC')::date::text "
+                "FROM credit_transactions WHERE billing_key = 'p:pre'"
+            )
+        ).one()
+    assert taken == {
+        "monthly": 4,
+        "lots": [{"lot": "first", "credits": 5}, {"lot": "second", "credits": 2}],
+        "day": today,
+    }
+
+    assert _give_back(engine) == 59
+    assert (_wallet(engine), _counted(engine), _deltas(engine)) == (_BEFORE, 0, [-11, 11])
 
 
-def test_refund_restores_balance_after_deduct(seeded_engine: Engine) -> None:
-    """A pre-deduct followed by a refund nets to zero balance change."""
-    start = credits_service.ensure_balance(rls_engine=seeded_engine, user_id=_USER)
-    after_deduct = credits_service.deduct(
-        rls_engine=seeded_engine, user_id=_USER, amount=200, reason="image_gen_pre"
-    )
-    assert after_deduct == start - 200
-
-    after_refund = credits_service.refund(
-        rls_engine=seeded_engine,
-        user_id=_USER,
-        amount=200,
-        reason="image_gen_refund:ContentRejectedError",
-    )
-    assert after_refund == start, "refund must restore the pre-deduct balance"
-    assert _balance(seeded_engine, _USER) == start
+def test_a_part_goes_back_and_the_real_price_stays_counted(engine: Engine) -> None:
+    _hold(engine)
+    _give_back(engine, 8)
+    assert (_wallet(engine), _counted(engine)) == ((1, {"first": 5, "second": 50}), 3)
 
 
-def test_refund_writes_positive_ledger_row(seeded_engine: Engine) -> None:
-    """The ledger captures the refund as a ``+amount`` entry alongside the
-    matching ``-amount`` deduct — the audit trail is symmetric and the running
-    balance can be reconstructed by summing ``delta`` across the user's rows.
-    """
-    credits_service.ensure_balance(rls_engine=seeded_engine, user_id=_USER)
-    credits_service.deduct(
-        rls_engine=seeded_engine, user_id=_USER, amount=150, reason="image_gen_pre"
-    )
-    credits_service.refund(
-        rls_engine=seeded_engine,
-        user_id=_USER,
-        amount=150,
-        reason="image_gen_refund:ImageProviderError",
-    )
-
-    rows = _tx_rows(seeded_engine, _USER)
-    assert len(rows) == 2
-    deltas = [int(r["delta"]) for r in rows]
-    assert deltas == [-150, 150], "ledger must show deduct then refund in order"
-    reasons = [str(r["reason"]) for r in rows]
-    assert reasons[0] == "image_gen_pre"
-    assert reasons[1] == "image_gen_refund:ImageProviderError"
-    # Running balance reconstructible from the ledger alone.
-    assert sum(deltas) == 0
+def test_a_pack_that_ran_out_in_between_goes_to_the_monthly_amount(engine: Engine) -> None:
+    _hold(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE payg_grants SET expires_at = now() WHERE id = 'first'"))
+    _give_back(engine)
+    assert _wallet(engine) == (9, {"first": 0, "second": 50})
 
 
-# ---------------------------------------------------------------------------
-# Edge cases
-# ---------------------------------------------------------------------------
-
-
-def test_refund_zero_is_noop(seeded_engine: Engine) -> None:
-    """``amount=0`` writes no ledger row and returns the current balance."""
-    start = credits_service.ensure_balance(rls_engine=seeded_engine, user_id=_USER)
-    returned = credits_service.refund(
-        rls_engine=seeded_engine, user_id=_USER, amount=0, reason="noop"
-    )
-    assert returned == start
-    rows = _tx_rows(seeded_engine, _USER)
-    assert rows == [], "no-op refund must not write a ledger row"
-    assert _balance(seeded_engine, _USER) == start
-
-
-def test_refund_creates_credits_row_for_new_user(seeded_engine: Engine) -> None:
-    """A refund on a user without a credits row first materialises the row
-    via ``ensure_balance``, then applies the positive delta — pre-deduct may
-    have happened on a freshly-created account in the same flow.
-    """
-    # No prior deduct → ensure_balance hasn't run yet for this user via the API.
-    returned = credits_service.refund(
-        rls_engine=seeded_engine,
-        user_id=_USER,
-        amount=42,
-        reason="image_gen_refund:ImageProviderError",
-    )
-    # Default balance is 100_000 (credits_service._DEFAULT_BALANCE) + 42 refund.
-    assert returned == 100_000 + 42
-    assert _balance(seeded_engine, _USER) == 100_000 + 42
-    rows = _tx_rows(seeded_engine, _USER)
-    assert len(rows) == 1
-    assert int(rows[0]["delta"]) == 42
-
-
-def test_refund_is_independent_across_users(pg_engine: Engine) -> None:
-    """Concurrent refunds on different users do not cross-contaminate balances
-    or ledgers — the ``user_id`` predicate scopes both the UPDATE and the
-    INSERT to the caller alone.
-    """
-    user_a = "u_refund_a"
-    user_b = "u_refund_b"
-    with pg_engine.begin() as conn:
+def test_the_day_of_the_hold_gets_it_back_and_not_today(engine: Engine) -> None:
+    _hold(engine)
+    with engine.begin() as conn:  # as if the hold was taken yesterday
+        conn.execute(text("UPDATE day_spend SET utc_day = utc_day - 1"))
         conn.execute(
-            text("INSERT INTO users (id, email) VALUES (:i, :e) ON CONFLICT DO NOTHING"),
-            {"i": user_a, "e": f"{user_a}@x.test"},
+            text(
+                "UPDATE credit_transactions SET taken_from = jsonb_set(taken_from, '{day}', "
+                "to_jsonb(((now() AT TIME ZONE 'UTC')::date - 1)::text))"
+            )
         )
+    _hold(engine, 3, key="today")
+    _give_back(engine)
+    assert _counted(engine) == 3
+
+
+def test_a_row_written_by_the_version_before_goes_to_the_monthly_amount(engine: Engine) -> None:
+    deduct(rls_engine=engine, user_id=_USER, amount=11, reason="other")
+    with engine.begin() as conn:
         conn.execute(
-            text("INSERT INTO users (id, email) VALUES (:i, :e) ON CONFLICT DO NOTHING"),
-            {"i": user_b, "e": f"{user_b}@x.test"},
+            text(
+                "INSERT INTO credit_transactions (id, user_id, delta, reason, billing_key) "
+                "VALUES ('old', :u, -11, 'image_gen_pre', 'p:pre')"
+            ),
+            {"u": _USER},
         )
-
-    credits_service.deduct(rls_engine=pg_engine, user_id=user_a, amount=300, reason="image_gen_pre")
-    credits_service.deduct(rls_engine=pg_engine, user_id=user_b, amount=50, reason="image_gen_pre")
-    # Refund only A; B is untouched.
-    a_after = credits_service.refund(
-        rls_engine=pg_engine,
-        user_id=user_a,
-        amount=300,
-        reason="image_gen_refund:ContentRejectedError",
-    )
-    assert a_after == 100_000
-    assert _balance(pg_engine, user_a) == 100_000
-    assert _balance(pg_engine, user_b) == 100_000 - 50, "B must not be touched"
-
-    a_rows = _tx_rows(pg_engine, user_a)
-    b_rows = _tx_rows(pg_engine, user_b)
-    assert [int(r["delta"]) for r in a_rows] == [-300, 300]
-    assert [int(r["delta"]) for r in b_rows] == [-50]
+    _give_back(engine, 8, key="settle")
+    _give_back(engine, 11, key="release")
+    assert _wallet(engine) == (11, {"first": 0, "second": 48})
 
 
-def test_refund_returns_post_refund_balance(seeded_engine: Engine) -> None:
-    """The return value is the updated balance after the refund lands — the
-    callers (T15 image service) need this to log post-refund state.
-    """
-    credits_service.ensure_balance(rls_engine=seeded_engine, user_id=_USER)
-    credits_service.deduct(
-        rls_engine=seeded_engine, user_id=_USER, amount=1000, reason="image_gen_pre"
-    )
-    pre_refund_balance = _balance(seeded_engine, _USER)
-    returned = credits_service.refund(
-        rls_engine=seeded_engine,
-        user_id=_USER,
-        amount=400,
-        reason="image_gen_refund:ImageProviderError",
-    )
-    assert returned == pre_refund_balance + 400
-    assert returned == _balance(seeded_engine, _USER)
+def test_the_same_return_from_many_requests_counts_once(engine: Engine) -> None:
+    _hold(engine)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda _: _give_back(engine), range(8)))
+    assert (_wallet(engine), _counted(engine), _deltas(engine)) == (_BEFORE, 0, [-11, 11])
 
 
-def test_refund_is_atomic_per_call(seeded_engine: Engine) -> None:
-    """One call writes exactly one ledger row and one balance update —
-    no partial states.
-    """
-    credits_service.ensure_balance(rls_engine=seeded_engine, user_id=_USER)
-    before_rows = _tx_rows(seeded_engine, _USER)
-    before_balance = _balance(seeded_engine, _USER)
-    credits_service.refund(
-        rls_engine=seeded_engine,
-        user_id=_USER,
-        amount=75,
-        reason="image_gen_refund:ImageProviderError",
-    )
-    after_rows = _tx_rows(seeded_engine, _USER)
-    assert len(after_rows) == len(before_rows) + 1
-    assert int(after_rows[-1]["delta"]) == 75
-    assert _balance(seeded_engine, _USER) == before_balance + 75
+def test_returns_under_other_keys_at_the_same_time_never_give_more(engine: Engine) -> None:
+    _hold(engine)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda n: _give_back(engine, 5, key=f"close{n}"), range(8)))
+    assert (_wallet(engine), _counted(engine)) == (_BEFORE, 0)
+    assert sum(_deltas(engine)) == 0
+
+
+def test_every_kind_of_move_at_once_neither_deadlocks_nor_loses_a_credit(engine: Engine) -> None:
+    """Holds, returns and charges of one person take their locks in the same order."""
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE credits SET balance = 100 WHERE user_id = :u"), {"u": _USER})
+
+    def move(n: int) -> None:
+        if n % 3 == 0:
+            deduct(rls_engine=engine, user_id=_USER, amount=1, reason="chat_turn", daily_cap=_CAP)
+        elif n % 3 == 1:
+            capture_up_to_idempotent(
+                rls_engine=engine,
+                user_id=_USER,
+                amount=1,
+                reason="chat_turn",
+                billing_key=f"c{n}",
+                daily_cap=_CAP,
+            )
+        else:
+            _hold(engine, 7, key=f"h{n}")
+            _give_back(engine, 7, hold=f"h{n}", key=f"h{n}:close")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(move, range(48)))
+
+    monthly, lots = _wallet(engine)
+    assert monthly + sum(lots.values()) == 155 - 32
+    assert _counted(engine) == 32
+
+
+def test_no_hold_gives_nothing_and_neither_does_zero(engine: Engine) -> None:
+    assert _give_back(engine) == 59
+    _hold(engine)
+    held = _wallet(engine)
+    assert _give_back(engine, 0) == 48
+    assert (_wallet(engine), _deltas(engine)) == (held, [-11])
+
+
+def test_a_hold_of_someone_else_is_not_there(engine: Engine) -> None:
+    _hold(engine)
+    held = _wallet(engine)
+    _give_back(engine, user=_OTHER)
+    assert _wallet(engine) == held
+
+
+def test_it_works_as_the_role_of_the_api(engine: Engine, app_engine: Engine) -> None:
+    token = current_user_id.set(_USER)
+    try:
+        _hold(app_engine)
+        assert _give_back(app_engine) == 59
+    finally:
+        current_user_id.reset(token)
+    assert (_wallet(engine), _counted(engine)) == (_BEFORE, 0)

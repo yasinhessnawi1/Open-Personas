@@ -766,6 +766,7 @@ JSON_COLUMNS: dict[str, str] = {
     "schedule_tombstones.reason": "kept: the owner's intent",
     "erasures.captured": "the ledger itself",
     "erasures.counts": "the ledger itself",
+    "credit_transactions.taken_from": "numbers, a day and ids of the packs the credits came from",
     "user_mcp_servers.discovered_tools": "the user's, not a persona's",
 }
 

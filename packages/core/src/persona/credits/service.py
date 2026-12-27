@@ -31,23 +31,28 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     Column,
+    Date,
     DateTime,
     Float,
     Integer,
     MetaData,
     Table,
     Text,
+    bindparam,
     func,
     insert,
     select,
     text,
     update,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona.billing.plans import ENTITLED_SUBSCRIPTION_STATUSES, default_plan
+from persona.credits.source import HoldSource, LotShare
 from persona.errors import CreditsExhaustedError, DailySpendCapExceededError
 
 if TYPE_CHECKING:
@@ -144,6 +149,13 @@ _credit_tx_t = Table(
     Column("cost_cents", Float),
     Column("cost_basis", Text),
     Column("billing_key", Text),
+    # Migration 081 (R9-487), on the row of a hold: what it took from where
+    # (:class:`~persona.credits.source.HoldSource`, NULL on every other row and on holds from
+    # before) and how much of it :func:`refund` gave back.
+    Column(
+        "taken_from", JSON(none_as_null=True).with_variant(JSONB(none_as_null=True), "postgresql")
+    ),
+    Column("given_back", Integer, nullable=False),
 )
 
 _conversations_t = Table(
@@ -226,7 +238,7 @@ def _current_total(conn: Connection, *, user_id: str) -> int:
 
 def _draw_from_buckets(
     conn: Connection, *, user_id: str, amount: int, allow_partial: bool
-) -> tuple[int, int]:
+) -> tuple[int, int, tuple[LotShare, ...]]:
     """Allowance-first then FIFO-PAYG draw on an OPEN transaction (Spec M4 T1a).
 
     The lock-then-allocate core of the two-bucket deduct (owner Decision 1). Locks
@@ -241,10 +253,10 @@ def _draw_from_buckets(
     ``allow_partial=False`` (strict): an ``amount`` exceeding ``spendable`` raises
     :class:`CreditsExhaustedError` and writes NOTHING (the caller's transaction
     rolls back). ``allow_partial=True`` (capture): draws ``min(amount, spendable)``,
-    floored at 0. Returns ``(taken, new_total)`` where ``new_total`` is the post-draw
-    total spendable. **Allowance-only path (no lots) is byte-identical to M3's
-    single-counter decrement** — ``spendable == allowance``, one ``credits`` UPDATE,
-    same exhaustion raise.
+    floored at 0. Returns ``(taken, new_total, lots)``: ``new_total`` is the post-draw
+    total spendable and ``lots`` is what came from bought credits, in the order it was taken.
+    **Allowance-only path (no lots) is byte-identical to M3's single-counter decrement**:
+    ``spendable == allowance``, one ``credits`` UPDATE, same exhaustion raise.
     """
     allowance = int(
         conn.execute(
@@ -276,7 +288,7 @@ def _draw_from_buckets(
         )
     take = amount if not allow_partial else min(amount, spendable)
     if take <= 0:
-        return 0, spendable
+        return 0, spendable, ()
     # Allowance bucket first.
     allowance_take = min(allowance, take)
     if allowance_take > 0:
@@ -287,6 +299,7 @@ def _draw_from_buckets(
         )
     # Remainder from PAYG lots, FIFO oldest-expiring.
     remainder = take - allowance_take
+    shares: list[LotShare] = []
     for lot_id, lot_remaining in lots:
         if remainder <= 0:
             break
@@ -297,7 +310,19 @@ def _draw_from_buckets(
             .values(credits_remaining=_payg_grants_t.c.credits_remaining - lot_take)
         )
         remainder -= lot_take
-    return take, spendable - take
+        shares.append(LotShare(lot=str(lot_id), credits=lot_take))
+    return take, spendable - take, tuple(shares)
+
+
+def _lock_credits_row(conn: Connection, *, user_id: str) -> None:
+    """Lock the user's ``credits`` row before anything else of their wallet.
+
+    Every move takes this lock first, then the packs and the day counter in any order, so two
+    moves of one person wait for each other and cannot deadlock.
+    """
+    conn.execute(
+        select(_credits_t.c.user_id).where(_credits_t.c.user_id == user_id).with_for_update()
+    )
 
 
 def get_balance(*, rls_engine: Engine, user_id: str) -> int:
@@ -424,6 +449,12 @@ _BOOK_DAY_SPEND_SQL = text(
     f"WHERE user_id = :uid AND utc_day = {_DAY} AND spent + :cost <= :cap "
     f"RETURNING spent"
 )
+# Give back what a hold booked, on the day it was booked and never below zero (R9-487).
+_UNBOOK_DAY_SPEND_SQL = text(
+    "UPDATE day_spend SET spent = CASE WHEN spent > :cost THEN spent - :cost ELSE 0 END, "
+    "updated_at = now() WHERE user_id = :uid AND utc_day = :day"
+).bindparams(bindparam("day", type_=Date))
+_TODAY_SQL = text(f"SELECT {_DAY}")
 # The current day's spend, for the refusal's error context (informational only —
 # NOT part of the guard; the conditional UPDATE above is the single point of truth).
 _CURRENT_DAY_SPENT_SQL = text(
@@ -531,6 +562,7 @@ def deduct(
     """
     ensure_balance(rls_engine=rls_engine, user_id=user_id)
     with rls_engine.begin() as conn:
+        _lock_credits_row(conn, user_id=user_id)
         # R7: book the day-cap FIRST, atomically-with the two-bucket draw below.
         # Over-cap ⇒ raise before any spend is booked; the ``with`` rolls back the txn.
         if daily_cap > 0 and amount > 0:
@@ -551,7 +583,7 @@ def deduct(
         # day-spend booked above too). The allowance-only path (no PAYG lots) is
         # byte-identical to M3's conditional decrement — same exhaustion raise, same
         # single-counter move (test_credits_double_spend is the regression floor).
-        _taken, new_total = _draw_from_buckets(
+        _taken, new_total, _lots = _draw_from_buckets(
             conn, user_id=user_id, amount=amount, allow_partial=False
         )
         conn.execute(
@@ -625,7 +657,7 @@ def capture_up_to(
         # Spec M4 T1a: allowance-first then FIFO-PAYG partial draw, floored at 0.
         # The allowance-only path is byte-identical to M3's ``LEAST(balance, :amount)``
         # capture (test_credits_capture_up_to is the regression floor).
-        captured, new_total = _draw_from_buckets(
+        captured, new_total, _lots = _draw_from_buckets(
             conn, user_id=user_id, amount=amount, allow_partial=True
         )
         if daily_cap > 0 and captured > 0:
@@ -679,6 +711,9 @@ def deduct_idempotent(
     (no orphan row), and an over-``daily_cap`` booking rolls back everything
     (fail-closed, the discipline :func:`deduct` already uses).
 
+    The row also records where the credits came from, so a hold taken here can be given back
+    to the same place with :func:`refund` (R9-487).
+
     Returns the new balance (or the unchanged current balance on a re-delivery
     no-op). Raises :class:`CreditsExhaustedError` when a FIRST delivery cannot be
     afforded, :class:`DailySpendCapExceededError` when it would breach the cap.
@@ -706,6 +741,7 @@ def deduct_idempotent(
         if inserted_id is None:
             # Already billed for this key — skip the draw entirely; return the total.
             return _current_total(conn, user_id=user_id)
+        _lock_credits_row(conn, user_id=user_id)
         # Day-cap FIRST, atomically-with the two-bucket draw (over-cap ⇒ raise ⇒ the
         # whole txn, incl. the insert above, rolls back).
         if daily_cap > 0 and amount > 0:
@@ -724,8 +760,19 @@ def deduct_idempotent(
         # Spec M4 T1a: allowance-first then FIFO-PAYG draw (strict). An unaffordable
         # FIRST delivery ⇒ ``CreditsExhaustedError``; the ``with`` rolls back the ledger
         # insert (no orphan row) + any day-spend booked above.
-        _taken, new_total = _draw_from_buckets(
+        _taken, new_total, lots = _draw_from_buckets(
             conn, user_id=user_id, amount=amount, allow_partial=False
+        )
+        # Where it came from, so that ``refund`` can put it back there (R9-487).
+        source = HoldSource(
+            monthly=amount - sum(share.credits for share in lots),
+            lots=lots,
+            day=conn.execute(_TODAY_SQL).scalar_one() if daily_cap > 0 and amount > 0 else None,
+        )
+        conn.execute(
+            update(_credit_tx_t)
+            .where(_credit_tx_t.c.id == inserted_id)
+            .values(taken_from=source.model_dump(mode="json"))
         )
     return int(new_total)
 
@@ -786,7 +833,7 @@ def capture_up_to_idempotent(
             # Nothing to capture; the claim (delta 0) durably consumes the key.
             return 0, _current_total(conn, user_id=user_id)
         # Spec M4 T1a: allowance-first then FIFO-PAYG partial draw, floored at 0.
-        captured, new_total = _draw_from_buckets(
+        captured, new_total, _lots = _draw_from_buckets(
             conn, user_id=user_id, amount=amount, allow_partial=True
         )
         if daily_cap > 0 and captured > 0:
@@ -1078,59 +1125,115 @@ def refund(
     user_id: str,
     amount: int,
     reason: str,
+    hold_key: str,
+    billing_key: str,
     cost_cents: float | None = None,
     cost_basis: str | None = None,
 ) -> int:
-    """Refund ``amount`` credits via a reverse-deduct ledger entry. Returns the new balance.
+    """Give back ``amount`` credits of a hold, to where they came from. Returns the new total.
 
-    Spec M3 (D-M3-12): records ``cost_cents`` / ``cost_basis`` when supplied
-    (default ``None`` → ``NULL``, byte-identical to pre-M3) — the image true-up
-    overage refund (T3) carries the basis of the refunded charge.
+    ``hold_key`` is the ``billing_key`` the hold was taken under (:func:`deduct_idempotent`),
+    ``billing_key`` the one this return is booked under. All of it is one transaction (R9-487):
 
-    Pattern (a) per D-15-X-credit-flow-semantics (spec 15 T13): writes
-    ``INSERT INTO credit_transactions (delta=+amount, reason=...)`` and runs
-    ``UPDATE credits SET balance = balance + amount`` in a single
-    ``rls_engine.begin()`` transaction so the ledger and the running balance
-    move atomically. Schema-compatible with the existing ``credit_transactions``
-    table (``delta`` is ``Integer, nullable=False`` with no ``CheckConstraint``,
-    so positive deltas are physically allowed — research §0.1); no Alembic
-    migration required.
+    * Bought credits go back into the pack they came from, which keeps its expiry date. What
+      came from the monthly amount goes back there. See :class:`~persona.credits.source.HoldSource`.
+    * The daily limit gets back what was counted, on the day it was counted.
+    * A ``billing_key`` seen before moves nothing. The hold's row is locked and counts what came
+      back, so several returns under different keys never give more than the hold took. The
+      ledger row says what really moved, which is less than ``amount`` then.
+    * A hold that is not there took nothing, so nothing comes back and nothing is booked.
 
-    Composed by ``persona_api.imagegen.service.generate`` (T15) on provider
-    failure after the pre-deduct gate has fired, so a denial-of-wallet attacker
-    cannot burn credits with parallel-fire failed generations
-    (D-15-X-pre-deduct-credits; T17 is the binary proof). ``amount = 0`` is a
-    no-op — no ledger row, no balance change, returns the current balance.
+    Bought credits that cannot go back into their pack (it expired in between, or is gone) are
+    added to the monthly amount, because they were good when they were taken. A hold from before
+    migration 081 does not say where it came from: it goes to the monthly amount, as it did then.
+
+    ``amount <= 0`` does nothing. ``cost_cents`` and ``cost_basis`` are recorded when supplied.
     """
-    if amount == 0:
-        return get_balance(rls_engine=rls_engine, user_id=user_id)
     ensure_balance(rls_engine=rls_engine, user_id=user_id)
     with rls_engine.begin() as conn:
-        # Spec M4 T1a (D-M4-refund→allowance): a refund credits the ALLOWANCE bucket
-        # (``credits.balance``), never a PAYG lot. Documented edge: when the original
-        # charge drew from PAYG (the allowance was empty), refunding to the allowance
-        # converts a 12-month PAYG credit into a monthly-reset allowance credit — a
-        # deliberate, approved choice. Refund magnitude is small (the image true-up
-        # overage, a few credits seconds after the charge, which drew allowance-first
-        # anyway → an exact reversal in the common case); per-charge source-lot tracking
-        # is not worth it (YAGNI).
-        conn.execute(
-            update(_credits_t)
-            .where(_credits_t.c.user_id == user_id)
-            .values(balance=_credits_t.c.balance + amount, updated_at=text("now()"))
-        )
-        conn.execute(
-            insert(_credit_tx_t).values(
+        hold = conn.execute(
+            select(
+                _credit_tx_t.c.id,
+                _credit_tx_t.c.delta,
+                _credit_tx_t.c.given_back,
+                _credit_tx_t.c.taken_from,
+            )
+            .where(_credit_tx_t.c.user_id == user_id, _credit_tx_t.c.billing_key == hold_key)
+            .with_for_update()
+        ).one_or_none()
+        if hold is None or amount <= 0:
+            return _current_total(conn, user_id=user_id)
+        taken, before = -int(hold.delta), int(hold.given_back)
+        back = max(min(amount, taken - before), 0)
+        inserted_id = conn.execute(
+            pg_insert(_credit_tx_t)
+            .values(
                 id=f"ctx_{uuid.uuid4().hex}",
                 user_id=user_id,
-                delta=amount,
+                delta=back,
                 reason=reason,
                 cost_cents=cost_cents,
                 cost_basis=cost_basis,
+                billing_key=billing_key,
             )
+            .on_conflict_do_nothing(
+                index_elements=["billing_key"],
+                index_where=_credit_tx_t.c.billing_key.isnot(None),
+            )
+            .returning(_credit_tx_t.c.id)
+        ).scalar_one_or_none()
+        if inserted_id is not None and back > 0:
+            source = (
+                HoldSource(monthly=taken)
+                if hold.taken_from is None
+                else HoldSource.model_validate(hold.taken_from)
+            )
+            _return_to_source(conn, user_id=user_id, part=source.part(back, after=before))
+            conn.execute(
+                update(_credit_tx_t)
+                .where(_credit_tx_t.c.id == hold.id)
+                .values(given_back=before + back)
+            )
+        return _current_total(conn, user_id=user_id)
+
+
+def _return_to_source(conn: Connection, *, user_id: str, part: HoldSource) -> None:
+    """Put ``part`` back into its buckets and take it off the daily limit."""
+    _lock_credits_row(conn, user_id=user_id)
+    monthly = part.monthly
+    for share in part.lots:
+        room = conn.execute(
+            select(_payg_grants_t.c.credits_total - _payg_grants_t.c.credits_remaining)
+            .where(
+                _payg_grants_t.c.id == share.lot,
+                _payg_grants_t.c.user_id == user_id,
+                _payg_grants_t.c.expires_at > func.now(),
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        fits = min(share.credits, int(room or 0))
+        if fits:
+            conn.execute(
+                update(_payg_grants_t)
+                .where(_payg_grants_t.c.id == share.lot)
+                .values(credits_remaining=_payg_grants_t.c.credits_remaining + fits)
+            )
+        monthly += share.credits - fits
+    if monthly:
+        conn.execute(
+            update(_credits_t)
+            .where(_credits_t.c.user_id == user_id)
+            .values(balance=_credits_t.c.balance + monthly, updated_at=text("now()"))
         )
-        new_total = _current_total(conn, user_id=user_id)
-    return int(new_total)
+    if part.day is not None:
+        conn.execute(
+            _UNBOOK_DAY_SPEND_SQL,
+            {
+                "uid": user_id,
+                "day": part.day,
+                "cost": part.monthly + sum(share.credits for share in part.lots),
+            },
+        )
 
 
 def keyed_entries(*, rls_engine: Engine, user_id: str, key_prefix: str) -> dict[str, int]:

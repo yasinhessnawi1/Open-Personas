@@ -11,7 +11,9 @@ Public surface mirrors the prior ``persona_api.services.credits_service``:
 
 * :func:`require_credits` — pre-flight gate (raises :class:`CreditsExhaustedError`).
 * :func:`ensure_balance` / :func:`get_balance` — read current balance.
-* :func:`deduct` / :func:`refund` — atomic balance moves with ledger row.
+* :func:`deduct`: atomic balance move with ledger row.
+* :func:`refund`: gives credits of a hold (:func:`deduct_idempotent`) back to where they
+  came from, once (R9-487).
 * :func:`capture_up_to` — the opt-in partial-capture sibling of ``deduct``
   (Spec M2 review, C1); ONLY the chat-turn worker's post-success billing uses
   it — every other caller keeps using ``deduct`` unchanged.

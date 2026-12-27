@@ -2,8 +2,8 @@
 
 The allowance bucket (``credits.balance``) + PAYG lots (``payg_grants``) over M3's
 ledger. Spend draws the allowance FIRST, then PAYG lots oldest-expiring first (FIFO);
-``get_balance`` = allowance + Σ(unexpired lot remainders); expired lots are excluded;
-``refund`` credits the allowance bucket. The M3 parity tests
+``get_balance`` = allowance + Σ(unexpired lot remainders); expired lots are excluded.
+What ``refund`` puts back where is in ``test_credits_service_refund``. The M3 parity tests
 (``test_credits_double_spend`` / ``test_credits_capture_up_to`` /
 ``test_credits_service_refund`` / ``test_credits_idempotent_billing`` /
 ``test_m2_proportional_credits``) stay green UNCHANGED — the allowance-only path is
@@ -216,24 +216,6 @@ def test_capture_up_to_spans_buckets_and_marks_shortfall(seeded_engine: Engine) 
             select(credit_tx_t.c.reason).where(credit_tx_t.c.user_id == _USER)
         ).scalar_one()
     assert reason == "chat_turn:estimate:shortfall"  # partial capture is marked
-
-
-# --- refund credits the allowance bucket -------------------------------------
-
-
-def test_refund_credits_allowance_even_when_charge_drew_payg(seeded_engine: Engine) -> None:
-    """A charge that drew from PAYG, then refunded, lands in the ALLOWANCE bucket
-    (never back into the lot) — the documented, approved edge."""
-    _set_allowance(seeded_engine, _USER, 0)
-    _add_lot(seeded_engine, _USER, remaining=100, source_key="lot")
-    credits_service.deduct(rls_engine=seeded_engine, user_id=_USER, amount=40, reason="image_pre")
-    assert _lot_remaining(seeded_engine, "lot") == 60  # drew from PAYG
-    new_total = credits_service.refund(
-        rls_engine=seeded_engine, user_id=_USER, amount=40, reason="image_refund"
-    )
-    assert new_total == 100  # 60 (lot) + 40 (allowance)
-    assert _allowance(seeded_engine, _USER) == 40  # refund landed in the allowance bucket
-    assert _lot_remaining(seeded_engine, "lot") == 60  # the lot is NOT restored
 
 
 # --- idempotent re-delivery returns the two-bucket total ---------------------

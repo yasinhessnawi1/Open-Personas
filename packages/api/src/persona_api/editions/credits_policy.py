@@ -241,13 +241,16 @@ class CreditsPolicy(Protocol):
         user_id: str,
         amount: int,
         reason: str,
+        hold_key: str,
+        billing_key: str,
         cost_cents: float | None = None,
         cost_basis: str | None = None,
     ) -> int:
-        """Reverse-deduct via a ledger entry. Returns the new balance.
+        """Give credits of a hold back to where they came from. Returns the new balance (R9-487).
 
-        Spec M3 (D-M3-12): records ``cost_cents`` / ``cost_basis`` when supplied
-        (the image true-up overage refund carries the refunded charge's basis).
+        ``hold_key`` is the key :meth:`deduct_idempotent` held them under, ``billing_key`` the
+        one this return is booked under. A repeat moves nothing, and no hold gives back more
+        than it took. ``cost_cents`` / ``cost_basis`` are recorded when supplied.
         """
         ...
 
@@ -553,14 +556,20 @@ class MeteredCreditsPolicy:
         user_id: str,
         amount: int,
         reason: str,
+        hold_key: str,
+        billing_key: str,
         cost_cents: float | None = None,
         cost_basis: str | None = None,
     ) -> int:
+        # First, or a free month that turned since the hold would overwrite what comes back.
+        self._refresh_free_allowance(rls_engine=rls_engine, user_id=user_id)
         return _refund(
             rls_engine=rls_engine,
             user_id=user_id,
             amount=amount,
             reason=reason,
+            hold_key=hold_key,
+            billing_key=billing_key,
             cost_cents=cost_cents,
             cost_basis=cost_basis,
         )
@@ -704,6 +713,8 @@ class UnlimitedCreditsPolicy:
         user_id: str,
         amount: int,
         reason: str,
+        hold_key: str,
+        billing_key: str,
         cost_cents: float | None = None,
         cost_basis: str | None = None,
     ) -> int:
