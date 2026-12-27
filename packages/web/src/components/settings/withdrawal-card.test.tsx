@@ -84,7 +84,7 @@ describe("what the card says", () => {
     expect(screen.getByText("Credit pack of $10")).toBeInTheDocument();
     expect(screen.getByText("Plus plan")).toBeInTheDocument();
     expect(
-      screen.getByText(/until January 3, 2027\. .*\$7\.12/),
+      screen.getByText(/until January 3, 2027 \(UTC\)\. .*\$7\.12/),
     ).toBeInTheDocument();
     expect(
       screen.getAllByRole("button", { name: copy.withdrawStart }),
@@ -167,6 +167,17 @@ describe("withdrawing", () => {
     await screen.findByText(/We refund \$7 with/);
     expect(screen.queryByText(copy.withdrawEmailed)).toBeNull();
     expect(screen.getByText(copy.withdrawNotEmailed)).toBeInTheDocument();
+  });
+
+  it("says nothing of the email when a repeated request does not know", async () => {
+    apiPost.mockResolvedValue(ok({ purchase: DONE, emailed: null }));
+    show([PACK]);
+    await press(copy.withdrawStart);
+    await press(copy.withdrawConfirm);
+
+    await screen.findByText(/We refund \$7 with/);
+    expect(screen.queryByText(copy.withdrawEmailed)).toBeNull();
+    expect(screen.queryByText(copy.withdrawNotEmailed)).toBeNull();
   });
 
   it("sends one request while it waits for the answer", async () => {

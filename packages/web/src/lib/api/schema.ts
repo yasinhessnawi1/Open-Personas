@@ -3327,7 +3327,7 @@ export interface paths {
      *     Stores the request once, with its time and what is refunded, and takes the credits that are
      *     paid back off the balance. Safe to repeat: the answer is then the stored request. Nothing
      *     is sent to Stripe; the operator makes the refund there. ``emailed`` says whether a
-     *     confirmation went out with this call.
+     *     confirmation went out, and is null for a repeated request, which does not know.
      *
      *     404 where it is off, and for a purchase that is not the caller's or whose 14 days are over.
      */
@@ -7892,12 +7892,14 @@ export interface components {
     };
     /**
      * WithdrawalResponse
-     * @description The withdrawal as it is stored, and whether a confirmation went out by email now.
+     * @description The withdrawal as it is stored, and whether a confirmation went out by email.
+     *
+     *     ``emailed`` is null for a repeated request: only the first one sends, and knows.
      */
     WithdrawalResponse: {
       purchase: components["schemas"]["PurchaseOut"];
       /** Emailed */
-      emailed: boolean;
+      emailed: boolean | null;
     };
     /**
      * WorkDispatchResponse

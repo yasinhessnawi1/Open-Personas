@@ -425,7 +425,7 @@ async def withdraw_from_purchase(
     Stores the request once, with its time and what is refunded, and takes the credits that are
     paid back off the balance. Safe to repeat: the answer is then the stored request. Nothing
     is sent to Stripe; the operator makes the refund there. ``emailed`` says whether a
-    confirmation went out with this call.
+    confirmation went out, and is null for a repeated request, which does not know.
 
     404 where it is off, and for a purchase that is not the caller's or whose 14 days are over.
     """
@@ -439,7 +439,7 @@ async def withdraw_from_purchase(
             status_code=status.HTTP_404_NOT_FOUND, detail="no such purchase to withdraw from"
         )
     purchase, is_new = done
-    emailed = False
+    emailed: bool | None = None
     if is_new:
         profile = await run_in_threadpool(
             user_service.get_user_profile, rls_engine, user_id=user.id

@@ -847,10 +847,13 @@ class PurchasesResponse(_Output):
 
 
 class WithdrawalResponse(_Output):
-    """The withdrawal as it is stored, and whether a confirmation went out by email now."""
+    """The withdrawal as it is stored, and whether a confirmation went out by email.
+
+    ``emailed`` is null for a repeated request: only the first one sends, and knows.
+    """
 
     purchase: PurchaseOut
-    emailed: bool
+    emailed: bool | None
 
 
 class CheckoutSessionResponse(_Output):

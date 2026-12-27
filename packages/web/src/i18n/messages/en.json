@@ -308,7 +308,7 @@
     "withdrawPack": "Credit pack of {amount}",
     "withdrawPlan": "{plan} plan",
     "withdrawBought": "Paid on {date}",
-    "withdrawOffer": "You can withdraw until {date}. Refund if you do it now: {refund}.",
+    "withdrawOffer": "You can withdraw until {date} (UTC). Refund if you do it now: {refund}.",
     "withdrawStart": "Withdraw from this purchase",
     "withdrawAsk": "You get {refund} back, with the payment method you used, within 14 days. What you use before you confirm lowers it. You cannot undo this.",
     "withdrawAskNothing": "All of it was used, so there is nothing to refund. You cannot undo this.",

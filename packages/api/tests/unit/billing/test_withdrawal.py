@@ -371,7 +371,7 @@ def test_a_person_withdraws_and_gets_an_email_once(engine: Engine) -> None:
     second = browser.post(f"{_LIST}/lot/withdraw").json()
 
     assert first["emailed"] is True
-    assert second["emailed"] is False
+    assert second["emailed"] is None  # only the first request knows
     assert first["purchase"] == second["purchase"]
     assert first["purchase"]["requested_at"] is not None
     ((to, _subject, text),) = mail.sent

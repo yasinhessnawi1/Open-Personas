@@ -83,7 +83,7 @@ function PurchaseRow({
   const [error, setError] = useState<
     "withdrawFailed" | "withdrawUnknown" | null
   >(null);
-  // Null until an answer says it: after a lost answer nobody knows.
+  // Null until an answer says it: after a lost answer, or a repeated request, nobody knows.
   const [emailed, setEmailed] = useState<boolean | null>(null);
 
   const requestedAt = purchase.requested_at ?? null;
@@ -125,7 +125,7 @@ function PurchaseRow({
           params: { path: { purchase_id: purchase.id } },
         }),
       );
-      setEmailed(answer.emailed);
+      setEmailed(answer.emailed ?? null);
       show(answer.purchase);
     } catch {
       const stored = await api
