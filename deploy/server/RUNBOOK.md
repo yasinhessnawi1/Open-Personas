@@ -1011,6 +1011,12 @@ Stripe, within 14 days of the request.** Off until `PERSONA_WITHDRAWALS_ENABLED=
 `api.env`; it needs migration 082, billing switched on, and an alert command (above), since the
 alert is how you hear of a request.
 
+The confirmation email needs a sender that is confirmed at Postmark: confirm the domain there (its
+DKIM and Return-Path records in the DNS), then set `PERSONA_CONNECTORS_EMAIL_FROM_ADDRESS` in
+`api.env` and run `bin/compose.sh up -d --no-build --no-deps api` (a plain restart does not read the
+file again). Take an address nobody writes from: mail from the sender address counts as our own and
+is dropped. Until then the page says that no email could be sent.
+
 List what waits, the withdrawals of erased accounts included:
 
 ```bash

@@ -140,6 +140,37 @@ async def test_api_error_maps_to_failed_never_silent() -> None:
     assert result.outcome == DeliveryOutcome.FAILED
 
 
+@pytest.mark.asyncio
+async def test_with_a_sender_address_of_its_own_answers_still_reach_the_inbound_one() -> None:
+    client = _FakeClient()
+    connector = EmailConnector(
+        client=client,  # type: ignore[arg-type]
+        from_address="hello@personas.app",
+        inbound_address="abc@inbound.example",
+        recipient_for=lambda _owner: "user@x.com",
+        sleep=_no_wait,
+    )
+    await connector.deliver(_originated())
+    await connector.send_system_email(to="u@x", subject="Hi", text="t")
+
+    assert [(c["from_"], c["reply_to"]) for c in client.calls] == [
+        ("Astrid via Open Personas <hello@personas.app>", "abc@inbound.example"),
+        ("Open Personas <hello@personas.app>", "abc@inbound.example"),
+    ]
+    # A mail from either is our own, so it can never start a conversation with ourselves.
+    assert connector.is_own_address("hello@personas.app")
+    assert connector.is_own_address("abc+astrid@inbound.example")
+    assert not connector.is_own_address("user@x.com")
+
+
+@pytest.mark.asyncio
+async def test_without_one_the_inbound_address_is_the_sender_and_no_reply_to_is_needed() -> None:
+    client = _FakeClient()
+    await _connector(client).send_system_email(to="u@x", subject="Hi", text="t")
+    assert client.calls[0]["from_"] == "Open Personas <inbound@personas.app>"
+    assert client.calls[0]["reply_to"] is None
+
+
 @pytest.mark.parametrize("error", [PostmarkRateLimitError, PostmarkApiError])
 @pytest.mark.asyncio
 async def test_a_refused_system_email_is_an_error_for_the_caller(

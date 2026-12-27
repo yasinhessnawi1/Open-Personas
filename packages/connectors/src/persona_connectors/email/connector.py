@@ -75,10 +75,11 @@ def _mailbox(address: str) -> str:
 class EmailConnector:
     """The email adapter — implements C1's ``Connector`` + C0's ``MessageDeliverer``.
 
-    Dependencies are injected (DI; no globals): the Postmark client, our shared inbound
-    ``from_address`` (the persona rides in its display-name), and ``recipient_for`` — an
-    owner-id → linked-email resolver the composition root backs with the link store (the
-    C0-originated recipient; the reply path already knows the address from the inbound).
+    Dependencies are injected (DI; no globals): the Postmark client, the ``from_address`` we
+    write from (the persona rides in its display-name), the shared ``inbound_address`` answers
+    must reach (the same one when it is not given), and ``recipient_for``, an owner-id to
+    linked-email resolver the composition root backs with the link store (the C0-originated
+    recipient; the reply path already knows the address from the inbound).
     """
 
     def __init__(
@@ -87,6 +88,7 @@ class EmailConnector:
         client: PostmarkClient,
         from_address: str,
         recipient_for: Callable[[str], str | None],
+        inbound_address: str | None = None,
         capabilities: Capabilities = EMAIL_CAPABILITIES,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -94,12 +96,15 @@ class EmailConnector:
         self.capabilities = capabilities
         self._client = client
         self._from = from_address
+        self._inbound = inbound_address or from_address
+        # Without it an answer would go to the sender address, where no persona reads it.
+        self._reply_to = self._inbound if self._inbound != from_address else None
         self._recipient_for = recipient_for
         self._sleep = sleep
 
     def is_own_address(self, address: str) -> bool:
-        """Whether ``address`` is the one this service writes from, with any ``+persona`` tag."""
-        return _mailbox(address) == _mailbox(self._from)
+        """Whether this service writes from or is reached at ``address``, with any ``+tag``."""
+        return _mailbox(address) in {_mailbox(self._from), _mailbox(self._inbound)}
 
     async def _send(
         self,
@@ -123,6 +128,7 @@ class EmailConnector:
                 to=to,
                 subject=subject,
                 text_body=text,
+                reply_to=self._reply_to,
                 headers=headers or None,
             )
         except PostmarkRateLimitError:
@@ -198,6 +204,7 @@ class EmailConnector:
             to=to,
             subject=subject,
             text_body=text,
+            reply_to=self._reply_to,
             headers=headers or None,
         )
 
