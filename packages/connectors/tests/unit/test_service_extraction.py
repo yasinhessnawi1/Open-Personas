@@ -19,6 +19,7 @@ injection, which is what makes this testable at all: no DB, no torch, no live so
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 import signal
 from typing import TYPE_CHECKING
@@ -127,6 +128,40 @@ async def test_email_has_a_runner_that_looks_after_the_mails_it_took() -> None:
 
     assert set(bundle.runners) == {"email"}
     assert set(bundle.deliverers) == {"email"}
+    await http.aclose()
+
+
+@pytest.mark.parametrize(
+    ("sender", "from_", "reply_to"),
+    [
+        ("", "Open Personas <abc@inbound.example>", None),
+        ("hello@service.example", "Open Personas <hello@service.example>", "abc@inbound.example"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_configured_sender_address_is_the_one_postmark_gets(
+    sender: str, from_: str, reply_to: str | None
+) -> None:
+    sent: list[dict[str, object]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/email":
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"ErrorCode": 0, "MessageID": "m"})
+        return _handler(request)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    config = _config(
+        postmark_server_token="pm-token",  # noqa: S106 - test literal
+        email_inbound_address="abc@inbound.example",
+        email_from_address=sender,
+    )
+    bundle = await _build(config, http)
+    await bundle.deliverers["email"].send_system_email(  # type: ignore[attr-defined]
+        to="u@x", subject="Hi", text="t"
+    )
+
+    assert [(m["From"], m.get("ReplyTo")) for m in sent] == [(from_, reply_to)]
     await http.aclose()
 
 

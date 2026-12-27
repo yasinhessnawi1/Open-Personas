@@ -26,6 +26,10 @@ Per-spec entries are added by the close-out phase of each spec.
   `deduct_idempotent` and pass its key. Credits taken with `deduct` cannot be refunded.
 
 ### Added
+- **Emails can be sent from an address of your own.** `PERSONA_CONNECTORS_EMAIL_FROM_ADDRESS` is the
+  sender; answers still go to the inbound address. Without it nothing changes. Set it when the
+  inbound address is one Postmark handed out (`...@inbound.postmarkapp.com`): Postmark refuses to
+  send from those, so no email left at all.
 - **You can withdraw from a purchase on the Billing page (R9-456). Off by default.** It lists the
   credit packs and the plan you paid for in the last 14 days, with what you would get back for
   each. "Withdraw from this purchase" asks once more, then stores your request with its time, and

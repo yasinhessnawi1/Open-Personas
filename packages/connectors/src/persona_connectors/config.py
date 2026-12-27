@@ -292,10 +292,16 @@ class ConnectorConfig(BaseSettings):
     # unwrapped only at the request header). The email channel is enabled iff this AND
     # ``email_inbound_address`` are set.
     postmark_server_token: SecretStr | None = Field(default=None)
-    # The shared inbound address personas are reached at + sent from (the ``From``; the
-    # persona rides in its display-name). Plus-addressing (``inbound+astrid@``) selects the
-    # persona (D-C5-3). Empty until the email channel is configured.
+    # The shared inbound address personas are reached at, and sent from unless
+    # ``email_from_address`` is set; the persona rides in the display-name of the ``From``.
+    # Plus-addressing (``inbound+astrid@``) selects the persona (D-C5-3). Empty until the email
+    # channel is configured.
     email_inbound_address: str = Field(default="")
+    # The address emails are written from, when that is not the inbound one. Postmark sends only
+    # from an address or a domain that was confirmed there, and an address it hands out itself
+    # (``...@inbound.postmarkapp.com``) can never be. Answers still go to the inbound address,
+    # through ``Reply-To``. Empty: the inbound address is the sender too.
+    email_from_address: str = Field(default="")
     # The HTTP Basic-Auth credential the Postmark inbound webhook is configured with (B1,
     # D-C5-5): validate-before-parse, fail-closed when unset. ``SecretStr`` for the password.
     postmark_webhook_username: str = Field(default="")

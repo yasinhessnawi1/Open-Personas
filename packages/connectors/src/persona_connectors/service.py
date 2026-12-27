@@ -952,7 +952,8 @@ async def _setup_email(
     )
     connector = EmailConnector(
         client=client,
-        from_address=config.email_inbound_address,
+        from_address=config.email_from_address or config.email_inbound_address,
+        inbound_address=config.email_inbound_address,
         recipient_for=build_email_recipient_resolver(
             rls_engine=rls_engine, owner_scope=owner_scope
         ),
