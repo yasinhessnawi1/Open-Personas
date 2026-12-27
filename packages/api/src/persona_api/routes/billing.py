@@ -29,6 +29,8 @@ from persona_api.billing.autotopup import (
     AUTO_TOPUP_THRESHOLD_CREDITS,
 )
 from persona_api.billing.consent import ImmediateStartConsent
+from persona_api.billing.withdrawal import Purchase, purchases, withdraw
+from persona_api.billing.withdrawal_email import confirm_by_email
 from persona_api.config import Edition
 from persona_api.errors import BillingProviderUnavailableError
 from persona_api.schemas import (
@@ -39,8 +41,11 @@ from persona_api.schemas import (
     PaygPackOut,
     PlanOut,
     PortalSessionResponse,
+    PurchaseOut,
+    PurchasesResponse,
+    WithdrawalResponse,
 )
-from persona_api.services import subscription_service
+from persona_api.services import subscription_service, user_service
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -187,6 +192,7 @@ async def get_billing_config(
         ],
         auto_topup_threshold_credits=AUTO_TOPUP_THRESHOLD_CREDITS,
         auto_topup_amount_credits=AUTO_TOPUP_AMOUNT_CREDITS,
+        withdrawals_enabled=request.app.state.config.withdrawals_enabled,
     )
 
 
@@ -366,6 +372,84 @@ async def create_portal(
         ),
     )
     return PortalSessionResponse(url=url)
+
+
+def _require_withdrawals(request: Request) -> None:
+    """404 unless billing is on and the operator switched withdrawals on (R9-456)."""
+    require_billing_gateway(request)
+    if not request.app.state.config.withdrawals_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="withdrawals are not enabled"
+        )
+
+
+def _purchase_out(purchase: Purchase) -> PurchaseOut:
+    return PurchaseOut(
+        id=purchase.id,
+        kind=purchase.kind,
+        product=purchase.product,
+        purchased_at=purchase.purchased_at,
+        withdraw_until=purchase.withdraw_until,
+        price_credits=purchase.price_credits,
+        refund_cents=purchase.refund_cents,
+        requested_at=purchase.requested_at,
+        refunded_at=purchase.refunded_at,
+    )
+
+
+@router.get("/purchases", response_model=PurchasesResponse)
+async def get_purchases(
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> PurchasesResponse:
+    """What the caller can withdraw from, and what they withdrew from (R9-456).
+
+    The credit packs and the plan they paid for in the last 14 days, each with what would be
+    refunded now, and every withdrawal of theirs as it was stored. 404 where it is off.
+    """
+    _require_withdrawals(request)
+    found = await run_in_threadpool(
+        purchases, request.app.state.rls_engine, user_id=user.id, now=datetime.now(UTC)
+    )
+    return PurchasesResponse(purchases=[_purchase_out(p) for p in found])
+
+
+@router.post("/purchases/{purchase_id}/withdraw", response_model=WithdrawalResponse)
+async def withdraw_from_purchase(
+    request: Request,
+    purchase_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> WithdrawalResponse:
+    """Withdraw from one of the caller's purchases (R9-456).
+
+    Stores the request once, with its time and what is refunded, and takes the credits that are
+    paid back off the balance. Safe to repeat: the answer is then the stored request. Nothing
+    is sent to Stripe; the operator makes the refund there. ``emailed`` says whether a
+    confirmation went out, and is null for a repeated request, which does not know.
+
+    404 where it is off, and for a purchase that is not the caller's or whose 14 days are over.
+    """
+    _require_withdrawals(request)
+    rls_engine = request.app.state.rls_engine
+    done = await run_in_threadpool(
+        withdraw, rls_engine, user_id=user.id, purchase_id=purchase_id, now=datetime.now(UTC)
+    )
+    if done is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="no such purchase to withdraw from"
+        )
+    purchase, is_new = done
+    emailed: bool | None = None
+    if is_new:
+        profile = await run_in_threadpool(
+            user_service.get_user_profile, rls_engine, user_id=user.id
+        )
+        emailed = await confirm_by_email(
+            getattr(request.app.state, "embedded_connectors", None),
+            purchase,
+            to=str((profile or {}).get("email") or ""),
+        )
+    return WithdrawalResponse(purchase=_purchase_out(purchase), emailed=emailed)
 
 
 @router.post("/webhook")

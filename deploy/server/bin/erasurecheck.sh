@@ -6,10 +6,14 @@
 # It also counts persona creates left unfinished for 30 minutes or more (R9-293): the api's
 # sweep claims and erases one after 15, so one still there means that sweep is not running.
 #
+# And it counts the withdrawals from a purchase that wait for their refund at Stripe (R9-456):
+# a new one within the hour, and every open one again once a day, at 07:00 UTC.
+#
 # Each count is its own psql call, so one that fails never hides the other (R9-293 round 3).
 # Before migration 069 has added personas.create_complete (a deploy between its build and its
-# migrate), the abandoned-create count is skipped with a notice, not failed. Each failure
-# line goes through check_failed, so the last one is the alert's reason (R9-380).
+# migrate), the abandoned-create count is skipped with a notice, not failed; the withdrawals
+# are skipped the same way before 082. Each failure line goes through check_failed, so the last
+# one is the alert's reason (R9-380). The withdrawals come last: a refund has a legal deadline.
 
 set -euo pipefail
 
@@ -28,6 +32,10 @@ esac
 STALLED_SQL="SELECT count(*) FROM erasures WHERE state = 'failed' OR (state <> 'complete' AND requested_at < now() - interval '${STALL_MINUTES} minutes')"
 COLUMN_SQL="SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'personas' AND column_name = 'create_complete'"
 ABANDONED_SQL="SELECT count(*) FROM personas WHERE NOT create_complete AND created_at < now() - interval '${CREATE_MINUTES} minutes'"
+WITHDRAWALS_TABLE_SQL="SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'purchase_withdrawals'"
+# 65 minutes, not 60: the timer may start a moment late, and telling twice is better than never.
+DUE="> now() - interval '65 minutes' OR extract(hour FROM now() AT TIME ZONE 'UTC') = 7"
+WITHDRAWALS_SQL="SELECT (SELECT count(*) FROM purchase_withdrawals WHERE refunded_at IS NULL AND (requested_at ${DUE})) + (SELECT count(*) FROM retained_billing_records WHERE reason = 'withdrawal_open' AND (occurred_at ${DUE}))"
 
 # One count, as a whole number on stdout; any failure or other answer returns non-zero.
 count() {
@@ -68,6 +76,23 @@ if column="$(count "${COLUMN_SQL}")"; then
   fi
 else
   check_failed "erasurecheck: could not count abandoned persona creates"
+  status=1
+fi
+
+if table="$(count "${WITHDRAWALS_TABLE_SQL}")"; then
+  if [ "${table}" = "0" ]; then
+    echo "erasurecheck: purchase_withdrawals is not migrated yet (082); withdrawals not counted"
+  elif withdrawals="$(count "${WITHDRAWALS_SQL}")"; then
+    if [ "${withdrawals}" != "0" ]; then
+      check_failed "erasurecheck: ${withdrawals} withdrawal(s) from a purchase wait for a refund at Stripe; see RUNBOOK.md, Withdrawals from a purchase"
+      status=1
+    fi
+  else
+    check_failed "erasurecheck: could not count withdrawals from a purchase"
+    status=1
+  fi
+else
+  check_failed "erasurecheck: could not count withdrawals from a purchase"
   status=1
 fi
 

@@ -112,6 +112,19 @@ class EmbeddedConnectors:
         """The configured platform keys, for logging and health reporting."""
         return tuple(self._bundle.deliverers)
 
+    async def send_system_email(self, *, to: str, subject: str, text: str) -> bool:
+        """Send an email from the product itself; ``False`` when there is no email channel.
+
+        Raises what the email channel raises when the provider refuses it.
+        """
+        from persona_connectors.email.connector import EmailConnector
+
+        email = self._bundle.deliverers.get("email")
+        if not isinstance(email, EmailConnector):
+            return False
+        await email.send_system_email(to=to, subject=subject, text=text)
+        return True
+
     def start(self) -> None:
         """Launch one supervised task per runner, plus the idle sweep. Idempotent.
 

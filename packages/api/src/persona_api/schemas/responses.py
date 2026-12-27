@@ -815,6 +815,45 @@ class BillingConfigResponse(_Output):
     auto_topup_threshold_credits: int = 0
     #: The credits an auto-top-up buys (D-M4-R5: 1000 = $10).
     auto_topup_amount_credits: int = 0
+    #: Whether a person can withdraw from a purchase here (R9-456). Off, ``GET
+    #: /v1/billing/purchases`` and the request itself answer 404.
+    withdrawals_enabled: bool = False
+
+
+class PurchaseOut(_Output):
+    """One purchase the caller can withdraw from, or already withdrew from (R9-456).
+
+    ``kind`` is ``pack`` or ``plan``, and ``product`` its code in the catalog. ``price_credits``
+    is the list price. ``refund_cents`` is what would be refunded if the caller withdrew now;
+    once they did (``requested_at``), it is what was fixed then. ``refunded_at`` is when the
+    refund was made. ``withdraw_until`` is the end of the time to withdraw, not part of it.
+    """
+
+    id: str
+    kind: Literal["pack", "plan"]
+    product: str
+    purchased_at: datetime
+    withdraw_until: datetime
+    price_credits: int
+    refund_cents: int
+    requested_at: datetime | None = None
+    refunded_at: datetime | None = None
+
+
+class PurchasesResponse(_Output):
+    """The caller's purchases that the right to withdraw is about, newest first (R9-456)."""
+
+    purchases: list[PurchaseOut]
+
+
+class WithdrawalResponse(_Output):
+    """The withdrawal as it is stored, and whether a confirmation went out by email.
+
+    ``emailed`` is null for a repeated request: only the first one sends, and knows.
+    """
+
+    purchase: PurchaseOut
+    emailed: bool | None
 
 
 class CheckoutSessionResponse(_Output):

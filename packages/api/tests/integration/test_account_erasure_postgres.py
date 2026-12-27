@@ -374,6 +374,52 @@ def test_paid_rows_are_retained_under_the_erasure_id_and_usage_goes(
     assert bob == 1
 
 
+def test_a_withdrawal_is_retained_and_still_says_if_its_refund_is_open(
+    seeded: Seeded,
+    platform: Engine,
+    embedder: Any,  # noqa: ANN401
+) -> None:
+    """R9-456: the refund is owed after the account is gone, so the kept row says it is open."""
+    at = datetime.now(UTC)
+    with seeded.engine.begin() as conn:
+        for purchase, owner, refunded in (
+            ("pg_alice", OWNER, None),
+            ("ct_alice_plan", OWNER, at),
+            ("pg_bob", OTHER_OWNER, None),
+        ):
+            row(
+                conn,
+                "purchase_withdrawals",
+                purchase_id=purchase,
+                user_id=owner,
+                kind="pack",
+                product="10",
+                billing_key=f"bk_{purchase}",
+                purchased_at=at,
+                requested_at=at,
+                price_credits=1000,
+                unused_credits=900,
+                refund_cents=900,
+                refunded_at=refunded,
+            )
+    erasure = ae.begin_account_erasure(platform, owner_id=OWNER, origin=ae.ORIGIN_ROUTE)
+
+    ae.erase_account(_deps(seeded, platform, embedder), erasure)
+
+    kept = {
+        r["source_id"]: (r["reason"], r["billing_key"], r["cost_cents"], r["credits"])
+        for r in _retained(seeded.engine)
+        if r["source_table"] == "purchase_withdrawals"
+    }
+    assert kept == {
+        "pg_alice": ("withdrawal_open", "bk_pg_alice", 900.0, 900),
+        "ct_alice_plan": ("withdrawal_refunded", "bk_ct_alice_plan", 900.0, 900),
+    }
+    with seeded.engine.connect() as conn:
+        left = conn.execute(text("SELECT purchase_id FROM purchase_withdrawals")).scalars().all()
+    assert left == ["pg_bob"], "the row goes with the account, the neighbour's stays"
+
+
 def test_audit_rows_are_rekeyed_and_scrubbed(
     seeded: Seeded,
     platform: Engine,

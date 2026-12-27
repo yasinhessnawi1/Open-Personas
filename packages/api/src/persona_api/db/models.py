@@ -100,6 +100,7 @@ __all__ = [
     "persona_share_members",
     "persona_shares",
     "personas",
+    "purchase_withdrawals",
     "rate_limit_buckets",
     "subscription",
     "request_telemetry",
@@ -1150,6 +1151,37 @@ credit_transactions = Table(
         unique=True,
         postgresql_where=text("billing_key IS NOT NULL"),
     ),
+)
+
+# R9-456 (migration 082): a person withdrew from a purchase. One row for one purchase, written
+# once: what was bought, what was not used at that moment and what is refunded for it. The app
+# role can read and add its own rows and change none (the policies in 082). The refund is made
+# by hand at Stripe, and the operator then sets ``refunded_at`` (deploy/server/RUNBOOK.md).
+purchase_withdrawals = Table(
+    "purchase_withdrawals",
+    metadata,
+    # The id of what was bought: the ``payg_grants`` row of a pack, or the
+    # ``credit_transactions`` row that a plan's payment wrote. As the key it keeps a second
+    # request for the same purchase from ever being stored.
+    Column("purchase_id", Text, primary_key=True),
+    Column("user_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("kind", Text, nullable=False),  # pack|plan
+    Column("product", Text, nullable=False),  # the pack's or the plan's code in the catalog
+    # The Stripe payment or invoice to refund.
+    Column("billing_key", Text, nullable=False),
+    Column("purchased_at", DateTime(timezone=True), nullable=False),
+    Column("requested_at", DateTime(timezone=True), nullable=False),
+    Column("price_credits", Integer, nullable=False),
+    Column("unused_credits", Integer, nullable=False),
+    # US cents, as every price here (1 credit is 1 cent).
+    Column("refund_cents", Integer, nullable=False),
+    Column("refunded_at", DateTime(timezone=True)),
+    CheckConstraint("kind IN ('pack', 'plan')", name="purchase_withdrawals_kind_check"),
+    CheckConstraint(
+        "refund_cents >= 0 AND refund_cents <= price_credits",
+        name="purchase_withdrawals_refund_check",
+    ),
+    Index("idx_purchase_withdrawals_user", "user_id"),
 )
 
 audit_log = Table(
@@ -2740,7 +2772,8 @@ retained_billing_records = Table(
     Column("retained_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("retain_until", DateTime(timezone=True), nullable=False),
     CheckConstraint(
-        "source_table IN ('credit_transactions', 'payg_grants', 'subscription')",
+        "source_table IN ('credit_transactions', 'payg_grants', 'purchase_withdrawals', "
+        "'subscription')",
         name="retained_billing_records_source_check",
     ),
     Index(

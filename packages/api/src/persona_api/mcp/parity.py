@@ -308,6 +308,8 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("POST", "/v1/billing/checkout", _PAYING),
     Operation("POST", "/v1/billing/checkout/pack", _PAYING),
     Operation("POST", "/v1/billing/portal", _PAYING),
+    Operation("GET", "/v1/billing/purchases", _PAYING),
+    Operation("POST", "/v1/billing/purchases/{purchase_id}/withdraw", _PAYING),
     Operation("POST", "/v1/billing/webhook", NotForPeople("The payment service calls it.")),
 )
 

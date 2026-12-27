@@ -26,6 +26,17 @@ Per-spec entries are added by the close-out phase of each spec.
   `deduct_idempotent` and pass its key. Credits taken with `deduct` cannot be refunded.
 
 ### Added
+- **You can withdraw from a purchase on the Billing page (R9-456). Off by default.** It lists the
+  credit packs and the plan you paid for in the last 14 days, with what you would get back for
+  each. "Withdraw from this purchase" asks once more, then stores your request with its time, and
+  shows it from then on. A pack gives back its unused credits; a plan gives back the smaller of the
+  unused part of the period and of its credits. Those credits leave your balance at once; after a
+  plan you keep at most what the Free plan gives, and auto top-up is switched off. You also get an
+  email, when the server has an email channel, and the page says so when it could not be sent. **For operators:**
+  switch it on with `PERSONA_WITHDRAWALS_ENABLED=true` after migration 082. Nothing is refunded by
+  itself: the hourly server check raises an alert, and you refund at Stripe by hand
+  ("Withdrawals from a purchase" in `deploy/server/RUNBOOK.md`). An erased account's withdrawals
+  are kept with its other billing records, so an open refund is not forgotten.
 - **A help line beside a refused message in distress (R9-493).** When a message may show distress
   and cannot be answered (no credits, the message limit, a turn that still runs), the notice also
   names a help line in the persona's language. The refusal carries it as `context.help_line`; the

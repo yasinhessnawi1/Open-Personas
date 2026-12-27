@@ -3288,6 +3288,56 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/billing/purchases": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Purchases
+     * @description What the caller can withdraw from, and what they withdrew from (R9-456).
+     *
+     *     The credit packs and the plan they paid for in the last 14 days, each with what would be
+     *     refunded now, and every withdrawal of theirs as it was stored. 404 where it is off.
+     */
+    get: operations["get_purchases_v1_billing_purchases_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/billing/purchases/{purchase_id}/withdraw": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Withdraw From Purchase
+     * @description Withdraw from one of the caller's purchases (R9-456).
+     *
+     *     Stores the request once, with its time and what is refunded, and takes the credits that are
+     *     paid back off the balance. Safe to repeat: the answer is then the stored request. Nothing
+     *     is sent to Stripe; the operator makes the refund there. ``emailed`` says whether a
+     *     confirmation went out, and is null for a repeated request, which does not know.
+     *
+     *     404 where it is off, and for a purchase that is not the caller's or whose 14 days are over.
+     */
+    post: operations["withdraw_from_purchase_v1_billing_purchases__purchase_id__withdraw_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/billing/webhook": {
     parameters: {
       query?: never;
@@ -3800,6 +3850,11 @@ export interface components {
        * @default 0
        */
       auto_topup_amount_credits: number;
+      /**
+       * Withdrawals Enabled
+       * @default false
+       */
+      withdrawals_enabled: boolean;
     };
     /** Body_create_upload_v1_personas__persona_id__uploads_post */
     Body_create_upload_v1_personas__persona_id__uploads_post: {
@@ -6678,6 +6733,52 @@ export interface components {
       text: string;
     };
     /**
+     * PurchaseOut
+     * @description One purchase the caller can withdraw from, or already withdrew from (R9-456).
+     *
+     *     ``kind`` is ``pack`` or ``plan``, and ``product`` its code in the catalog. ``price_credits``
+     *     is the list price. ``refund_cents`` is what would be refunded if the caller withdrew now;
+     *     once they did (``requested_at``), it is what was fixed then. ``refunded_at`` is when the
+     *     refund was made. ``withdraw_until`` is the end of the time to withdraw, not part of it.
+     */
+    PurchaseOut: {
+      /** Id */
+      id: string;
+      /**
+       * Kind
+       * @enum {string}
+       */
+      kind: "pack" | "plan";
+      /** Product */
+      product: string;
+      /**
+       * Purchased At
+       * Format: date-time
+       */
+      purchased_at: string;
+      /**
+       * Withdraw Until
+       * Format: date-time
+       */
+      withdraw_until: string;
+      /** Price Credits */
+      price_credits: number;
+      /** Refund Cents */
+      refund_cents: number;
+      /** Requested At */
+      requested_at?: string | null;
+      /** Refunded At */
+      refunded_at?: string | null;
+    };
+    /**
+     * PurchasesResponse
+     * @description The caller's purchases that the right to withdraw is about, newest first (R9-456).
+     */
+    PurchasesResponse: {
+      /** Purchases */
+      purchases: components["schemas"]["PurchaseOut"][];
+    };
+    /**
      * RecurrenceKind
      * @description The picker's top-level recurrence categories (the humane vocabulary, A8-D-1).
      * @enum {string}
@@ -7788,6 +7889,17 @@ export interface components {
        * @default false
        */
       has_live_subscription: boolean;
+    };
+    /**
+     * WithdrawalResponse
+     * @description The withdrawal as it is stored, and whether a confirmation went out by email.
+     *
+     *     ``emailed`` is null for a repeated request: only the first one sends, and knows.
+     */
+    WithdrawalResponse: {
+      purchase: components["schemas"]["PurchaseOut"];
+      /** Emailed */
+      emailed: boolean | null;
     };
     /**
      * WorkDispatchResponse
@@ -12362,6 +12474,57 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["PortalSessionResponse"];
+        };
+      };
+    };
+  };
+  get_purchases_v1_billing_purchases_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PurchasesResponse"];
+        };
+      };
+    };
+  };
+  withdraw_from_purchase_v1_billing_purchases__purchase_id__withdraw_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        purchase_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WithdrawalResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
         };
       };
     };

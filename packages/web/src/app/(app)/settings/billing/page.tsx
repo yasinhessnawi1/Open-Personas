@@ -7,6 +7,7 @@ import { BillingPlans } from "@/components/settings/billing-plans";
 import { BillingWallet } from "@/components/settings/billing-wallet";
 import { PaygLotsCard } from "@/components/settings/payg-lots-card";
 import { SubscriptionStatusCard } from "@/components/settings/subscription-status-card";
+import { WithdrawalCard } from "@/components/settings/withdrawal-card";
 import { Card } from "@/components/ui/card";
 import { serverApi } from "@/lib/api/server";
 
@@ -67,6 +68,16 @@ export default async function BillingPage({ searchParams }: BillingPageProps) {
         .catch(() => null)
     : null;
 
+  // What the caller can withdraw from (R9-456). The api says in the config whether this
+  // exists here; null is a failed read, which the card says instead of hiding the right.
+  const withdrawals = catalog?.withdrawals_enabled === true;
+  const purchases = withdrawals
+    ? await api
+        .GET("/v1/billing/purchases")
+        .then((r) => r.data?.purchases ?? null)
+        .catch(() => null)
+    : null;
+
   // The catalog answers whether the caller's plan OFFERS auto-top-up + the owner-locked
   // constants; the wallet answers whether it is armed. Neither is inferred locally
   // (D-M5-11 / D-M5-28). `plans` is optional in the generated type, so this must not
@@ -105,7 +116,9 @@ export default async function BillingPage({ searchParams }: BillingPageProps) {
 
         {enabled ? (
           <>
+            {/* It reads the balance itself, so a balance that changed here starts it again. */}
             <BillingWallet
+              key={wallet?.total_balance}
               awaitingGrant={checkout === "success"}
               accountId={userId}
             />
@@ -120,6 +133,7 @@ export default async function BillingPage({ searchParams }: BillingPageProps) {
             ) : null}
             <BillingPlans accountId={userId} />
             {wallet ? <PaygLotsCard lots={wallet.payg_lots} /> : null}
+            {withdrawals ? <WithdrawalCard initial={purchases} /> : null}
           </>
         ) : (
           <Card className="p-6" data-slot="billing-overview">

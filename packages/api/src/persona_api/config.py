@@ -286,6 +286,10 @@ class APIConfig(BaseSettings):
     background_limit_enabled: bool = Field(
         default=False, validation_alias="PERSONA_BACKGROUND_LIMIT_ENABLED"
     )
+    # R9-456: the Billing page lets a person withdraw from a purchase of the last 14 days. It
+    # records the request; the refund is made by hand at Stripe. Off by default, and only where
+    # billing itself is on.
+    withdrawals_enabled: bool = Field(default=False, validation_alias="PERSONA_WITHDRAWALS_ENABLED")
     stripe_secret_key: str = Field(default="", validation_alias="PERSONA_STRIPE_SECRET_KEY")
     stripe_webhook_secret: str = Field(default="", validation_alias="PERSONA_STRIPE_WEBHOOK_SECRET")
     # R9-284 T9 (D-R9-284-account-erase): how long an erased account's paid billing rows are

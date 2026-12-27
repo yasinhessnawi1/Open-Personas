@@ -16,6 +16,7 @@ import messages from "@/i18n/messages/en.json";
 import BillingPage from "./page";
 
 const configGet = vi.fn();
+const purchasesGet = vi.fn();
 const { walletCard, plansCard } = vi.hoisted(() => ({
   walletCard: vi.fn((_props: unknown) => null),
   plansCard: vi.fn((_props: unknown) => null),
@@ -33,7 +34,9 @@ vi.mock("@/lib/api/server", () => ({
       GET: (path: string) =>
         path === "/v1/billing/config"
           ? configGet(path)
-          : Promise.resolve({ data: null }),
+          : path === "/v1/billing/purchases"
+            ? purchasesGet()
+            : Promise.resolve({ data: null }),
     }),
 }));
 
@@ -50,6 +53,12 @@ vi.mock("@/components/settings/billing-wallet", () => ({
 }));
 vi.mock("@/components/settings/billing-plans", () => ({
   BillingPlans: plansCard,
+}));
+
+vi.mock("@/components/settings/withdrawal-card", () => ({
+  WithdrawalCard: (props: { initial: unknown[] | null }) => (
+    <div data-testid="withdrawals">{String(props.initial?.length)}</div>
+  ),
 }));
 
 vi.mock("next-intl/server", () => ({
@@ -136,6 +145,26 @@ describe("billing route", () => {
     await renderPage();
     expect(document.querySelector('[data-slot="checkout-success"]')).toBeNull();
     expect(document.querySelector('[data-slot="checkout-cancel"]')).toBeNull();
+  });
+
+  it("offers withdrawals only where the api says they exist (R9-456)", async () => {
+    billingEnabled();
+    await renderPage();
+    expect(purchasesGet).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("withdrawals")).toBeNull();
+
+    configGet.mockResolvedValue({
+      data: { enabled: true, withdrawals_enabled: true },
+    });
+    purchasesGet.mockResolvedValueOnce({ data: { purchases: [{}, {}] } });
+    const { unmount } = await renderPage();
+    expect(screen.getByTestId("withdrawals")).toHaveTextContent("2");
+    unmount();
+
+    // Purchases that could not be read are not "no purchases".
+    purchasesGet.mockRejectedValueOnce(new Error("offline"));
+    await renderPage();
+    expect(screen.getByTestId("withdrawals")).toHaveTextContent("undefined");
   });
 
   it("degrades to the unmetered state when billing is disabled", async () => {

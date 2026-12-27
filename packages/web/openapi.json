@@ -6386,6 +6386,67 @@
         }
       }
     },
+    "/v1/billing/purchases": {
+      "get": {
+        "tags": ["billing"],
+        "summary": "Get Purchases",
+        "description": "What the caller can withdraw from, and what they withdrew from (R9-456).\n\nThe credit packs and the plan they paid for in the last 14 days, each with what would be\nrefunded now, and every withdrawal of theirs as it was stored. 404 where it is off.",
+        "operationId": "get_purchases_v1_billing_purchases_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurchasesResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/billing/purchases/{purchase_id}/withdraw": {
+      "post": {
+        "tags": ["billing"],
+        "summary": "Withdraw From Purchase",
+        "description": "Withdraw from one of the caller's purchases (R9-456).\n\nStores the request once, with its time and what is refunded, and takes the credits that are\npaid back off the balance. Safe to repeat: the answer is then the stored request. Nothing\nis sent to Stripe; the operator makes the refund there. ``emailed`` says whether a\nconfirmation went out, and is null for a repeated request, which does not know.\n\n404 where it is off, and for a purchase that is not the caller's or whose 14 days are over.",
+        "operationId": "withdraw_from_purchase_v1_billing_purchases__purchase_id__withdraw_post",
+        "parameters": [
+          {
+            "name": "purchase_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Purchase Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WithdrawalResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/billing/webhook": {
       "post": {
         "tags": ["billing"],
@@ -7166,6 +7227,11 @@
             "type": "integer",
             "title": "Auto Topup Amount Credits",
             "default": 0
+          },
+          "withdrawals_enabled": {
+            "type": "boolean",
+            "title": "Withdrawals Enabled",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -12069,6 +12135,94 @@
         "required": ["slide", "shape_id", "paragraph", "run", "text"],
         "title": "PptxReplaceRunText"
       },
+      "PurchaseOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["pack", "plan"],
+            "title": "Kind"
+          },
+          "product": {
+            "type": "string",
+            "title": "Product"
+          },
+          "purchased_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Purchased At"
+          },
+          "withdraw_until": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Withdraw Until"
+          },
+          "price_credits": {
+            "type": "integer",
+            "title": "Price Credits"
+          },
+          "refund_cents": {
+            "type": "integer",
+            "title": "Refund Cents"
+          },
+          "requested_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested At"
+          },
+          "refunded_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refunded At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "product",
+          "purchased_at",
+          "withdraw_until",
+          "price_credits",
+          "refund_cents"
+        ],
+        "title": "PurchaseOut",
+        "description": "One purchase the caller can withdraw from, or already withdrew from (R9-456).\n\n``kind`` is ``pack`` or ``plan``, and ``product`` its code in the catalog. ``price_credits``\nis the list price. ``refund_cents`` is what would be refunded if the caller withdrew now;\nonce they did (``requested_at``), it is what was fixed then. ``refunded_at`` is when the\nrefund was made. ``withdraw_until`` is the end of the time to withdraw, not part of it."
+      },
+      "PurchasesResponse": {
+        "properties": {
+          "purchases": {
+            "items": {
+              "$ref": "#/components/schemas/PurchaseOut"
+            },
+            "type": "array",
+            "title": "Purchases"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["purchases"],
+        "title": "PurchasesResponse",
+        "description": "The caller's purchases that the right to withdraw is about, newest first (R9-456)."
+      },
       "RecurrenceKind": {
         "type": "string",
         "enum": [
@@ -14330,6 +14484,29 @@
         ],
         "title": "WalletResponse",
         "description": "The two-bucket dollar-wallet (Spec M4, T8) \u2014 the settings billing surface.\n\n``total_balance`` = ``allowance_balance`` + \u03a3 live PAYG lot remainders (the only\nnumber spend checks use); ``allowance_period`` is the UTC ``YYYY-MM`` month stamp\nof the last allowance reset (``None`` = never reset). ``payg_lots`` lists the live\nlots in the FIFO spend order. ``plan_code`` / ``auto_topup_enabled`` come from the\ncaller's subscription row (absent \u2192 ``free`` / ``False``). ``low_balance`` compares\n``total_balance`` against the per-plan ``low_balance_threshold`` (20% of the plan's\nincluded allowance). Community (unmetered) reports the sentinel balance with no\nlots and ``low_balance=False``.\n\nSpec M5 (B4 + B6, D-M5-27) adds the three renewal/status fields. All three are\nEXPOSE-ONLY: the columns already exist and the Stripe webhook already writes them\n(``customer.subscription.updated`` \u2192 ``subscription_service.store_subscription_state``;\n``invoice.payment_failed`` \u2192 the same). No new webhook events, no\nmigration \u2014 the data was simply unreadable. ``subscription_status`` is what lets\nthe billing page tell a ``past_due`` user their payment failed and their allowance\nwill not renew until it is fixed (D-M5-14), instead of leaving them to wonder why\nthey are running dry."
+      },
+      "WithdrawalResponse": {
+        "properties": {
+          "purchase": {
+            "$ref": "#/components/schemas/PurchaseOut"
+          },
+          "emailed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Emailed"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["purchase", "emailed"],
+        "title": "WithdrawalResponse",
+        "description": "The withdrawal as it is stored, and whether a confirmation went out by email.\n\n``emailed`` is null for a repeated request: only the first one sends, and knows."
       },
       "WorkDispatchResponse": {
         "properties": {

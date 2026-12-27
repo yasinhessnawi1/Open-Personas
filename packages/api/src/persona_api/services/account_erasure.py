@@ -38,6 +38,7 @@ from persona_api.db.models import erasures as erasures_t
 from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import payg_grants as payg_grants_t
 from persona_api.db.models import personas as personas_t
+from persona_api.db.models import purchase_withdrawals as withdrawals_t
 from persona_api.db.models import retained_billing_records as retained_t
 from persona_api.db.models import schedules as schedules_t
 from persona_api.db.models import subscription as subscription_t
@@ -69,6 +70,8 @@ __all__ = [
     "ORIGIN_ROUTE",
     "PAID_REASONS",
     "STEPS",
+    "WITHDRAWAL_OPEN",
+    "WITHDRAWAL_REFUNDED",
     "AccountEraseDeps",
     "AccountErasurePendingError",
     "AccountErasureRaceError",
@@ -87,8 +90,16 @@ ORIGIN_CLERK = "clerk"
 #: owner's rows makes it fail and back off rather than hang the runner's one thread.
 ROW_LOCK_TIMEOUT = "30s"
 
-#: ``credit_transactions`` reasons that record money paid (kept); usage rows go with the account.
-PAID_REASONS = frozenset({"subscription_renewal", "payg_topup", "auto_topup"})
+#: ``credit_transactions`` reasons that record money paid, or paid back (kept); usage rows go
+#: with the account.
+PAID_REASONS = frozenset(
+    {"subscription_renewal", "payg_topup", "auto_topup", "purchase_withdrawal"}
+)
+
+#: The ``reason`` of a retained withdrawal (R9-456). The refund is still owed after the account
+#: is gone, so the hourly check on the server counts the open ones here too.
+WITHDRAWAL_OPEN = "withdrawal_open"
+WITHDRAWAL_REFUNDED = "withdrawal_refunded"
 
 
 class StripeEraser(Protocol):
@@ -333,6 +344,28 @@ def _retained_rows(conn: Connection, erasure: Erasure, until: datetime) -> list[
             select(pg.id, pg.credits_total, pg.source_billing_key, pg.granted_at).where(
                 pg.user_id == owner
             )
+        )
+    ]
+    w = withdrawals_t.c
+    rows += [
+        {
+            "source_table": "purchase_withdrawals",
+            "source_id": r.purchase_id,
+            "reason": WITHDRAWAL_OPEN if r.refunded_at is None else WITHDRAWAL_REFUNDED,
+            "credits": r.unused_credits,
+            "billing_key": r.billing_key,
+            "cost_cents": r.refund_cents,
+            "occurred_at": r.requested_at,
+        }
+        for r in conn.execute(
+            select(
+                w.purchase_id,
+                w.unused_credits,
+                w.billing_key,
+                w.refund_cents,
+                w.requested_at,
+                w.refunded_at,
+            ).where(w.user_id == owner)
         )
     ]
     subscription = retained_subscription(erasure)
