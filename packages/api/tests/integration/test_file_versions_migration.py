@@ -94,16 +94,17 @@ def _tables(url: str) -> set[str]:
 
 def test_080_round_trips_on_a_deployed_database(clean_db: str) -> None:
     cfg = _config(clean_db)
-    command.upgrade(cfg, "head")  # fresh: 001's create_all built them, 076 adds the RLS
+    command.upgrade(cfg, "head")  # fresh: 001's create_all built them, 080 adds the RLS
     expected = (True, True, "user_isolation", _PREDICATE, _PREDICATE)
     assert _rls(clean_db) == {"files": expected, "file_versions": expected}
+    command.downgrade(cfg, "080_file_versions")  # so later tables are not counted as its own
     before = _tables(clean_db)
 
     command.downgrade(cfg, "079_document_index_backlog")
     assert _rls(clean_db) == {}
     assert _tables(clean_db) == before - set(_TABLES)  # only these two go
 
-    command.upgrade(cfg, "head")  # a deployed database: 076 genuinely creates them
+    command.upgrade(cfg, "080_file_versions")  # a deployed database: it genuinely creates them
     assert _rls(clean_db) == {"files": expected, "file_versions": expected}
     assert _tables(clean_db) == before
 
