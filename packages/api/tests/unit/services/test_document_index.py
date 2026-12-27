@@ -16,7 +16,7 @@ import os
 import sys
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1595,10 +1595,18 @@ class TestTheIndexerPausesWhenItsThreadsAreStuck:
         deps = _deps(storage, backend, indexer=_exhausted_indexer())
         _wait(deps, ref)
         queue = _Queue()
+        held = datetime(2026, 1, 1, 12, tzinfo=UTC)
+
+        class _HeldClock(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> datetime:
+                return held.astimezone(tz)
+
+        monkeypatch.setattr(document_index, "datetime", _HeldClock)
         with pytest.raises(JobPostponedError) as caught:
             _run(_handler(deps, queue), DocumentIndexJobPayload(), _Context(attempt=attempt))
-        wait = (caught.value.until - datetime.now(UTC)).total_seconds()
-        assert 0 < document_index.INDEXER_PAUSE_SECONDS - wait < 5
+        pause = timedelta(seconds=document_index.INDEXER_PAUSE_SECONDS)
+        assert caught.value.until == held + pause
         assert queue.turns == []  # the same job comes back; no second one
         assert _listed(storage)[0].index_state == "pending"  # not marked, even on the last
         assert deps.backlog.has(OWNER, conversation_id=CONV, doc_ref=ref.doc_ref)

@@ -30,7 +30,6 @@ library and saved again, so nothing the library does not model is lost.
 
 from __future__ import annotations
 
-import bisect
 import io
 import posixpath
 import re
@@ -40,6 +39,7 @@ from xml.etree import ElementTree
 
 from persona.documents.errors import CorruptDocumentError
 from persona.files.engines._celldates import CellDates, looks_like_a_date
+from persona.files.engines._cellwrites import check_cells, range_ref, unsupported, with_dates
 from persona.files.engines._ooxml import (
     CONTENT_TYPES,
     MAX_COLUMNS,
@@ -68,10 +68,17 @@ from persona.files.engines._ooxml import (
 from persona.files.engines._sheetxml import NewValue, RawCell, SheetXml, slow_window
 from persona.files.engines._text import cut, within_read_budget
 from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
+from persona.files.formulas import stored_formula
 from persona.files.limits import MAX_RENDER_BYTES, MAX_WINDOW_CELLS
 from persona.files.operations import AddSheet, RenameSheet, SetCells
 from persona.files.ports import EngineOutput
-from persona.files.reads import CellRead, RenderedText, SheetInfo, XlsxRead
+from persona.files.reads import (
+    CELLS_LEFT_NOTE,
+    CellRead,
+    RenderedText,
+    SheetInfo,
+    XlsxRead,
+)
 from persona.files.windows import CellWindow
 
 if TYPE_CHECKING:
@@ -79,7 +86,7 @@ if TYPE_CHECKING:
 
     from persona.files.operations import FileEdit
     from persona.files.reads import CellScalar, FileRead
-    from persona.files.refusals import DamageReason, UnsupportedReason
+    from persona.files.refusals import DamageReason
     from persona.files.windows import ReadWindow
 
 __all__ = ["ENGINE", "LIMITS", "XlsxEngine"]
@@ -101,11 +108,16 @@ LIMITS: tuple[str, ...] = (
     "spreadsheet application recalculates them all when it opens the file.",
     "Dates and times are shown as ISO 8601 text, counted from the workbook's own epoch "
     "(1900, or 1904 when the workbook uses it).",
-    "A date or time is stored as one only when it is written exactly as a read shows it "
-    "(2026-10-10, 2026-10-10T09:30:00, 09:30:00) into a cell that already has a date or time "
-    "format; anywhere else it is stored as text, and the read then names the cell as text.",
+    "A date or time is stored as one only in a cell that already has a date or time format. "
+    "Write it as a read shows it (2026-10-31, 2026-10-31T09:30:00, 09:30:00); a form like "
+    "31.10.2026 or 10/31/2026 is taken when it can mean one day only, and refused there when "
+    "it can mean two. Anywhere else it is stored as text, and the read then names the cell.",
     "A formula is written in the form the file stores: English function names, commas between "
-    "arguments and a point in decimals.",
+    "arguments and a point in decimals. The file's own prefix for newer functions (_xlfn. "
+    "before XLOOKUP, IFS or TEXTJOIN) is added when it is missing, and a read shows it. LET "
+    "and LAMBDA are stored as written, so write their prefixes: "
+    "=_xlfn.LET(_xlpm.x,A1,_xlpm.x*2). A formula that gives several values (FILTER, UNIQUE) "
+    "may show only the first.",
     "A merged range takes a value only in its top left cell.",
     "Cells are named in A1 style; rows and sheet numbers count from 1. Styles, number "
     "formats, comments and objects are not shown.",
@@ -373,22 +385,22 @@ class _Sheets:
         _, top, _ = top_level(data)
         sheets = next((e for e in top if e.open.local == b"sheets"), None)
         if sheets is None:
-            raise _unsupported("unsupported_layout", "workbook", 0, "no sheets element")
+            raise unsupported("unsupported_layout", "workbook", 0, "no sheets element")
         found = [e for e in children(data, sheets) if e.open.local == b"sheet"]
         return data, top, sheets, found
 
     def _refuse_if_locked(self, op: str, number: int) -> None:
         if self.workbook.structure_locked:
-            raise _unsupported("workbook_protected", op, number)
+            raise unsupported("workbook_protected", op, number)
 
     def add(self, name: str, position: int | None, *, number: int) -> None:
         workbook, package = self.workbook, self.workbook.package
         self._refuse_if_locked("add_sheet", number)
         if any(s.name.casefold() == name.casefold() for s in workbook.sheets):
-            raise _unsupported("sheet_exists", "add_sheet", number, name)
+            raise unsupported("sheet_exists", "add_sheet", number, name)
         index = len(workbook.sheets) if position is None else position - 1
         if index > len(workbook.sheets):
-            raise _unsupported(
+            raise unsupported(
                 "out_of_range",
                 "add_sheet",
                 number,
@@ -518,26 +530,26 @@ class _Sheets:
         workbook = self.workbook
         entry = workbook.sheet(sheet)
         if entry is None:
-            raise _unsupported("no_such_sheet", "rename_sheet", number, sheet)
+            raise unsupported("no_such_sheet", "rename_sheet", number, sheet)
         self._refuse_if_locked("rename_sheet", number)
         if new_name == entry.name:
             return
         if any(
             s is not entry and s.name.casefold() == new_name.casefold() for s in workbook.sheets
         ):
-            raise _unsupported("sheet_exists", "rename_sheet", number, new_name)
+            raise unsupported("sheet_exists", "rename_sheet", number, new_name)
         # A change of case keeps every reference working (names compare ignoring case).
         if entry.name.casefold() != new_name.casefold() and (
             any(names_sheet(formula, entry.name) for formula in pending)
             or self.referenced(entry.name)
         ):
-            raise _unsupported("sheet_referenced", "rename_sheet", number, entry.name)
+            raise unsupported("sheet_referenced", "rename_sheet", number, entry.name)
         data, _, _, elements = self._parts()
         element = next(
             (e for e in elements if attributes(e.open.attrs).get("name") == entry.name), None
         )
         if element is None:
-            raise _unsupported("unsupported_layout", "rename_sheet", number, entry.name)
+            raise unsupported("unsupported_layout", "rename_sheet", number, entry.name)
         renamed = with_attributes(element.open, {b"name": new_name})
         workbook.package.write(
             workbook.part, splice(data, [(element.open.start, element.open.end, renamed)])
@@ -607,17 +619,9 @@ def _appended(data: bytes, name: str, element: bytes, attrs: str) -> bytes:
     require_spliceable(name, data)
     root, _, close = top_level(data)
     if root.empty:
-        raise _unsupported("unsupported_layout", "add_sheet", 0, f"{name} is empty")
+        raise unsupported("unsupported_layout", "add_sheet", 0, f"{name} is empty")
     new = b"<" + root.prefix + element + b" " + attrs.encode("utf-8") + b"/>"
     return splice(data, [(close, close, new)])
-
-
-def _unsupported(
-    reason: UnsupportedReason, op: str, number: int, detail: str = ""
-) -> UnsupportedFileOperationError:
-    return UnsupportedFileOperationError(
-        kind="xlsx", reason=reason, op=op, operation_number=number or None, detail=detail
-    )
 
 
 _RELATIONSHIPS_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -736,7 +740,7 @@ class _Window:
     box: tuple[int, int, int, int]
     cells: list[RawCell]
     xml: SheetXml | None
-    more: bool  # cells past the window's cell count
+    unread: tuple[int, int] | None  # the first cell past the window's cell count
 
 
 def _window(workbook: Workbook, window: CellWindow) -> _Window:
@@ -749,7 +753,7 @@ def _window(workbook: Workbook, window: CellWindow) -> _Window:
     else:
         entry = next((s for s in workbook.sheets if s.kind == "worksheet"), workbook.sheets[0])
     if entry.kind != "worksheet" or entry.part is None:
-        return _Window(entry, (1, 1, 1, 1), [], None, more=False)
+        return _Window(entry, (1, 1, 1, 1), [], None, None)
     data = workbook.package.read(entry.part)
     xml = workbook.sheet_xml(entry.part)
     trusted = xml is not None
@@ -768,8 +772,20 @@ def _window(workbook: Workbook, window: CellWindow) -> _Window:
         source = iter(list(_take(slow_window(data, *box), MAX_WINDOW_CELLS + 1)))
         xml = None
     cells = list(source)
-    more = len(cells) > MAX_WINDOW_CELLS
-    return _Window(entry, box, cells[:MAX_WINDOW_CELLS], xml, more)
+    past = cells[MAX_WINDOW_CELLS:]
+    unread = (past[0].row, past[0].column) if past else None
+    return _Window(entry, box, cells[:MAX_WINDOW_CELLS], xml, unread)
+
+
+def _left(box: tuple[int, int, int, int], unread: tuple[int, int]) -> list[str]:
+    """The ranges that hold what is left of ``box`` from the cell ``unread`` on: whole rows
+    from its row, unless that is the first row, which alone was too much for one read."""
+    top, left, bottom, right = box
+    row, column = unread
+    if row > top or column == left:
+        return [range_ref((row, left, bottom, right))]
+    rest = [range_ref((row, column, row, right))]
+    return [*rest, range_ref((row + 1, left, bottom, right))] if row < bottom else rest
 
 
 def _take(cells: Iterator[RawCell], count: int) -> Iterator[RawCell]:
@@ -821,15 +837,19 @@ class XlsxEngine:
     def inspect(self, data: bytes, window: ReadWindow | None) -> FileRead:
         return self._inspect(data, window)[0]
 
-    def _inspect(self, data: bytes, window: ReadWindow | None) -> tuple[XlsxRead, list[str]]:
-        """The read, and its cells that hold text which looks like a date."""
+    def _inspect(
+        self, data: bytes, window: ReadWindow | None
+    ) -> tuple[XlsxRead, list[str], tuple[int, int] | None]:
+        """The read, its cells that hold text which looks like a date, and the first cell of
+        its range that it did not reach."""
         workbook = Workbook(data)
         chosen = window if isinstance(window, CellWindow) else CellWindow()
         found = _window(workbook, chosen)
         decoder = _Decoder(workbook, found.xml, found.cells)
         cells: list[CellRead] = []
         text_dates: list[str] = []
-        spent, truncated = 0, found.more
+        unread = found.unread
+        spent, truncated = 0, unread is not None
         for raw in found.cells:
             formula = decoder.formula(raw)
             decoded = decoder.value(raw)
@@ -839,7 +859,7 @@ class XlsxEngine:
             shown, value_cut = _cut_scalar(decoded)
             spent, fits = within_read_budget(spent, f"{shown_formula}{shown}", 0.8)
             if not fits:
-                truncated = True
+                truncated, unread = True, (raw.row, raw.column)
                 break
             cells.append(
                 CellRead(
@@ -866,28 +886,29 @@ class XlsxEngine:
         if found.xml is not None:
             top, left, bottom, right = found.box
             merged = [
-                _ref(box)
+                range_ref(box)
                 for box in found.xml.merged()
                 if box[0] <= bottom and box[2] >= top and box[1] <= right and box[3] >= left
             ]
             notes += _named("Merged ranges here", merged)
+        if unread is not None:
+            notes += (f"{CELLS_LEFT_NOTE}{' and then '.join(_left(found.box, unread))}.",)
         read = XlsxRead(
             sheets=_sheet_infos(workbook),
-            window=CellWindow(sheet=found.sheet.name[:31] or None, cell_range=_ref(found.box)),
+            window=CellWindow(sheet=found.sheet.name[:31] or None, cell_range=range_ref(found.box)),
             sheet=found.sheet.name[:31] or "?",
             cells=tuple(cells),
             truncated=truncated,
             limits=(*LIMITS, *notes),
             **extra,
         )
-        return read, text_dates
+        return read, text_dates, unread
 
     def render(self, data: bytes, window: ReadWindow | None) -> RenderedText:
-        read, text_dates = self._inspect(data, window)
+        read, text_dates, unread = self._inspect(data, window)
         as_text = set(text_dates)
         header = f"sheet {read.sheet}, cells {read.window.cell_range}" + "\n"  # type: ignore[union-attr]
-        parts, size, last_row = [header], len(header.encode()), 0
-        more = read.truncated
+        parts, size = [header], len(header.encode()) + _RANGE_LINE_BYTES
         for cell in read.cells:
             if cell.formula is not None:
                 line = f"{cell.ref}: {cell.formula}  (cached: {cell.cached_value})\n"
@@ -896,20 +917,20 @@ class XlsxEngine:
                 line = f"{cell.ref}: {cell.value}{mark}\n"
             size += len(line.encode("utf-8"))
             if size > MAX_RENDER_BYTES:
-                more = True
+                unread = parse_ref(cell.ref)
                 break
             parts.append(line)
-            position = parse_ref(cell.ref)
-            last_row = position[0] if position is not None else last_row
         next_window = None
         box = parse_range(read.window.cell_range or "A1")  # type: ignore[union-attr]
-        if more and box is not None:
-            start = max(last_row, box[0])
-            next_window = CellWindow(
-                sheet=read.sheet, cell_range=_ref((start, box[1], box[2], box[3]))
-            )
+        if unread is not None and box is not None:
+            following, *below = _left(box, unread)
+            next_window = CellWindow(sheet=read.sheet, cell_range=following)
+            parts += [f"(after {following}, read {cells})\n" for cells in below]
         return RenderedText(
-            kind="xlsx", text="".join(parts), truncated=more, next_window=next_window
+            kind="xlsx",
+            text="".join(parts),
+            truncated=read.truncated or unread is not None,
+            next_window=next_window,
         )
 
     def apply(self, data: bytes, edit: FileEdit) -> EngineOutput:
@@ -944,7 +965,8 @@ class XlsxEngine:
                             detail=cell.ref,
                         )
                     targets.pop(position, None)  # a later write wins, in its own order
-                    targets[position] = (NewValue(cell.value, cell.formula), number)
+                    formula = stored_formula(cell.formula) if cell.formula is not None else None
+                    targets[position] = (NewValue(cell.value, formula), number)
             elif isinstance(op, AddSheet):
                 _Sheets(workbook).add(op.name, op.position, number=number)
             elif isinstance(op, RenameSheet):
@@ -962,9 +984,8 @@ class XlsxEngine:
             sheet_data = workbook.package.read(part)
             require_spliceable(part, sheet_data)
             sheet = SheetXml(sheet_data)
-            _check_cells(workbook, part, sheet, targets)
-            values = _with_dates(workbook, sheet, {k: v for k, (v, _) in targets.items()})
-            workbook.package.write(part, sheet.write(values))
+            check_cells(workbook, part, sheet, targets)
+            workbook.package.write(part, sheet.write(with_dates(workbook, sheet, targets)))
         if writes:
             _recalculate(workbook)
         if not workbook.package.changed:
@@ -974,121 +995,8 @@ class XlsxEngine:
         return EngineOutput(data=out, changed=out != data)
 
 
-def _check_cells(
-    workbook: Workbook,
-    part: str,
-    sheet: SheetXml,
-    targets: dict[tuple[int, int], tuple[NewValue, int]],
-) -> None:
-    arrays, masters = sheet.protected()
-    headers: list[tuple[int, int, int, int]] = []
-    for table in workbook.related(part, "table"):
-        root = parse_part(table, workbook.package.read(table))
-        box = parse_range(root.get("ref", ""))
-        count = root.get("headerRowCount", "1")
-        if box is not None and count.isdigit() and int(count) > 0:
-            headers.append((box[0], box[1], box[0] + int(count) - 1, box[3]))
-    pivots: list[tuple[int, int, int, int]] = []
-    for pivot in workbook.related(part, "pivotTable"):
-        root = parse_part(pivot, workbook.package.read(pivot))
-        location = next((c for c in root if local(c.tag) == "location"), None)
-        box = parse_range(location.get("ref", "")) if location is not None else None
-        if box is None:
-            continue
-        pages = location.get("rowPageCount", "0") if location is not None else "0"
-        top = box[0] - (int(pages) + 1 if pages.isdigit() and int(pages) > 0 else 0)
-        pivots.append((max(top, 1), box[1], box[2], box[3]))
-    covered = _covered(sheet, targets)
-    styles = workbook.styles() if sheet.sheet_protected() else None
-    rows = {row for row, _ in targets} if styles is not None else ()
-    cell_styles = {row: sheet.styles_in(row) for row in rows}
-    for (row, column), (_, number) in sorted(targets.items(), key=lambda t: t[1][1]):
-        reason: UnsupportedReason | None = None
-        if styles is not None:
-            # A protected sheet: only the cells its author unlocked may change. A new cell
-            # has no style, so it is locked, as in Excel.
-            style = cell_styles[row].get(column)
-            if style is None or styles.is_locked(style):
-                reason = "sheet_protected"
-        if reason is not None:
-            pass
-        elif any(_inside(row, column, box) for box in arrays):
-            reason = "in_array_formula"
-        elif (row, column) in masters:
-            reason = "shared_formula_master"
-        elif any(_inside(row, column, box) for box in headers):
-            reason = "table_header"
-        elif any(_inside(row, column, box) for box in pivots):
-            reason = "in_pivot_table"
-        elif (row, column) in covered:
-            box = covered[row, column]
-            raise _unsupported(
-                "merged_cell",
-                "set_cells",
-                number,
-                f"{a1(row, column)} is hidden under the merged range {_ref(box)}; "
-                f"write {a1(box[0], box[1])} instead",
-            )
-        if reason is not None:
-            raise UnsupportedFileOperationError(
-                kind="xlsx",
-                reason=reason,
-                op="set_cells",
-                operation_number=number,
-                detail=a1(row, column),
-            )
-
-
-def _covered(
-    sheet: SheetXml, targets: dict[tuple[int, int], tuple[NewValue, int]]
-) -> dict[tuple[int, int], tuple[int, int, int, int]]:
-    """The targets that would put something under a merged range's top left cell, where no
-    one sees it, each with its range. Emptying such a cell is fine."""
-    filled = sorted(
-        position
-        for position, (new, _) in targets.items()
-        if new.value is not None or new.formula is not None
-    )
-    found: dict[tuple[int, int], tuple[int, int, int, int]] = {}
-    for box in sheet.merged() if filled else ():
-        for position in filled[bisect.bisect_left(filled, (box[0], 0)) :]:
-            if position[0] > box[2]:
-                break
-            if _inside(*position, box) and position != box[:2]:
-                found[position] = box
-    return found
-
-
-def _with_dates(
-    workbook: Workbook, sheet: SheetXml, values: dict[tuple[int, int], NewValue]
-) -> dict[tuple[int, int], NewValue]:
-    """``values`` with each date or time that is written as a read shows it, into a cell with
-    a date format, as the number that format shows."""
-    texts = {
-        position: new.value
-        for position, new in values.items()
-        if isinstance(new.value, str) and looks_like_a_date(new.value)
-    }
-    if not texts:
-        return values
-    dates = workbook.dates()
-    styles = {row: sheet.styles_in(row) for row in {row for row, _ in texts}}
-    dated = dict(values)
-    for (row, column), text in texts.items():
-        serial = dates.serial(text, styles[row].get(column, 0))
-        if serial is not None:
-            dated[row, column] = NewValue(serial)
-    return dated
-
-
-def _inside(row: int, column: int, box: tuple[int, int, int, int]) -> bool:
-    return box[0] <= row <= box[2] and box[1] <= column <= box[3]
-
-
-def _ref(box: tuple[int, int, int, int]) -> str:
-    start, end = a1(box[0], box[1]), a1(box[2], box[3])
-    return start if start == end else f"{start}:{end}"
-
+#: Kept free in a render for the line that names a second range to read.
+_RANGE_LINE_BYTES = 100
 
 #: The most cells or ranges one note of a read names.
 _MAX_NAMED = 20

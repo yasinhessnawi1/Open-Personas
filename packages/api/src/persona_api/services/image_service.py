@@ -241,29 +241,14 @@ def upload(
     ref = hashlib.blake2b(file_bytes, digest_size=16).hexdigest()
     relative = f"{_UPLOAD_DIR_NAME}/{ref}{ext}"
 
-    # R5-D-4: write through the FileStorage backend (LocalFileStorage keeps the
-    # exact resolve_sandbox_path + O_NOFOLLOW byte-identical write; S3 uploads the
-    # object). Content-addressed key stays idempotent-overwrite.
     key = artifact_key(owner_id, persona_id, relative)
-    file_storage.put(key, file_bytes, content_type=declared_media_type)
-
-    _log.info(
-        "image upload accepted",
-        owner_id=owner_id,
-        persona_id=persona_id,
-        media_type=declared_media_type,
-        size_bytes=len(file_bytes),
-        width=width,
-        height=height,
-        workspace_path=relative,
-    )
 
     # F5 T04 — D-F5-X-artifact-metadata-convention: write a sidecar so the
     # F5 artifact-list endpoint can filter/sort this upload. Best-effort
     # (failures log but do not abort the upload) — sidecar absence falls back
     # to metadata=null on the artifact-list view, not a broken upload.
     from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
-    from persona_api.services.artifact_storage import write_sidecar
+    from persona_api.services.artifact_storage import put_once, write_sidecar
 
     metadata = WorkspaceArtifactMetadata(
         source="upload",
@@ -280,12 +265,15 @@ def upload(
         if not write_sidecar(file_storage, key, metadata):
             _log.info("F5 sidecar already there; kept", workspace_path=relative)
 
+    # R5-D-4: through the storage backend (the no-follow write locally, an object on S3).
+    # The path may be a file's version already, so the bytes are never written over.
     if registrar is None:
+        put_once(file_storage, key, file_bytes, content_type=declared_media_type)
         _sidecar()
     else:
         # Spec FV0 T9a (D-FV0-02): an uploaded image is a file of kind ``other``, listed
         # and never edited; version 1 is its content-addressed path, nothing is copied.
-        # Its sidecar is written under the registration's lock.
+        # The registration stores the bytes, once it cannot be refused, and the sidecar.
         registrar.register_at(
             relative,
             file_bytes,
@@ -298,6 +286,17 @@ def upload(
             kind_other=True,
             then=_sidecar,
         )
+
+    _log.info(
+        "image upload accepted",
+        owner_id=owner_id,
+        persona_id=persona_id,
+        media_type=declared_media_type,
+        size_bytes=len(file_bytes),
+        width=width,
+        height=height,
+        workspace_path=relative,
+    )
 
     return ImageRef(
         workspace_path=relative,

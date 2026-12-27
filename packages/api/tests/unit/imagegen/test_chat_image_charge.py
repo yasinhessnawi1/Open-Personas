@@ -93,9 +93,13 @@ class _Backend:
         self.calls.append(options)
         if self._side_effect is not None:
             raise self._side_effect
-        image = GeneratedImage(image_bytes=b"\x89PNG", media_type="image/png", width=1, height=1)
         return GenerationResult(
-            images=[image] * (self._returns or options.count),
+            images=[
+                GeneratedImage(  # each its own picture: equal ones are stored once
+                    image_bytes=b"\x89PNG" + bytes([n]), media_type="image/png", width=1, height=1
+                )
+                for n in range(self._returns or options.count)
+            ],
             provider=self.provider_name,
             model=self.model_name,
             latency_ms=1.0,
@@ -278,13 +282,13 @@ class _FullDisk(LocalFileStorage):
         self._lost = lost
         self._images = 0
 
-    def put(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+    def put_atomic(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
         if content_type == "image/png":  # not the sidecar written next to it
             turn, self._images = self._images, self._images + 1
             if turn in self._lost:
                 msg = "no space left on device"
                 raise OSError(msg)
-        return super().put(key, data, content_type=content_type)
+        return super().put_atomic(key, data, content_type=content_type)
 
 
 def _persister(tmp_path: Path, *, lost: set[int]) -> WorkspaceDirPersister:

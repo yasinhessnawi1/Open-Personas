@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import CorruptDocumentError
-from persona.files.engines._pdfbox import keep_box
+from persona.files.engines._pdfbox import keep_box, turned
 from persona.files.engines._text import cut, within_read_budget
 from persona.files.errors import (
     FileEditWouldDamageError,
@@ -87,7 +87,8 @@ LIMITS: tuple[str, ...] = (
     "field may show a stale value until the form is opened in a viewer that runs it.",
     "Comments and other annotations are counted, not shown, and never added or changed.",
     "XFA forms are reported, not shown, and never filled.",
-    "A comb field's characters are not spread into its boxes.",
+    "A comb field's characters are not spread into its boxes, and a field turned on its side "
+    "is not filled.",
 )
 
 #: Field flags (PDF 32000-1, 12.7.3 and 12.7.4).
@@ -683,6 +684,8 @@ def _write_text(
         )
     if ("\n" in value or "\r" in value) and not item.flags & _MULTILINE:
         raise _refused("single_line_field", number, item.name[:200])
+    if any(turned(widget) for widget in item.widgets):
+        raise _refused("field_turned", number, item.name[:200])
     for obj in item.objects:
         obj[NameObject("/V")] = TextStringObject(value)
     view = DictionaryObject(item.objects[0])

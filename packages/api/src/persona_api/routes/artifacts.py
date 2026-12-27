@@ -42,7 +42,7 @@ from persona_api.schemas import (
     ArtifactListResponse,
     ArtifactMetadataView,
 )
-from persona_api.services import document_service, file_lifecycle, persona_service
+from persona_api.services import document_service, file_lifecycle, file_listing, persona_service
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
     SPEC_14_SIDECAR_SUFFIX,
@@ -206,20 +206,15 @@ async def list_artifacts(
 
     # Spec FV0 T9b (D-FV0-04): each file once, at its head. One query names the paths to
     # skip: non-head versions, and a conversation document's versions (its working copy
-    # is listed). Objects no file names (from before FV0) are listed as before.
+    # is listed). A by-name copy is skipped while it holds one of its file's versions.
+    # Objects no file names (from before FV0) are listed as before.
     rls_engine = getattr(request.app.state, "rls_engine", None)
-    hidden = (
-        file_lifecycle.hidden_listing_paths(
-            rls_engine=rls_engine, owner_id=user.id, persona_id=persona_id
-        )
+    files = (
+        file_listing.listed_files(rls_engine=rls_engine, owner_id=user.id, persona_id=persona_id)
         if rls_engine is not None
-        else set()
+        else file_listing.ListedFiles()
     )
-    facts = (
-        file_lifecycle.listing_facts(rls_engine=rls_engine, owner_id=user.id, persona_id=persona_id)
-        if rls_engine is not None
-        else {}
-    )
+    facts = files.facts
     # The copy of an attached document that is staged for the file tools is left out: the
     # document itself is in the list. Read once per conversation.
     copies: dict[str, dict[str, str]] = {}
@@ -228,7 +223,11 @@ async def list_artifacts(
         if is_any_sidecar(Path(obj.key)):
             continue
         ref = obj.key[len(strip) :] if obj.key.startswith(strip) else obj.key
-        if ref in hidden:
+        if ref in files.hidden:
+            continue
+        if ref in files.names and await asyncio.to_thread(
+            files.is_copy, file_storage, ref, obj.size
+        ):
             continue
         staged_in = _staging_conversation(ref)
         if staged_in is not None:

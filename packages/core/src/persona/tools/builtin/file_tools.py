@@ -61,7 +61,7 @@ from persona.files.windows import WINDOW_TYPE_BY_KIND, ReadWindow
 from persona.logging import get_logger
 from persona.schema.tools import ToolResult
 from persona.tools.audit import ToolAuditEvent, ToolAuditLogger
-from persona.tools.builtin._inspect_view import SIDE_LISTS, fit_inspection
+from persona.tools.builtin._inspect_view import SKIPS, fit_inspection
 from persona.tools.builtin._inspect_view import compact as _compact
 from persona.tools.protocol import AsyncTool, tool
 
@@ -174,6 +174,7 @@ def _reason(exc: PersonaError) -> str:
 def _refusal(tool_name: str, exc: PersonaError) -> ToolResult:
     """A refusal the persona can explain: its sentence and its reason, nothing changed."""
     reason = _reason(exc)
+    detail = str(exc.context.get("detail", "")) if exc.context else ""
     data: dict[str, Any] = {"refused": True, "reason": reason}
     if isinstance(exc, FileEditConsentRequiredError):
         data["capability"] = exc.capability
@@ -181,7 +182,8 @@ def _refusal(tool_name: str, exc: PersonaError) -> ToolResult:
         data["operation_number"] = exc.operation_number
     return ToolResult(
         tool_name=tool_name,
-        content=f"Refused ({reason}): {exc.message} Nothing was changed.",
+        content=f"Refused ({reason}): {exc.message}{f' ({detail})' if detail else ''} "
+        "Nothing was changed.",
         is_error=True,
         data=data,
     )
@@ -208,10 +210,10 @@ def _invalid(tool_name: str, what: str, exc: ValidationError) -> ToolResult:
 
 
 def _invalid_skip(kind: str, name: str) -> ToolResult:
-    known = ", ".join(SIDE_LISTS.get(kind, ())) or "none"
+    known = ", ".join(SKIPS.get(kind, ())) or "none"
     return ToolResult(
         tool_name=FILE_INSPECT_TOOL_NAME,
-        content=f"Invalid skip: {name[:40]!r} is not a list of a {kind} file (its lists: {known}).",
+        content=f"Invalid skip: {name[:40]!r} is nothing a {kind} file can skip (it has: {known}).",
         is_error=True,
     )
 
@@ -227,8 +229,9 @@ def make_file_inspect_tool(*, gateway_provider: FileGatewayProvider) -> AsyncToo
             '`window`, e.g. {"start_line": 1, "line_count": 200}) and the operations '
             "`file_edit` accepts for it. A long file comes in parts: `more` says how to read "
             "on, and `skip` leaves out the first entries of a list that has no window, e.g. "
-            '{"tables": 3}. With no `file`, list the files in this '
-            'conversation (`scope`: "persona" for all of yours).'
+            '{"tables": 3}, or {"tables": 3, "table_rows": 40} inside a long table. '
+            'With no `file`, list the files in this conversation (`scope`: "persona" for all '
+            "of yours)."
         ),
     )
     async def file_inspect(
@@ -252,7 +255,7 @@ def make_file_inspect_tool(*, gateway_provider: FileGatewayProvider) -> AsyncToo
                     tool_name=FILE_INSPECT_TOOL_NAME, content=_compact(payload), data=payload
                 )
             resolved = await gateway.resolve(file)
-            unknown = set(skip or ()) - set(SIDE_LISTS.get(resolved.file.kind, ()))
+            unknown = set(skip or ()) - set(SKIPS.get(resolved.file.kind, ()))
             if unknown:
                 return _invalid_skip(resolved.file.kind, sorted(unknown)[0])
             inspection = await gateway.inspect(

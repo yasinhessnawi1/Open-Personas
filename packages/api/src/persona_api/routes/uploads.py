@@ -56,7 +56,7 @@ from persona.files.paths import canonical_ref
 from persona.logging import get_logger
 
 from persona_api.auth import AuthenticatedUser, get_current_user
-from persona_api.auth.deps import get_verify_token
+from persona_api.auth.deps import get_verify_token, settle_user
 from persona_api.document_worker.admission import (
     DocumentAdmission,
     DocumentParseBudgetError,
@@ -270,8 +270,10 @@ class _BoundedUploadRoute(APIRoute):
             if request.method == "POST":
                 # F7 (second review): who is asking is settled before a byte of the body
                 # is read, so an unauthenticated client cannot make the api receive and
-                # spool a 20 MiB body only to be refused afterwards.
+                # spool a 20 MiB body only to be refused afterwards. It is settled once: a
+                # slow body may outlast the token that was good when the upload began.
                 user = await authenticate_before_body(request)
+                settle_user(request, user)
                 rate_limit_before_body(request, user)
                 declared = request.headers.get("content-length")
                 if declared is not None:

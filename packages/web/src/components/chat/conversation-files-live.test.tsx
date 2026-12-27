@@ -1,6 +1,7 @@
 /**
  * The open Files preview follows the file it shows (Spec FV0): the real panel, list hook,
- * event subscriber and text renderer over a fake server, driven by live-channel events.
+ * event subscriber and renderers over a fake server, driven by live-channel events. Only
+ * pdf.js is replaced: its stand-in shows the text of the bytes it was given.
  */
 
 import { act, render, screen, waitFor } from "@testing-library/react";
@@ -45,11 +46,32 @@ async function fire(type: string, data: Record<string, unknown> = {}) {
   });
 }
 
+/** The bytes behind each object URL. */
+const blobs = vi.hoisted(() => new Map<string, Blob>());
+vi.mock("react-pdf", async () => {
+  const { useEffect, useState } = await import("react");
+  return {
+    pdfjs: { version: "0", GlobalWorkerOptions: {} },
+    Page: () => null,
+    Document: ({ file }: { file: string }) => {
+      const [text, setText] = useState("");
+      useEffect(() => {
+        const reader = new FileReader();
+        reader.onload = () => setText(String(reader.result));
+        reader.readAsText(blobs.get(file) ?? new Blob(["REVOKED"]));
+      }, [file]);
+      return <p>{text}</p>;
+    },
+  };
+});
+
+import { clearAuthedImageCache } from "@/lib/authed-image-cache";
 import { ConversationFiles } from "./conversation-files";
 
 const OLD_REF = "files/11111111111111111111111111111111/notes.txt";
 const NEW_REF = "files/22222222222222222222222222222222/notes.txt";
 const DOC_REF = "conversations/c1/documents/lease-1.txt";
+const PDF_REF = "conversations/c1/documents/form-1.pdf";
 
 /** The server: what is listed, the bytes at each ref, and the file every ref belongs to. */
 const server = {
@@ -85,7 +107,7 @@ function answer(url: URL): Response {
     const items = server.listed.map((ref) => ({
       ref,
       size_bytes: server.bytes[ref].length,
-      media_type: "text/plain",
+      media_type: ref.endsWith(".pdf") ? "application/pdf" : "text/plain",
       metadata: null,
     }));
     return json({ total: items.length, limit: 50, offset: 0, items });
@@ -109,9 +131,12 @@ function answer(url: URL): Response {
     });
   }
   const ref = path.replace("/v1/personas/p1/uploads/", "");
-  return ref in server.bytes
-    ? new Response(server.bytes[ref])
-    : new Response("", { status: 404 });
+  if (!(ref in server.bytes)) return new Response("", { status: 404 });
+  const res = new Response(server.bytes[ref]);
+  // jsdom's object URLs and FileReader take its own Blob, not the one of fetch.
+  const blob = new Blob([server.bytes[ref]]);
+  Object.defineProperty(res, "blob", { value: async () => blob });
+  return res;
 }
 
 beforeEach(() => {
@@ -120,6 +145,17 @@ beforeEach(() => {
   server.files = {};
   server.asked = [];
   channel.subscribers.clear();
+  clearAuthedImageCache();
+  blobs.clear();
+  let minted = 0;
+  URL.createObjectURL = vi.fn((blob: Blob) => {
+    minted += 1;
+    blobs.set(`blob:${minted}`, blob);
+    return `blob:${minted}`;
+  }) as typeof URL.createObjectURL;
+  URL.revokeObjectURL = vi.fn((url: string) => {
+    blobs.delete(url);
+  });
   globalThis.fetch = vi.fn(async (input: RequestInfo | URL) =>
     answer(new URL(input instanceof Request ? input.url : String(input))),
   ) as unknown as typeof fetch;
@@ -170,6 +206,13 @@ function attached() {
     other: { head: NEW_REF, refs: [NEW_REF], documentRef: null },
   };
 }
+function attachedPdf() {
+  server.listed = [PDF_REF];
+  server.bytes = { [PDF_REF]: "OLD TEXT" };
+  server.files = {
+    d1: { head: "files/44/form.pdf", refs: [PDF_REF], documentRef: "form-1" },
+  };
+}
 const contentReads = () =>
   server.asked.filter((p) => p.includes("/uploads/")).length;
 
@@ -197,6 +240,35 @@ describe("the open Files preview", () => {
 
     await screen.findByText("NEW TEXT");
     expect(screen.queryByText("OLD TEXT")).toBeNull();
+    // Past the browser cache: the address is the one of the old text.
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.stringContaining(DOC_REF),
+      expect.objectContaining({ cache: "no-store" }),
+    );
+  });
+
+  it("shows the new version of an attached PDF, which keeps its ref", async () => {
+    attachedPdf();
+    renderPanel();
+    await screen.findByText("OLD TEXT");
+
+    server.bytes[PDF_REF] = "NEW TEXT";
+    await fire("file.version", { ...EDITED, file_id: "d1" });
+
+    await screen.findByText("NEW TEXT");
+    expect(screen.queryByText("OLD TEXT")).toBeNull();
+  });
+
+  it("shows the new version of a PDF edited while the panel was closed", async () => {
+    attachedPdf();
+    const first = renderPanel();
+    await screen.findByText("OLD TEXT");
+    first.unmount();
+
+    server.bytes[PDF_REF] = "NEW TEXT";
+    renderPanel();
+
+    await screen.findByText("NEW TEXT");
   });
 
   it("is not loaded again when another file changed", async () => {
@@ -222,6 +294,13 @@ describe("the open Files preview", () => {
       attached,
       () => {
         server.bytes[DOC_REF] = "NEW TEXT";
+      },
+    ],
+    [
+      "an attached PDF",
+      attachedPdf,
+      () => {
+        server.bytes[PDF_REF] = "NEW TEXT";
       },
     ],
   ])(

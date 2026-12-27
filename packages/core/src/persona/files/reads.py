@@ -40,6 +40,7 @@ from persona.files.refusals import NotEditableReason  # noqa: TC001 - pydantic r
 from persona.files.windows import WINDOW_TYPE_BY_KIND, ReadWindow
 
 __all__ = [
+    "CELLS_LEFT_NOTE",
     "JSON_POINTER_LIMIT",
     "XLSX_FORMULA_LIMIT",
     "CellRead",
@@ -82,6 +83,13 @@ XLSX_FORMULA_LIMIT: str = (
 JSON_POINTER_LIMIT: str = (
     "Array positions in JSON pointers count from 0, as RFC 6901 defines them; every other "
     "position counts from 1."
+)
+
+#: Starts the sentence in a workbook read's ``limits`` that names the ranges a cut read did
+#: not reach (``A201:J401``, or two joined by "and then").
+CELLS_LEFT_NOTE: str = (
+    "This read stopped before the end of its range (cells that are empty but formatted count "
+    "too); still to read: "
 )
 
 #: One value as a read returns it, at most ``MAX_VALUE_CHARS`` characters.

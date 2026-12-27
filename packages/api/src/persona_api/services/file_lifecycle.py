@@ -1,15 +1,12 @@
-"""The Files list and deletes, for files (Spec FV0 T9b, D-FV0-04, the owner's option A).
+"""Deleting files (Spec FV0 T9b, D-FV0-04, the owner's option A).
 
-- **Listing** (:func:`hidden_listing_paths`): the Files list shows each file once, at its
-  head. It skips every version that is not its file's head, a by-name path a file was
-  registered from, and every version of a conversation document, whose working copy is
-  what the list shows. One query per listing. Objects no file names (files from before
-  FV0, not yet registered) are listed as before, once each.
 - **Deleting a file** (:func:`delete_files`) deletes it whole: its rows (the versions
   cascade) in one transaction, then the bytes (and F5 sidecar) of every version that no
   other file of the persona still has a version at. Bytes shared through content addressing
   are kept. The object at the by-name path the file was registered from goes too, while it
-  still holds one of the file's versions. Rows go first: a byte object whose delete then
+  still holds one of the file's versions, and so do the copies at the names the persona
+  wrote it under, unless another file left has the same bytes under that name: what a user
+  deleted is not there for the persona to read. Rows go first: a byte object whose delete then
   fails is listed as an object no file names, and can be deleted there; it is never a
   version whose bytes are gone. Each path's check and removal run under the path's
   race lock (T10's ruling), the lock a producer holds from its put to its version row, so
@@ -32,13 +29,15 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
-from persona.files.paths import canonical_ref
+from persona.files.paths import NonCanonicalRefError, canonical_ref, protected_path_reason
 from persona.logging import get_logger
 
 from persona_api.services.artifact_metadata import SIDECAR_SUFFIX
 from persona_api.services.artifact_storage import artifact_key
-from persona_api.services.file_registry import content_hash
+from persona_api.services.file_names import PersonaFileNames, is_persona_name
+from persona_api.services.file_registry import clean_name, stored_hash
 from persona_api.services.file_version_store import PostgresFileVersionStore
+from persona_api.workspace_paths import persona_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -51,23 +50,9 @@ __all__ = [
     "delete_document_files",
     "delete_file_for_ref",
     "delete_files",
-    "hidden_listing_paths",
-    "listing_facts",
 ]
 
 _log = get_logger("api.file_lifecycle")
-
-
-def hidden_listing_paths(*, rls_engine: Engine, owner_id: str, persona_id: str) -> set[str]:
-    """The persona-relative paths the Files list skips (one query)."""
-    return PostgresFileVersionStore(rls_engine, owner_id).hidden_listing_paths(persona_id)
-
-
-def listing_facts(
-    *, rls_engine: Engine, owner_id: str, persona_id: str
-) -> dict[str, tuple[set[str], set[str]]]:
-    """Per listed path: the origins and home conversations of the files there."""
-    return PostgresFileVersionStore(rls_engine, owner_id).listing_facts(persona_id)
 
 
 def delete_files(
@@ -77,23 +62,18 @@ def delete_files(
     owner_id: str,
     persona_id: str,
     file_ids: list[str],
-    named: str | None = None,
 ) -> set[str]:
     """Delete whole files: rows first, then the bytes no other file references. Returns
-    the paths whose bytes were removed. ``named`` is the by-name path the caller asked to
-    delete, if it did: what is there goes whatever it holds."""
+    the paths whose bytes were removed."""
     store = PostgresFileVersionStore(rls_engine, owner_id)
     names = dict(store.names(file_ids).values())
+    persona_names = PersonaFileNames(rls_engine, owner_id, store)
+    contents = persona_names.contents(file_ids)
+    # A name the persona wrote is looked at below with the copies: another file may have it.
     removes: dict[str, Callable[[], None]] = {
-        ref: partial(
-            _remove_named,
-            file_storage,
-            owner_id,
-            persona_id,
-            ref,
-            None if ref == named else hashes,
-        )
+        ref: partial(_remove_named, file_storage, owner_id, persona_id, ref, hashes)
         for ref, hashes in names.items()
+        if not is_persona_name(ref)
     }
     removes |= {
         path: partial(_remove_bytes, file_storage, owner_id, persona_id, path)
@@ -106,22 +86,80 @@ def delete_files(
                 removed.add(path)
         except Exception:  # noqa: BLE001 - listed as an object no file names; the rows are gone
             _log.warning("could not check a deleted file's bytes at {}", path)
+    if contents:
+        try:
+            removed |= _remove_copies(persona_names, file_storage, owner_id, persona_id, contents)
+        except Exception:  # noqa: BLE001 - listed as objects no file names; the rows are gone
+            _log.warning("could not look for the copies of a deleted file")
     return removed
 
 
-def _remove_named(
+def _remove_copies(
+    names: PersonaFileNames,
     file_storage: FileStorage,
     owner_id: str,
     persona_id: str,
-    ref: str,
-    hashes: frozenset[str] | None,
+    contents: dict[str, dict[str, int]],
+) -> set[str]:
+    """Remove the copies of deleted files (``contents``: their names and versions) at the
+    names the persona wrote them under. A write does not record its path, so they are found
+    by their name and their bytes; an object is read only when both its name and its size
+    are a deleted file's."""
+    prefix = persona_prefix(owner_id, persona_id)
+    copies = [
+        (obj.key.removeprefix(prefix), contents[name])
+        for obj in file_storage.list(prefix)
+        if (name := clean_name(obj.key)) in contents and obj.size in contents[name].values()
+    ]
+    removed: set[str] = set()
+    for ref, deleted in copies:
+        try:
+            if _is_written_by_name(file_storage, owner_id, persona_id, ref) and names.remove_copy(
+                persona_id,
+                ref,
+                deleted,
+                partial(_hash_at, file_storage, owner_id, persona_id),
+                partial(_remove_bytes, file_storage, owner_id, persona_id, ref),
+            ):
+                removed.add(ref)
+        except Exception:  # noqa: BLE001 - one that stays never keeps the others
+            _log.warning("could not remove a deleted file's copy at {}", ref)
+    return removed
+
+
+def _is_written_by_name(
+    file_storage: FileStorage, owner_id: str, persona_id: str, ref: str
+) -> bool:
+    """Whether ``ref`` is a path the persona's own tools write in place: no version's, no
+    document's, not the copy of a document a turn makes for the tools, and among the
+    uploads none with an F5 sidecar, which a persona's write never makes: that is a file
+    somebody put there, from before versions, and is deleted only when it is asked for."""
+    from persona_api.services import document_service  # noqa: PLC0415 - no import cycle
+
+    if is_persona_name(ref):
+        return True
+    try:
+        if protected_path_reason(ref) is not None:
+            return False
+    except NonCanonicalRefError:
+        return False
+    if file_storage.exists(artifact_key(owner_id, persona_id, ref) + SIDECAR_SUFFIX):
+        return False
+    return not document_service.is_staged_copy(
+        file_storage=file_storage, owner_id=owner_id, persona_id=persona_id, ref=ref
+    )
+
+
+def _hash_at(file_storage: FileStorage, owner_id: str, persona_id: str, ref: str) -> str | None:
+    return stored_hash(file_storage, artifact_key(owner_id, persona_id, ref))
+
+
+def _remove_named(
+    file_storage: FileStorage, owner_id: str, persona_id: str, ref: str, hashes: frozenset[str]
 ) -> None:
-    """Remove the object at a by-name path: any (``hashes`` ``None``), or only one that
-    still holds a deleted version's bytes, since another tool may have written there."""
-    key = artifact_key(owner_id, persona_id, ref)
-    if not file_storage.exists(key):
-        return
-    if hashes is None or content_hash(file_storage.get(key)) in hashes:
+    """Remove the object at a by-name path while it still holds a deleted version's bytes:
+    another tool may have written something else there."""
+    if _hash_at(file_storage, owner_id, persona_id, ref) in hashes:
         _remove_bytes(file_storage, owner_id, persona_id, ref)
 
 
@@ -146,7 +184,9 @@ def delete_file_for_ref(
     conversation_id: str | None = None,
 ) -> Literal["deleted", "not_a_file", "document"]:
     """Delete the file ``ref`` names, if any (D-FV0-23's rule when a path is shared): by a
-    version's path, or by the by-name path it was registered from.
+    version's path, or by the by-name path it was registered from, while that holds one of
+    its versions. Something else there is an object of its own, listed as one, and the file
+    is not what was asked to go.
 
     ``"not_a_file"`` when no file names it: the caller keeps today's behaviour.
     ``"document"`` when it names a conversation document's file: nothing is deleted, as
@@ -163,13 +203,17 @@ def delete_file_for_ref(
         return "not_a_file"
     if store.get_file(file_id).document_ref is not None:
         return "document"
+    named = store.names([file_id]).get(file_id)
+    if named is not None and named[0] == ref:
+        there = _hash_at(file_storage, owner_id, persona_id, ref)
+        if there is not None and there not in named[1]:
+            return "not_a_file"
     delete_files(
         rls_engine=rls_engine,
         file_storage=file_storage,
         owner_id=owner_id,
         persona_id=persona_id,
         file_ids=[file_id],
-        named=ref,
     )
     return "deleted"
 

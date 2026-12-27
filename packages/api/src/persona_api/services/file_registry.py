@@ -24,8 +24,9 @@ them, so it either sees this file's row (and keeps the bytes) or ran first (and 
 restores them).
 
 A version's bytes are written once: a path that already holds them is left alone, and
-anything else goes in whole or not at all (``FileStorage.put_atomic``), so no later write,
-crash or full disk damages a stored version.
+anything else goes in whole or not at all
+(:func:`~persona_api.services.artifact_storage.put_once`), so no later write, crash or full
+disk damages a stored version.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ import hashlib
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from persona.errors import PersonaError
+from persona.errors import PersonaError, SandboxViolationError
 from persona.files.kinds import kind_for_name
 from persona.files.model import VersionContent
 from persona.files.paths import (
@@ -46,7 +47,12 @@ from persona.files.paths import (
 from persona.media_types import media_type_for
 
 from persona_api.services.artifact_metadata import SIDECAR_SUFFIX
-from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
+from persona_api.services.artifact_storage import (
+    artifact_key,
+    put_once,
+    read_sidecar,
+    write_sidecar,
+)
 from persona_api.services.file_version_store import PostgresFileVersionStore
 
 if TYPE_CHECKING:
@@ -65,6 +71,7 @@ __all__ = [
     "clean_name",
     "content_hash",
     "registrar_for",
+    "stored_hash",
     "version_path",
 ]
 
@@ -77,6 +84,14 @@ _MAX_NAME = 255
 def content_hash(data: bytes) -> str:
     """``blake2b(data, digest_size=16)`` as 32 lowercase hex digits (the contract's hash)."""
     return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+def stored_hash(storage: FileStorage, key: str) -> str | None:
+    """The :func:`content_hash` of the object at ``key``, or ``None`` when there is none."""
+    try:
+        return content_hash(storage.get(key)) if storage.exists(key) else None
+    except SandboxViolationError:
+        return None
 
 
 def clean_name(name: str) -> str:
@@ -140,10 +155,9 @@ class VersionBytes:
 
     def put(self) -> None:
         """Store the bytes, unless they are there already."""
-        there = self._storage.exists(self._key)
-        if not there or content_hash(self._storage.get(self._key)) != content_hash(self._data):
-            self._storage.put_atomic(self._key, self._data, content_type=self._media_type)
-            self._created = True
+        self._created = put_once(
+            self._storage, self._key, self._data, content_type=self._media_type
+        )
         if self._then is not None:
             self._then()
 

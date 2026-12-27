@@ -238,11 +238,12 @@ def test_a_by_name_path_registers_a_copy_whose_version_never_changes(world: _Wor
     assert row["origin"] == "uploaded"
 
     target.write_bytes(b"something else now\n")  # the by-name path changes
-
+    other = _resolve(world, "uploads/report.txt").json()["file"]
+    assert other["file_id"] != file_id  # what is there now is a file of its own
+    assert other["origin"] == "uploaded"
     content = world.client.get(f"/v1/personas/{world.pid}/files/{file_id}/versions/1/content")
     assert content.content == b"the persona's pre-FV0 report\n"
     assert content_hash(content.content) == v1["content_hash"]
-    assert _resolve(world, "uploads/report.txt").json()["file"]["file_id"] == file_id
 
     edited = world.client.post(
         f"/v1/personas/{world.pid}/files/{file_id}/edits",
@@ -253,8 +254,22 @@ def test_a_by_name_path_registers_a_copy_whose_version_never_changes(world: _Wor
         },
     )
     assert edited.status_code == 200, edited.text
+
+
+def test_a_by_name_path_is_the_version_it_holds_not_the_head(world: _World) -> None:
+    _put(world, "uploads/report.txt", b"a\n")
+    file_id = _resolve(world, "uploads/report.txt").json()["file"]["file_id"]
+    edited = world.client.post(
+        f"/v1/personas/{world.pid}/files/{file_id}/edits",
+        json={
+            "kind": "txt",
+            "base_version": 1,
+            "operations": [{"op": "append_text", "text": "x\n"}],
+        },
+    )
+    assert edited.status_code == 200, edited.text
     again = _resolve(world, "uploads/report.txt").json()
-    # The by-name ref is what version 1 copied, not the head an edit made since.
+    assert again["file"]["file_id"] == file_id
     assert (again["file"]["head_version"], again["version"]) == (2, 1)
 
 

@@ -509,22 +509,8 @@ def _store_images(
                 persona_id=persona_id,
                 image_bytes=img.image_bytes,
                 media_type=img.media_type,
-                conversation_id=None,  # Spec 15 generate doesn't thread conv_id at v0.1
+                registrar=registrar,
             )
-            if registrar is not None:
-                # Spec FV0 T9a, ruling U1 (P16): a user-asked generation is a produced file
-                # of kind ``other``, the user its actor, no conversation; version 1 is its
-                # content-addressed path (nothing is copied). An avatar never registers (U2).
-                registrar.register_at(
-                    relative,
-                    img.image_bytes,
-                    name=PurePosixPath(relative).name,
-                    origin="produced",
-                    source="user",
-                    actor=owner_id,
-                    media_type=img.media_type,
-                    kind_other=True,
-                )
         except Exception as exc:  # noqa: BLE001 (any storage fault leaves this image out)
             failure = exc
             _LOG.warning(
@@ -546,21 +532,20 @@ def _persist_bytes(
     image_bytes: bytes,
     media_type: ImageMediaType,
     conversation_id: str | None = None,
+    registrar: FileRegistrar | None = None,
 ) -> str:
     """Write image bytes to the persona workspace; return the workspace-relative path.
 
     Layout per D-13-4 (reused unchanged via D-15-X-workspace-coordination):
     ``{sandbox_root}/uploads/{blake2b(bytes)}{ext}``. The blake2b digest
     is content-addressed so two generations producing the same bytes
-    collapse to one file (idempotent — same property the upload path
-    relies on). Write goes through ``resolve_sandbox_path`` (the Spec 03
-    sandbox resolver) plus ``O_NOFOLLOW`` to close the TOCTOU window
-    between resolution and open.
+    collapse to one file (idempotent: the upload path relies on it too).
 
     Args:
         sandbox_root: ``{workspace_root}/{user_id}/{persona_id}``.
         image_bytes: Raw decoded image bytes from the backend.
         media_type: IANA media type of the bytes (drives extension).
+        registrar: Records the image as a file, and stores its bytes; an avatar has none.
 
     Returns:
         Workspace-relative path (``uploads/<blake2b><ext>``) suitable for
@@ -570,34 +555,49 @@ def _persist_bytes(
     ref = hashlib.blake2b(image_bytes, digest_size=16).hexdigest()
     relative = f"{_UPLOAD_DIR_NAME}/{ref}{ext}"
 
-    # R5-D-4: write through the FileStorage backend (LocalFileStorage keeps the
-    # exact resolve_sandbox_path + O_NOFOLLOW byte-identical write; S3 uploads the
-    # object). The content-addressed key stays idempotent-overwrite (never O_EXCL).
     key = artifact_key(owner_id, persona_id, relative)
-    file_storage.put(key, image_bytes, content_type=media_type)
 
     # F5 T05 — D-F5-X-artifact-metadata-convention: write the sidecar so the
     # F5 artifact-list endpoint can filter generated images. Best-effort —
     # failure logs but does not abort the generation (the bytes are the
     # primary deliverable; metadata is enrichment).
     from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
-    from persona_api.services.artifact_storage import write_sidecar
+    from persona_api.services.artifact_storage import put_once, write_sidecar
 
-    # Sidecar routes through the SAME backend as a sibling object (R5-D-4), so
-    # listing works on S3. ``write_sidecar`` is best-effort (suppresses failures).
-    write_sidecar(
-        file_storage,
-        key,
-        WorkspaceArtifactMetadata(
-            source="generated",
-            type="image",
-            producing_spec="15",
-            conversation_id=conversation_id,
-            created_at=utcnow(),
-            original_name=None,
-        ),
+    metadata = WorkspaceArtifactMetadata(
+        source="generated",
+        type="image",
+        producing_spec="15",
+        conversation_id=conversation_id,
+        created_at=utcnow(),
+        original_name=None,
     )
 
+    def _sidecar() -> None:
+        # Through the SAME backend as a sibling object (R5-D-4), so listing works on S3.
+        # ``write_sidecar`` is best-effort (suppresses failures).
+        write_sidecar(file_storage, key, metadata)
+
+    # R5-D-4: through the storage backend. The path may be a file's version already (the
+    # same picture uploaded or made before), so the bytes are never written over.
+    if registrar is None:
+        put_once(file_storage, key, image_bytes, content_type=media_type)
+        _sidecar()
+    else:
+        # Spec FV0 T9a, ruling U1 (P16): a user-asked generation is a produced file of kind
+        # ``other``, the user its actor, no conversation; version 1 is its content-addressed
+        # path. The registration stores the bytes. An avatar never registers (U2).
+        registrar.register_at(
+            relative,
+            image_bytes,
+            name=PurePosixPath(relative).name,
+            origin="produced",
+            source="user",
+            actor=owner_id,
+            media_type=media_type,
+            kind_other=True,
+            then=_sidecar,
+        )
     return relative
 
 

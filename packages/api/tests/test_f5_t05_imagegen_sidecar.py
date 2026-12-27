@@ -52,6 +52,9 @@ class _SidecarFailingStorage:
             raise OSError("simulated disk failure")
         return self._inner.put(key, data, content_type=content_type)
 
+    def put_atomic(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+        return self._inner.put_atomic(key, data, content_type=content_type)
+
     def get(self, key: str) -> bytes:
         return self._inner.get(key)
 

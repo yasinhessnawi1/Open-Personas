@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["keep_box"]
+__all__ = ["keep_box", "turned"]
 
 #: The longest stored appearance that is taken apart (a field's is a few hundred bytes).
 _MAX_APPEARANCE_BYTES = 1024 * 1024
@@ -24,6 +24,30 @@ _IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 _Matrix = tuple[float, float, float, float, float, float]
 _Operation = tuple[Any, bytes]
+
+
+def turned(widget: Any) -> bool:  # noqa: ANN401
+    """Whether the field's text runs up or down its rectangle: its colours (``/MK``) say so,
+    or its stored appearance's matrix does. pypdf lays text out along the rectangle's width
+    only, so in such a field it comes out squashed."""
+    from pypdf.generic import StreamObject  # noqa: PLC0415 - the worker only
+
+    turn = _inside(_inside(widget, "/MK"), "/R")
+    if isinstance(turn, (int, float)) and turn % 180:
+        return True
+    stored = _inside(_inside(widget, "/AP"), "/N")
+    matrix = _inside(stored, "/Matrix") if isinstance(stored, StreamObject) else None
+    first = [v.get_object() for v in matrix[:2]] if isinstance(matrix, list) else []
+    if len(first) < 2 or not all(isinstance(v, (int, float)) for v in first):  # noqa: PLR2004
+        return False  # none, or one no viewer can use: the text is level
+    return bool(abs(first[1]) > abs(first[0]))
+
+
+def _inside(holder: Any, key: str) -> Any:  # noqa: ANN401
+    """The entry ``key`` of a dictionary, read through its reference; None when ``holder``
+    is no dictionary. An entry that is null in the file means the same as a missing one."""
+    value = holder.get(key) if isinstance(holder, dict) else None
+    return value.get_object() if value is not None else None
 
 
 def keep_box(old: Any, new: Any) -> None:  # noqa: ANN401

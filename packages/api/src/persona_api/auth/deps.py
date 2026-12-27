@@ -49,6 +49,7 @@ __all__ = [
     "get_current_user",
     "get_verify_token",
     "make_jwt_verifier",
+    "settle_user",
 ]
 
 
@@ -83,6 +84,28 @@ def get_verify_token(request: Request) -> Callable[[str], Awaitable[Authenticate
     return make_jwt_verifier(config)
 
 
+def _already(user: AuthenticatedUser) -> Callable[[str], Awaitable[AuthenticatedUser]]:
+    """A verifier for a request whose token was verified before its body: that answer."""
+
+    async def _verified(_token: str) -> AuthenticatedUser:
+        return user
+
+    return _verified
+
+
+def settle_user(request: Request, user: AuthenticatedUser) -> None:
+    """Handle the rest of this request as ``user``, whose token was verified just now.
+
+    Only for a route that authenticates before it reads its body and bounds how long the
+    body may take (an upload). FastAPI reads the form before it solves dependencies, so
+    :func:`get_current_user` would otherwise verify the token only once the whole body is
+    in, and refuse an upload whose token was good when it began. The user is kept on this
+    request's own state, which only server code can write. A route that does not call this
+    has its token verified when the request is handled, as always.
+    """
+    request.state.settled_user = user
+
+
 async def get_current_user(
     request: Request,
     verify: Callable[[str], Awaitable[AuthenticatedUser]] = Depends(get_verify_token),
@@ -99,8 +122,14 @@ async def get_current_user(
     the user, then **reset** the contextvar on teardown so nothing leaks to a
     later request on the same worker. On auth failure the contextvar is never set
     (fail-closed — an unscoped connection sees zero rows).
+
+    When :func:`settle_user` ran for this request, only the token is not verified again:
+    the resolver still runs, so an account erased while the body arrived is refused.
     """
     resolver = request.app.state.owner_resolver
+    settled = getattr(request.state, "settled_user", None)
+    if isinstance(settled, AuthenticatedUser):
+        verify = _already(settled)
     user = await resolver.resolve(request, verify)
     reset_token = current_user_id.set(user.id)
     try:

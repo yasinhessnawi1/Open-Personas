@@ -146,6 +146,28 @@ describe("useConversationDocuments", () => {
     );
   });
 
+  it("shows that an edited document is being indexed again", async () => {
+    let state = "ready";
+    globalThis.fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify([{ ...FAKE_DOC, index_state: state }]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    ) as unknown as typeof fetch;
+    const { result } = renderHook(() => useConversationDocuments("conv_1"));
+    await waitFor(() =>
+      expect(result.current.documents[0]?.index_state).toBe("ready"),
+    );
+
+    state = "pending";
+    act(() => meHandlers.get("file.version")?.());
+
+    await waitFor(() =>
+      expect(result.current.documents[0]?.index_state).toBe("pending"),
+    );
+  });
+
   describe("with a slow answer", () => {
     let answers: Array<(documents: unknown[]) => Promise<void>>;
 

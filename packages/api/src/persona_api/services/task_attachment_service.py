@@ -31,7 +31,7 @@ from persona.logging import get_logger
 from pydantic import BaseModel, ConfigDict
 
 from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
-from persona_api.services.artifact_storage import artifact_key, write_sidecar
+from persona_api.services.artifact_storage import artifact_key, put_once, write_sidecar
 from persona_api.services.image_service import MAX_UPLOAD_BYTES
 
 if TYPE_CHECKING:
@@ -112,7 +112,6 @@ def upload(
     ref = hashlib.blake2b(file_bytes, digest_size=16).hexdigest()
     relative = f"{_UPLOAD_DIR_NAME}/{ref}{suffix}"
     key = artifact_key(owner_id, persona_id, relative)
-    file_storage.put(key, file_bytes, content_type=declared_media_type or None)
 
     metadata = WorkspaceArtifactMetadata(
         source="upload",
@@ -123,8 +122,8 @@ def upload(
         original_name=filename,
     )
     if registrar is not None:
-        # The sidecar is written under the registration's lock, write-once (Review B
-        # third pass, D-1).
+        # The registration stores the bytes, once it cannot be refused, and the sidecar,
+        # both under its lock and write-once (Review B third pass, D-1).
         registrar.register_at(
             relative,
             file_bytes,
@@ -136,6 +135,7 @@ def upload(
             then=lambda: write_sidecar(file_storage, key, metadata),
         )
     else:
+        put_once(file_storage, key, file_bytes, content_type=declared_media_type or None)
         write_sidecar(file_storage, key, metadata)
 
     _log.info(

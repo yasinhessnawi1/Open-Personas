@@ -444,3 +444,31 @@ def test_a_long_file_with_decimal_commas_is_read_by_its_whole_records() -> None:
     read = CSV.inspect(row * 12, None)
     assert isinstance(read, CsvRead)
     assert read.delimiter == ";"
+
+
+@pytest.mark.parametrize(
+    ("data", "delimiter", "first"),
+    [
+        (
+            "Dato;Beløp, inkl. mva\n01.02.2024;200,50\n02.02.2024;99,00\n".encode(),
+            ";",
+            ("Dato", "Beløp, inkl. mva"),
+        ),
+        (b"Kaffe;100,-\nTe;50,-\n", ";", ("Kaffe", "100,-")),
+        (b"1,5;2,5;100,-\n2,5;3,5;50,-\n", ";", ("1,5", "2,5", "100,-")),
+        (b"a\tb, c\nd\te, f\n", "\t", ("a", "b, c")),
+        (b'"a, b";c\n"d, e";f\n', ";", ("a, b", "c")),
+        # still comma files
+        (b'"a","b;c"\n"d","e;f"\n', ",", ("a", "b;c")),
+        (b'x,"b;c"\ny,"e;f"\n', ",", ("x", "b;c")),
+        (b"id,tags\n1,a;b\n2,c;d\n", ",", ("id", "tags")),
+        (b"1,-2,a;b\n3,-4,c;d\n", ",", ("1", "-2", "a;b")),
+        (b"a, b, c;d\ne, f, g;h\n", ",", ("a", " b", " c;d")),
+    ],
+)
+def test_a_comma_inside_the_cells_of_a_semicolon_file_is_not_its_delimiter(
+    data: bytes, delimiter: str, first: tuple[str, ...]
+) -> None:
+    read = CSV.inspect(data, None)
+    assert isinstance(read, CsvRead)
+    assert (read.delimiter, read.rows[0].cells) == (delimiter, first)

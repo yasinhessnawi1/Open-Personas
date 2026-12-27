@@ -33,7 +33,7 @@ from persona.schema.tools import PersistedArtifact
 
 from persona_api.sandbox import get_sandbox_request_context
 from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
-from persona_api.services.artifact_storage import artifact_key, write_sidecar
+from persona_api.services.artifact_storage import artifact_key, put_once, write_sidecar
 from persona_api.services.file_registry import FileRegistrar
 from persona_api.services.file_version_store import PathInUseError
 
@@ -165,7 +165,7 @@ class WorkspaceDirPersister:
             write_sidecar(self._file_storage, key, metadata)
 
         if self._rls_engine is None:
-            self._file_storage.put(key, data, content_type=mime_type)
+            put_once(self._file_storage, key, data, content_type=mime_type)
             _sidecar()
         else:
             # Spec FV0 T9a (D-FV0-02): the persisted bytes are a new file, version 1 at

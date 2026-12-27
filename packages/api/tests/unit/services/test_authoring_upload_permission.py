@@ -173,6 +173,28 @@ async def test_a_refinement_keeps_the_permission_only_if_the_person_had_given_it
     assert _tools(blocking) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current", [_WITH_PERMISSION, _WITHOUT])
+@pytest.mark.parametrize("answer", [_WITHOUT, _IDENTITY, f"{_IDENTITY}tools:\n"])
+async def test_a_refinement_that_leaves_the_permission_out_does_not_take_it_away(
+    current: str, answer: str
+) -> None:
+    """The model is told to use only the names it is offered, and this one is not offered."""
+    had = PERMISSION in current
+    asked = ("Which files?", "All of them.", ["web_search"], [])
+    backend = _Backend(answer, answer, answer, answer)
+    streamed = await _streamed(
+        authoring_service.stream_refine_authoring_draft(backend, current, *asked)  # type: ignore[arg-type]
+    )
+    blocking = await authoring_service.refine_authoring_draft(backend, current, *asked)  # type: ignore[arg-type]
+    own = ["web_search"] if answer == _WITHOUT else []
+    for draft in (streamed, blocking):
+        assert (yaml.safe_load(draft.yaml).get("tools") or []) == [*own, *([PERMISSION] * had)]
+        assert yaml.safe_load(draft.yaml)["identity"]["name"] == "Lex"
+        if had:
+            assert draft.errors is None
+
+
 def test_a_draft_without_the_permission_keeps_its_text_as_written() -> None:
     text = _WITHOUT + "# a note\n"
     draft, _ = authoring_service._finalize_text(text)  # noqa: SLF001

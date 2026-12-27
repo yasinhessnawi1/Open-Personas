@@ -143,12 +143,17 @@ class PostgresFileVersionStore:
 
     def version_at(self, file_id: str, path: str) -> int | None:
         """The file's latest version stored at ``path``, or ``None``."""
+        return self._latest(file_id, versions_t.c.workspace_path == path)
+
+    def version_with(self, file_id: str, content_hash: str) -> int | None:
+        """The file's latest version that has these bytes, or ``None``."""
+        return self._latest(file_id, versions_t.c.content_hash == content_hash)
+
+    def _latest(self, file_id: str, that: ColumnElement[bool]) -> int | None:
         with rls_connection(self._engine, self._owner) as conn:
             found = conn.execute(
                 select(func.max(versions_t.c.version)).where(
-                    versions_t.c.file_id == file_id,
-                    versions_t.c.owner_id == self._owner,
-                    versions_t.c.workspace_path == path,
+                    versions_t.c.file_id == file_id, versions_t.c.owner_id == self._owner, that
                 )
             ).scalar_one()
         return None if found is None else int(found)
@@ -169,35 +174,7 @@ class PostgresFileVersionStore:
             ).first()
         return conversation_id if found is not None else None
 
-    # ----- api helpers beside the port: the Files list and deletes (T9b, D-FV0-04) ------
-
-    def hidden_listing_paths(self, persona_id: str) -> set[str]:
-        """The workspace paths the Files list skips for this persona, in one query
-        (D-FV0-04): every version that is not its file's head, and every version of a
-        conversation document (its working copy is what the list shows), unless the same
-        path is the head of another, non-document file (content addressing shares paths).
-        A by-name path a file was registered from is skipped too: the file is listed at
-        its head."""
-        with rls_connection(self._engine, self._owner) as conn:
-            rows = conn.execute(
-                select(
-                    versions_t.c.workspace_path,
-                    versions_t.c.version,
-                    files_t.c.head_version,
-                    files_t.c.legacy_ref,
-                    is_document().label("document"),
-                )
-                .join(
-                    files_t,
-                    (files_t.c.id == versions_t.c.file_id)
-                    & (files_t.c.owner_id == versions_t.c.owner_id),
-                )
-                .where(files_t.c.owner_id == self._owner, files_t.c.persona_id == persona_id)
-            ).all()
-        hidden = {r.workspace_path for r in rows if r.version != r.head_version or r.document}
-        hidden |= {r.legacy_ref for r in rows if r.legacy_ref is not None and not r.document}
-        shown = {r.workspace_path for r in rows if r.version == r.head_version and not r.document}
-        return hidden - shown
+    # ----- api helpers beside the port: lookups and deletes (T9b, D-FV0-04) -------------
 
     def list_files(
         self, persona_id: str, conversation_id: str | None, *, limit: int
@@ -215,43 +192,6 @@ class PostgresFileVersionStore:
             ids = [str(r) for r in conn.execute(query).scalars()]
             files = [self._file(conn, file_id) for file_id in ids[:limit]]
         return files, len(ids) > limit
-
-    def listing_facts(self, persona_id: str) -> dict[str, tuple[set[str], set[str]]]:
-        """For each path that is the head of a file that is no conversation document: the
-        origins and home conversations of every such file there, in one query (Review B
-        third pass). A shared path has one write-once sidecar, so the Files list takes who
-        and where from the rows: each conversation whose file is there lists it, and an
-        upload there is shown as an upload. A file registered from a by-name path counts as
-        uploaded only for the consent gate, since who made it is not known: it gives no
-        origin here, and is shown as its sidecar says."""
-        with rls_connection(self._engine, self._owner) as conn:
-            rows = conn.execute(
-                select(
-                    versions_t.c.workspace_path,
-                    files_t.c.origin,
-                    files_t.c.conversation_id,
-                    files_t.c.legacy_ref,
-                )
-                .join(
-                    files_t,
-                    (files_t.c.id == versions_t.c.file_id)
-                    & (files_t.c.owner_id == versions_t.c.owner_id),
-                )
-                .where(
-                    files_t.c.owner_id == self._owner,
-                    files_t.c.persona_id == persona_id,
-                    ~is_document(),
-                    versions_t.c.version == files_t.c.head_version,
-                )
-            ).all()
-        facts: dict[str, tuple[set[str], set[str]]] = {}
-        for row in rows:
-            origins, conversations = facts.setdefault(row.workspace_path, (set(), set()))
-            if row.legacy_ref is None:
-                origins.add(str(row.origin))
-            if row.conversation_id is not None:
-                conversations.add(str(row.conversation_id))
-        return facts
 
     def file_for_ref(self, persona_id: str, ref: str, conversation_id: str | None) -> str | None:
         """The file a workspace ref names (D-FV0-23's rule when a path is shared, amended by
@@ -360,8 +300,11 @@ class PostgresFileVersionStore:
             write()
             return True
 
-    def document_files(self, conversation_id: str, doc_ref: str | None = None) -> list[str]:
-        """The files of a conversation's documents (uploaded or made for it), or of one."""
+    def document_files(
+        self, conversation_id: str, doc_ref: str | None = None, *, edited: bool = False
+    ) -> list[str]:
+        """The files of a conversation's documents (uploaded or made for it), or of one;
+        with ``edited`` only those with more than their first version."""
         query = select(files_t.c.id).where(
             files_t.c.owner_id == self._owner,
             files_t.c.conversation_id == conversation_id,
@@ -369,6 +312,8 @@ class PostgresFileVersionStore:
         )
         if doc_ref is not None:
             query = query.where(files_t.c.document_ref == doc_ref)
+        if edited:
+            query = query.where(files_t.c.head_version > 1)
         with rls_connection(self._engine, self._owner) as conn:
             return [str(r) for r in conn.execute(query).scalars()]
 

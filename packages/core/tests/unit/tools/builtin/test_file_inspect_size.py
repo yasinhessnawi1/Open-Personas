@@ -225,3 +225,184 @@ async def test_skip_of_a_list_the_kind_does_not_have_says_which_it_has() -> None
     result = await tool.execute(file="file", skip={"fields": 2})
     assert result.is_error
     assert "tables, comments" in result.content
+
+
+# A long table, and an entry cut inside.
+
+
+def _table(rows: list[list[str]], after: int = 0) -> bytes:
+    """A document with one table of ``rows``, then ``after`` tables of one cell."""
+    docx = pytest.importorskip("docx")
+    document = docx.Document()
+    document.add_paragraph("Price list")
+    for texts in (rows, *([[f"later {n + 1}"]] for n in range(after))):
+        table = document.add_table(rows=len(texts), cols=len(texts[0]))
+        for row, cells in zip(table.rows, texts, strict=True):
+            for cell, text in zip(row.cells, cells, strict=True):
+                cell.text = text
+        document.add_paragraph("")
+    out = io.BytesIO()
+    document.save(out)
+    return out.getvalue()
+
+
+def _next_skip(shown: dict[str, Any]) -> dict[str, int] | None:
+    found = re.findall(r"skip (\{[^{}]*\})", shown.get("more", ""))
+    assert len(found) <= 1, "one list at a time"
+    return json.loads(found[0]) if found else None
+
+
+async def _all_tables(gateway: _Gateway) -> dict[int, list[list[str]]]:
+    """Every table, read by following each call's own words from a first look."""
+    tables: dict[int, list[list[str]]] = {}
+    content, shown = await _inspect(gateway)
+    for _ in range(100):
+        assert len(content) <= MAX_INSPECT_CHARS
+        for table in shown["read"]["tables"]:
+            rows = [list(row) for row in table["rows"]]
+            known = tables.setdefault(table["number"], [])
+            if "first_cell" in table:
+                known[-1] += rows.pop(0)
+            assert table.get("first_row", 1) + ("first_cell" in table) == len(known) + 1
+            known += rows
+        skip = _next_skip(shown)
+        assert shown["read"]["truncated"] is ("more" in shown)
+        if skip is None:
+            return tables
+        content, shown = await _inspect(gateway, window={"start": 1, "count": 1}, skip=skip)
+    pytest.fail("the named calls never end")
+
+
+@pytest.mark.asyncio
+async def test_a_long_table_is_read_to_its_last_row_by_the_named_calls() -> None:
+    rows = [[f"row {r + 1} column {c + 1}" for c in range(5)] for r in range(400)]
+    tables = await _all_tables(_Gateway("docx", _table(rows, after=2)))
+    assert tables == {1: rows, 2: [["later 1"]], 3: [["later 2"]]}
+
+
+@pytest.mark.asyncio
+async def test_a_first_look_at_a_long_table_shows_its_first_rows_and_says_how_many() -> None:
+    rows = [[f"row {r + 1} column {c + 1}" for c in range(5)] for r in range(400)]
+    content, shown = await _inspect(_Gateway("docx", _table(rows)))
+    assert len(content) <= DEFAULT_INSPECT_CHARS
+    (table,) = shown["read"]["tables"]
+    assert len(table["rows"]) > 10
+    assert table["rows_total"] == 400
+    assert f"Rows 1 to {len(table['rows'])} of the 400 in table 1" in shown["more"]
+
+
+@pytest.mark.asyncio
+async def test_a_table_row_too_long_for_one_call_is_read_in_parts() -> None:
+    rows = [["head"] * 12, [f"{c}" * 4000 for c in "abcdefghijkl"], ["last"] * 12]
+    assert await _all_tables(_Gateway("docx", _table(rows))) == {1: rows}
+
+
+@pytest.mark.asyncio
+async def test_a_table_larger_than_one_read_keeps_its_first_rows_and_says_so() -> None:
+    rows = [["x" * 4000] * 5 for _ in range(20)]
+    read = engine_for("docx").inspect(_table(rows, after=1), None)
+    assert isinstance(read, reads.DocxRead)
+    (table,) = read.tables
+    assert 0 < len(table.rows) < 20
+    assert read.truncated
+    (note,) = [limit for limit in read.limits if "table 1" in limit]
+    assert f"first {len(table.rows)} of its 20 rows" in note
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["csv", "docx"])
+async def test_an_entry_cut_inside_is_named_with_the_call_that_shows_more(kind: str) -> None:
+    if kind == "csv":
+        data = b",".join([b"x" * 90] * 2000) + b"\n" + b"a,b\n"
+        window, name = {"start_row": 1, "row_count": 2}, "Row 1"
+    else:
+        docx = pytest.importorskip("docx")
+        document = docx.Document()
+        paragraph = document.add_paragraph("")
+        for number in range(900):
+            paragraph.add_run(f"run {number} ").bold = bool(number % 2)
+        out = io.BytesIO()
+        document.save(out)
+        data, window, name = out.getvalue(), {"start": 1, "count": 2}, "Paragraph 1"
+    _, shown = await _inspect(_Gateway(kind, data), window=window)
+    assert shown["read"]["truncated"] is True
+    assert f"{name} is cut" in shown["more"]
+    assert "file_render" in shown["more"]
+
+
+@pytest.mark.asyncio
+async def test_a_sheet_of_formatted_empty_cells_says_how_to_reach_its_data() -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+    book = openpyxl.Workbook()
+    border = openpyxl.styles.Border(left=openpyxl.styles.Side("thin"))
+    for row in book.active["A1:J401"]:
+        for cell in row:
+            cell.border = border
+    book.active["A1"], book.active["B1"] = "Name", "Price"
+    for number in range(300, 401):
+        book.active.cell(number, 2, number)
+    out = io.BytesIO()
+    book.save(out)
+    gateway = _Gateway("xlsx", out.getvalue())
+
+    _, shown = await _inspect(gateway)
+    assert [cell["ref"] for cell in shown["read"]["cells"]] == ["A1", "B1"]
+    seen: list[str] = []
+    for _ in range(10):
+        waiting = _next_windows(shown)
+        if not waiting:
+            break
+        assert waiting == [{"sheet": "Sheet", "cell_range": waiting[0]["cell_range"]}]
+        _, shown = await _inspect(gateway, window=waiting[0])
+        seen += [cell["ref"] for cell in shown["read"]["cells"]]
+    assert seen == [f"B{number}" for number in range(300, 401)]
+
+
+def test_a_render_of_formatted_empty_cells_moves_on() -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+    book = openpyxl.Workbook()
+    for row in book.active["A1:J401"]:
+        for cell in row:
+            cell.number_format = "0.00"
+    book.active["A1"] = "Name"
+    out = io.BytesIO()
+    book.save(out)
+    rendered = engine_for("xlsx").render(out.getvalue(), None)
+    assert rendered.next_window == windows.CellWindow(sheet="Sheet", cell_range="A201:J401")
+
+
+@pytest.mark.asyncio
+async def test_skip_of_table_rows_belongs_to_documents_only() -> None:
+    tool = make_file_inspect_tool(gateway_provider=lambda: _Gateway("pdf"))  # type: ignore[arg-type,return-value]
+    result = await tool.execute(file="file", skip={"table_rows": 2})
+    assert result.is_error
+
+
+@pytest.mark.asyncio
+async def test_comments_beside_a_long_table_are_all_reached_by_the_named_calls() -> None:
+    """A list the call goes on with is served first, so neither starves the other."""
+    docx = pytest.importorskip("docx")
+    document = docx.Document()
+    run = document.add_paragraph("start").runs[0]
+    for number in range(100):
+        document.add_comment(run, text=f"comment {number} " + "c" * 300, author="A", initials="A")
+    table = document.add_table(rows=0, cols=5)
+    for number in range(400):
+        for cell in table.add_row().cells:
+            cell.text = f"row {number} " + "t" * 20
+    out = io.BytesIO()
+    document.save(out)
+    gateway = _Gateway("docx", out.getvalue())
+    _, shown = await _inspect(gateway)
+    seen: list[str] = []
+    for _ in range(20):
+        found = re.search(r'skip (\{"comments":\d+\})', shown.get("more", ""))
+        if found is None:
+            break
+        _, shown = await _inspect(
+            gateway, window={"start": 1, "count": 1}, skip=json.loads(found[1])
+        )
+        got = [comment["text"] for comment in shown["read"]["comments"]]
+        assert got, "a call that gets no further"
+        seen += got
+    assert [text.split(" c")[0] for text in seen] == [f"comment {n}" for n in range(100)]

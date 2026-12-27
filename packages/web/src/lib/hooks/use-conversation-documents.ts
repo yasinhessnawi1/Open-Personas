@@ -105,7 +105,9 @@ export function useConversationDocuments(
   // (reason=document.indexed) when a document's index finishes, so a chip that
   // read "Indexing…" updates without reopening the conversation.
   useMeEvent("sidebar.changed", () => void refresh());
-  // The channel lost events, and that one may be among them.
+  // An edited document keeps its place here, and its text is indexed again.
+  useMeEvent("file.version", () => void refresh());
+  // The channel lost events, and one of those may be among them.
   useMeEvent("resync", () => void refresh());
 
   const addOptimistic = useCallback((ref: DocumentRef) => {

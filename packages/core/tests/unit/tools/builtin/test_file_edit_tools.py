@@ -304,6 +304,18 @@ async def test_each_refusal_surfaces_its_sentence_and_reason(error: Any, reason:
 
 
 @pytest.mark.asyncio
+async def test_a_refusal_carries_its_detail_so_the_persona_can_correct_the_edit() -> None:
+    error = UnsupportedFileOperationError(
+        kind="xlsx", reason="merged_cell", detail="B1 is hidden; write A1 instead"
+    )
+    result = await _edit_tool(_Gateway(fail=error)).execute(
+        file="notes.txt", base_version=3, operations=_APPEND
+    )
+    assert "(B1 is hidden; write A1 instead)" in result.content
+    assert result.content.endswith("Nothing was changed.")
+
+
+@pytest.mark.asyncio
 async def test_the_consent_refusal_names_the_grant() -> None:
     error = FileEditConsentRequiredError(persona_id="astrid", file_id="f_txt")
 

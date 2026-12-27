@@ -24,6 +24,7 @@ import {
 } from "@/lib/hooks/use-conversation-artifacts";
 import { useFollowedFile } from "@/lib/hooks/use-followed-file";
 import { cn } from "@/lib/utils";
+import { workspaceFetchCache } from "@/lib/workspace-ref";
 import { CHAT_STREAMING_EVENT } from "./chat-presence-orb";
 import { ArtifactView } from "./renderers";
 import {
@@ -206,7 +207,10 @@ export function ConversationFiles({
       );
       const res = await fetch(
         `${API}/v1/personas/${encodeURIComponent(personaId)}/uploads/${item.ref}`,
-        { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+        {
+          cache: workspaceFetchCache(item.ref),
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        },
       );
       if (!res.ok) throw new Error(`download ${res.status}`);
       const blob = await res.blob();

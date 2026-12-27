@@ -6,7 +6,7 @@ The persona's ``file_edit`` tool (T15) and the REST edit and rollback routes (T1
 1. **Resolve** the file by id, or by a workspace ref (D-FV0-23's rule when a path is shared).
    A ref no file names yet registers lazily (D-FV0-02): a file from before FV0 in place, a
    pre-FV0 document with its bytes copied to ``files/`` first. A name the persona's own
-   tools write names what is there now (:mod:`~persona_api.services.file_names`).
+   tools write names what is there now. All of it is :mod:`~persona_api.services.file_resolver`.
 2. **Refuse before any worker starts** (D-FV0-08): a kind with no engine, an edit of another
    kind, a head larger than the kind's edit cap (from the row, before its bytes are read),
    a base that is not the head (D-FV0-19), and then the consent gate (T12, D-FV0-24:
@@ -30,7 +30,8 @@ The persona's ``file_edit`` tool (T15) and the REST edit and rollback routes (T1
 **From the commit on, the edit is saved** and is followed through: steps 5 to 8 finish even
 when the caller is cancelled, and a failure after the commit is logged, never reported as a
 failed edit. A document left behind its file's head that way is brought to it the next time
-its ref is resolved (:meth:`FileEditService.open_ref`).
+its ref is resolved (:meth:`FileEditService.open_ref`) or a chat turn reads it
+(:meth:`FileEditService.repair_documents`).
 
 A rollback (D-FV0-19) is the same path without the worker: the store's rollback, then the
 working copy at version K's bytes, the audit and the publish.
@@ -42,15 +43,13 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import re
 import tempfile
-import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from persona.documents.ingest import IngestStrategy, decide_strategy
-from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
+from persona.errors import PersonaNotFoundError
 from persona.files.errors import (
     FileTooLargeError,
     StaleFileVersionError,
@@ -59,24 +58,20 @@ from persona.files.errors import (
 from persona.files.kinds import EDITABLE_KINDS
 from persona.files.limits import edit_byte_cap
 from persona.files.model import EditResult, ResolvedRef
-from persona.files.paths import canonical_ref, fold
 from persona.logging import get_logger
 
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import audit_service, document_service
-from persona_api.services.artifact_metadata import is_any_sidecar
 from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.document_index import run_fenced
 from persona_api.services.file_edit_consent import UploadEditConsent
-from persona_api.services.file_names import PersonaFileNames, is_persona_name
-from persona_api.services.file_registry import (
-    VERSIONS_PREFIX,
-    FileRegistrar,
-    clean_name,
-    content_hash,
-    version_path,
+from persona_api.services.file_registry import FileRegistrar, version_path
+from persona_api.services.file_resolver import (
+    REGISTRATION_ACTOR,
+    FileResolver,
+    StagedCopyError,
 )
-from persona_api.services.file_version_store import PathInUseError, PostgresFileVersionStore
+from persona_api.services.file_version_store import PostgresFileVersionStore
 from persona_api.workspace_paths import persona_prefix
 
 if TYPE_CHECKING:
@@ -106,27 +101,12 @@ __all__ = [
 
 _log = get_logger("api.file_edit")
 
-#: The component a lazy registration is recorded as (D-FV0-20, ``source='system'``).
-REGISTRATION_ACTOR = "file_resolver"
-
 #: The audit action of a user's edit or rollback (D-FV0-20, the upload route's precedent).
 AUDIT_ACTION = "file.edit"
 
 #: How long a cancelled caller waits for a saved edit to be followed through. Past it the
 #: work goes on by itself; a cancel is not held for as long as a stuck storage call.
 FINISH_WAIT_SECONDS: float = 10.0
-
-
-class StagedCopyError(PersonaError):
-    """A ref naming the copy of a conversation document a turn stages for the tools: a
-    working copy, never a file (D-FV0-02)."""
-
-    def __init__(self, ref: str) -> None:
-        super().__init__(
-            "That path is a copy of a conversation document made for this persona's tools, "
-            "not a file of its own: open or edit the document itself.",
-            context={"reason": "staged_copy", "ref": ref[:120]},
-        )
 
 
 @dataclass(frozen=True)
@@ -326,34 +306,7 @@ class FileEditService:
         Raises:
             PersonaNotFoundError: Nothing this owner and persona can see.
         """
-        return self._resolve_ref(owner_id, persona_id, file, conversation_id)[0]
-
-    def _resolve_ref(
-        self, owner_id: str, persona_id: str, file: str, conversation_id: str | None
-    ) -> tuple[FileRef, bool]:
-        """The file, and whether it was found by its legacy ref (a by-name path from
-        before FV0, recorded once and copied, Review B B-M1). A name only the persona's
-        tools write is not one: it names the file at its head.
-
-        Raises:
-            NonCanonicalRefError: A ref not in its one canonical spelling (Review B, B-H3).
-        """
-        store = PostgresFileVersionStore(self._engine, owner_id)
-        if _is_file_id(file):
-            found = store.get_file(file)
-            if found.persona_id != persona_id:
-                raise _not_found(file)
-            return found, False
-        ref = canonical_ref(file)
-        file_id = store.file_for_ref(persona_id, ref, conversation_id)
-        if file_id is not None:
-            return store.get_file(file_id), False
-        if is_persona_name(ref):
-            return self._named_by_the_persona(owner_id, persona_id, ref), False
-        file_id = store.file_for_legacy_ref(persona_id, ref)
-        if file_id is None:
-            file_id = self._register(owner_id, persona_id, ref)
-        return store.get_file(file_id), True
+        return self._resolver(owner_id, persona_id).find(file, conversation_id)[0]
 
     def resolved(
         self, *, owner_id: str, persona_id: str, ref: str, conversation_id: str | None = None
@@ -366,15 +319,10 @@ class FileEditService:
         Raises:
             PersonaNotFoundError: Nothing this owner and persona can see.
         """
-        file, by_legacy_ref = self._resolve_ref(owner_id, persona_id, ref, conversation_id)
+        file, named = self._resolver(owner_id, persona_id).find(ref, conversation_id)
         at_path = PostgresFileVersionStore(self._engine, owner_id).version_at(file.file_id, ref)
-        if at_path is not None:
-            version = at_path
-        elif by_legacy_ref and file.document_ref is None:
-            version = 1  # a by-name ref from before FV0 is what version 1 copied
-        else:
-            version = file.head_version  # a working copy follows the head
-        return ResolvedRef(file=file, version=version)
+        # A path that is no version's and no by-name copy follows the head.
+        return ResolvedRef(file=file, version=at_path or named or file.head_version)
 
     async def open_ref(
         self, *, owner_id: str, persona_id: str, ref: str, conversation_id: str | None = None
@@ -396,6 +344,23 @@ class FileEditService:
             except Exception:  # noqa: BLE001 - the file is found; its document stays behind
                 _log.warning("could not bring a document to the head of {}", found.file.file_id)
         return found
+
+    async def repair_documents(
+        self, *, owner_id: str, persona_id: str, conversation_id: str
+    ) -> None:
+        """Bring every document of a conversation that an earlier edit left behind its
+        file's head to it, each on its own: one that fails stays behind."""
+        store = PostgresFileVersionStore(self._engine, owner_id)
+        edited = await asyncio.to_thread(
+            functools.partial(store.document_files, conversation_id, edited=True)
+        )
+        for file_id in edited:
+            try:
+                file = await asyncio.to_thread(store.get_file, file_id)
+                if file.persona_id == persona_id and file.document_ref is not None:
+                    await self._repair_document(owner_id, file)
+            except Exception:  # noqa: BLE001 - the version is saved; its document stays behind
+                _log.warning("could not bring a document to the head of {}", file_id)
 
     # ----- the steps ------------------------------------------------------------------------
 
@@ -533,7 +498,9 @@ class FileEditService:
         rewritten: DocumentRef | None = None
         try:
             if result.file.document_ref is None:
-                self._update_name(owner_id, result.file, result.version)
+                self._resolver(owner_id, result.file.persona_id).update_name(
+                    result.file, result.version
+                )
             elif data is not None:
                 rewritten = self._rewrite_document(owner_id, result, data, parse_result)
         except Exception:  # noqa: BLE001 - the version is saved; the next resolve repairs this
@@ -562,29 +529,6 @@ class FileEditService:
                 target=result.file.file_id,
                 metadata=metadata,
             )
-
-    def _update_name(self, owner_id: str, file: FileRef, head: FileVersion) -> None:
-        """Write the head's bytes at the persona's own name for ``file``, if it has one and
-        that still means this file, so ``file_read`` reads there what was saved."""
-        store = PostgresFileVersionStore(self._engine, owner_id)
-
-        def _write(ref: str) -> None:
-            data = self._storage.get(artifact_key(owner_id, file.persona_id, head.workspace_path))
-            self._storage.put_atomic(
-                artifact_key(owner_id, file.persona_id, ref), data, content_type=file.media_type
-            )
-
-        PersonaFileNames(self._engine, owner_id, store).update(
-            file, functools.partial(self._hash_at, owner_id, file.persona_id), _write
-        )
-
-    def _hash_at(self, owner_id: str, persona_id: str, ref: str) -> str | None:
-        """The hash of the bytes at ``ref``, or ``None`` when there is no file there."""
-        key = artifact_key(owner_id, persona_id, ref)
-        try:
-            return content_hash(self._storage.get(key)) if self._storage.exists(key) else None
-        except SandboxViolationError:
-            return None
 
     def _rewrite_document(
         self,
@@ -734,133 +678,12 @@ class FileEditService:
         except Exception:  # noqa: BLE001 - the version is committed; the event is a ping
             _log.warning("could not publish file version {} of {}", notice.version, notice.file_id)
 
-    # ----- lazy registration ----------------------------------------------------------------
-
-    def _named_by_the_persona(self, owner_id: str, persona_id: str, ref: str) -> FileRef:
-        """The file a name the persona's own tools write means now, recorded if no file has
-        those bytes yet. A name an edit could not update is brought to its file's head."""
-        store = PostgresFileVersionStore(self._engine, owner_id)
-        there = self._hash_at(owner_id, persona_id, ref)
-        if there is None:
-            raise _not_found(ref)
-        file_id = PersonaFileNames(self._engine, owner_id, store).file_for(
-            persona_id, ref, display_name=clean_name(ref), content_hash=there
-        )
-        if file_id is None:
-            return store.get_file(self._register(owner_id, persona_id, ref))
-        file = store.get_file(file_id)
-        head = store.version(file_id, file.head_version)
-        if head.content_hash != there:
-            try:
-                self._update_name(owner_id, file, head)
-            except OSError:
-                _log.warning("could not bring a persona's name to the head of {}", file_id)
-        return file
-
-    def _register(self, owner_id: str, persona_id: str, ref: str) -> str:
-        """Register the file a canonical ref names that no file names yet (D-FV0-02), or
-        refuse.
-
-        - **Origin, fail closed** (Review B, B-H2): a file in the folders the product
-          stores a user's files in is ``uploaded``, whatever its F5 sidecar says. The
-          sidecar sits in the persona's own workspace, so a persona could have written it;
-          the consent gate's answer is never taken from it. A persona needs the grant to
-          edit its own files there from before FV0. Everywhere else only the persona's
-          tools write (:func:`~persona_api.services.file_names.is_persona_name`), so such
-          a file is one it produced. When an upload already has these bytes under this
-          name, the name means the upload, as for any persona's write (C-3).
-        - **Version 1 is immutable** (Review B, B-M1): the bytes are copied to
-          ``files/<hash>/<name>`` unless the path is already content-addressed (an
-          ``uploads/<32 hex><ext>`` whose bytes hash to its name), so a by-name path
-          that changes later never changes version 1.
-        - **The staged document mirror never registers** (D-FV0-02): a document's copy is
-          staged for the tools each turn (:func:`document_service.is_staged_copy`).
-        """
-        if ref.split("/", 1)[0] == VERSIONS_PREFIX or is_any_sidecar(Path(ref)):
-            raise _not_found(ref)  # version bytes no row names, or a sidecar: no file
-        registrar = self._registrar(owner_id, persona_id)
-        if document := _document_parts(ref):
-            return self._register_document(owner_id, persona_id, ref, *document)
-        key = artifact_key(owner_id, persona_id, ref)
-        try:
-            present = self._storage.exists(key)
-        except SandboxViolationError:
-            present = False
-        if not present:
-            raise _not_found(ref)
-        if document_service.is_staged_copy(
-            file_storage=self._storage, owner_id=owner_id, persona_id=persona_id, ref=ref
-        ):
-            raise StagedCopyError(ref)
-        meta = read_sidecar(self._storage, key)
-        own = is_persona_name(ref)
-        try:
-            return registrar.register_legacy(
-                ref,
-                name=PurePosixPath(ref).name,
-                origin="produced" if own else "uploaded",
-                source="persona_self" if own else "system",
-                actor=persona_id if own else REGISTRATION_ACTOR,
-                conversation_id=registrar.home(meta.conversation_id if meta is not None else None),
-                copy=not self._content_addressed(key, ref),
-                exclusive_path=own,
-            ).file.file_id
-        except PathInUseError as exc:
-            return exc.file_id
-
-    def _content_addressed(self, key: str, ref: str) -> bool:
-        """Whether ``ref`` is ``uploads/<32 hex><ext>`` holding the bytes its name hashes."""
-        path = PurePosixPath(ref)
-        if len(path.parts) != 2 or path.parts[0] != "uploads":  # noqa: PLR2004
-            return False
-        if re.fullmatch(r"[0-9a-f]{32}", path.stem) is None:
-            return False
-        return content_hash(self._storage.get(key)) == path.stem
-
-    def _register_document(
-        self, owner_id: str, persona_id: str, ref: str, conversation_id: str, name: str
-    ) -> str:
-        """A conversation document: found by its document key (its working copy is not a
-        version path), or, from before FV0, registered with its bytes copied to ``files/``.
-        Only the document's own original is its file; a page image or another name in the
-        directory is not."""
-        doc_ref = name.split(".", 1)[0]
-        document = document_service.find_document(
+    def _resolver(self, owner_id: str, persona_id: str) -> FileResolver:
+        return FileResolver(
+            rls_engine=self._engine,
             file_storage=self._storage,
             owner_id=owner_id,
             persona_id=persona_id,
-            conversation_id=conversation_id,
-            doc_ref=doc_ref,
-        )
-        original = (
-            document_service.document_original_key(
-                document,
-                owner_id=owner_id,
-                persona_id=persona_id,
-                conversation_id=conversation_id,
-            )
-            if document is not None
-            else None
-        )
-        if document is None or original != artifact_key(owner_id, persona_id, ref):
-            raise _not_found(ref)
-        store = PostgresFileVersionStore(self._engine, owner_id)
-        found = store.file_for_document(persona_id, conversation_id, doc_ref)
-        if found is not None:
-            return found
-        return (
-            self._registrar(owner_id, persona_id)
-            .register_legacy(
-                ref,
-                name=document.filename,
-                origin="uploaded",
-                source="system",
-                actor=REGISTRATION_ACTOR,
-                conversation_id=conversation_id,
-                document_ref=doc_ref,
-                copy=True,
-            )
-            .file.file_id
         )
 
     def _registrar(self, owner_id: str, persona_id: str) -> FileRegistrar:
@@ -908,31 +731,3 @@ async def _to_its_end(work: Coroutine[Any, Any, EditResult]) -> EditResult:
         if task.done() and not task.cancelled() and task.exception() is not None:
             _log.info("a cancelled edit was not saved: {}", type(task.exception()).__name__)
         raise
-
-
-def _is_file_id(value: str) -> bool:
-    try:
-        return str(uuid.UUID(value)) == value
-    except ValueError:
-        return False
-
-
-def _document_parts(ref: str) -> tuple[str, str] | None:
-    """``(conversation id, name)`` for ``conversations/<id>/documents/<name>``, else
-    ``None``. The two directory names are compared case-folded, as the artifact routes do
-    (third security review, finding 16), and any spelling but the exact one is refused, so
-    no case variant reaches a document's bytes as a plain file."""
-    parts = ref.split("/")
-    if not (
-        len(parts) >= 3  # noqa: PLR2004 - conversations/<id>/documents
-        and fold(parts[0]) == "conversations"
-        and fold(parts[2]) == "documents"
-    ):
-        return None
-    if len(parts) != 4 or parts[0] != "conversations" or parts[2] != "documents":  # noqa: PLR2004
-        raise _not_found(ref)
-    return parts[1], parts[3]
-
-
-def _not_found(ref: str) -> PersonaNotFoundError:
-    return PersonaNotFoundError("That file was not found.", context={"ref": ref[:120]})

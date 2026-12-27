@@ -109,6 +109,8 @@ describe("presentApp (R4 T5)", () => {
     const app = presentApp("file_edit_uploads", t);
     expect(app.label).toBe("Edit files you uploaded");
     expect(app.description).toContain("change files you uploaded");
+    // On its own it does nothing: the edit tool follows "Save a file".
+    expect(app.description).toContain(presentApp("file_write", t).label);
   });
 
   it("labels an MCP id from the catalog display_name", () => {

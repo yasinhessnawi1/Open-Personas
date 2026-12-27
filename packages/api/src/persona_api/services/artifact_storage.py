@@ -30,7 +30,7 @@ from persona_api.workspace_paths import persona_key
 if TYPE_CHECKING:
     from persona_api.storage import FileStorage
 
-__all__ = ["artifact_key", "read_sidecar", "write_sidecar"]
+__all__ = ["artifact_key", "put_once", "read_sidecar", "write_sidecar"]
 
 
 def artifact_key(owner_id: str, persona_id: str, relative: str) -> str:
@@ -40,6 +40,21 @@ def artifact_key(owner_id: str, persona_id: str, relative: str) -> str:
     owner or persona that is not one name: see :func:`persona_api.workspace_paths.persona_key`.
     """
     return persona_key(owner_id, persona_id, relative)
+
+
+def put_once(
+    storage: FileStorage, key: str, data: bytes, *, content_type: str | None = None
+) -> bool:
+    """Store ``data`` at a path named by its content, unless it is there already. Returns
+    whether it was stored now.
+
+    Such a path may be a file's version, and those bytes the only copy. So they are never
+    written over by the same bytes, and anything else there (what a crash left) is replaced
+    whole: a full disk or a crash in the middle leaves what was there."""
+    if storage.exists(key) and storage.get(key) == data:
+        return False
+    storage.put_atomic(key, data, content_type=content_type)
+    return True
 
 
 def write_sidecar(storage: FileStorage, key: str, meta: WorkspaceArtifactMetadata) -> bool:

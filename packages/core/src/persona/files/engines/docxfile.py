@@ -63,6 +63,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import CorruptDocumentError
+from persona.files.engines._docxread import read_comments, read_tables
 from persona.files.engines._ooxml import Package, TextGuard, refuse_doctype
 from persona.files.engines._ooxml import serialize_tree as serialize
 from persona.files.engines._text import cut, within_read_budget
@@ -77,12 +78,10 @@ from persona.files.operations import (
 )
 from persona.files.ports import EngineOutput
 from persona.files.reads import (
-    CommentAnchor,
     DocxRead,
     ParagraphRead,
     RenderedText,
     RunRead,
-    TableRead,
 )
 from persona.files.windows import ParagraphWindow
 
@@ -420,37 +419,6 @@ def _style(doc: _Doc, paragraph: Any) -> str | None:  # noqa: ANN401
     return str(value) if value else None
 
 
-def _cell_text(doc: _Doc, cell: Any) -> str:  # noqa: ANN401
-    return "\n".join(
-        "".join(doc.run_text(r) for r in doc.runs(p)) for p in cell if p.tag == doc.q("p")
-    )
-
-
-def _comments(doc: _Doc, numbers: dict[Any, int]) -> list[CommentAnchor]:
-    part = doc.related("comments")
-    if part is None:
-        return []
-    anchors: dict[str, int] = {}
-    for paragraph, number in numbers.items():
-        for element in paragraph.iter(doc.q("commentRangeStart"), doc.q("commentReference")):
-            anchors.setdefault(str(element.get(doc.q("id"))), number)
-    found = []
-    for comment in part.iter(doc.q("comment")):
-        identifier = str(comment.get(doc.q("id"), ""))
-        if not identifier.isascii() or not identifier.isdigit():
-            continue
-        text = "".join(t.text or "" for t in comment.iter(doc.q("t")))
-        found.append(
-            CommentAnchor(
-                comment_id=int(identifier),
-                paragraph=anchors.get(identifier),
-                author=comment.get(doc.q("author")),
-                text=cut(text)[0],
-            )
-        )
-    return found
-
-
 def _window(window: ReadWindow | None) -> ParagraphWindow:
     return window if isinstance(window, ParagraphWindow) else ParagraphWindow()
 
@@ -486,23 +454,9 @@ class DocxEngine:
                     number=first + offset + 1, style=_style(doc, paragraph), runs=tuple(runs)
                 )
             )
-        tables: list[TableRead] = []
-        table_spent = 0
-        for number, table in enumerate(doc.tables(), start=1):
-            rows = []
-            for row in doc.rows(table):  # a nested table's rows belong to its cell
-                cells = []
-                for cell in doc.cells(row):
-                    text, was_cut = cut(_cell_text(doc, cell))
-                    truncated = truncated or was_cut
-                    cells.append(text)
-                rows.append(tuple(cells))
-            table_spent, fits = within_read_budget(table_spent, repr(rows), 0.25)
-            if not fits:
-                truncated = True
-                break
-            tables.append(TableRead(number=number, rows=tuple(rows)))
-        comments = _comments(doc, numbers)
+        tables, table_notes, tables_cut = read_tables(doc)
+        truncated = truncated or tables_cut
+        comments = read_comments(doc, numbers)
         comment_spent = 0
         kept = []
         for anchor in comments:
@@ -519,11 +473,11 @@ class DocxEngine:
             total_paragraphs=len(paragraphs),
             window=chosen,
             paragraphs=tuple(shown),
-            tables=tuple(tables),
+            tables=tables,
             comments=tuple(kept),
             has_tracked_changes=doc.tracked(),
             truncated=truncated,
-            limits=LIMITS,
+            limits=(*LIMITS, *table_notes),
             **extra,
         )
 

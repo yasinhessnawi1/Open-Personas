@@ -1254,11 +1254,13 @@ class TestReparseGoesThroughTheParserPort:
         import inspect  # noqa: PLC0415
 
         from persona_api.routes import conversations  # noqa: PLC0415
+        from persona_api.services import turn_documents  # noqa: PLC0415
 
-        source = inspect.getsource(conversations)
+        assert "turn_documents.turn_document_context(" in inspect.getsource(conversations)
+        source = inspect.getsource(turn_documents)
         assert "document_service.build_document_context(" in source
         call = source.split("document_service.build_document_context(", 1)[1].split(")", 1)[0]
-        assert "parser=request.app.state.document_parser" in call
+        assert "parser=state.document_parser" in call
 
 
 class TestUploadsThroughTheWorkerPool:

@@ -201,7 +201,9 @@ def _declared_tools(yaml_text: str) -> list[str] | None:
         raw = yaml.safe_load(yaml_text)
     except yaml.YAMLError:
         return None
-    tools = raw.get("tools", []) if isinstance(raw, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    tools = raw.get("tools") or []  # ``tools:`` with nothing under it reads as null
     return [str(tool) for tool in tools] if isinstance(tools, list) else None
 
 
@@ -210,11 +212,13 @@ def _given_permissions(current_yaml: str) -> frozenset[str]:
     return _PERMISSIONS & frozenset(_declared_tools(current_yaml) or ())
 
 
-def _without_ungiven_permissions(yaml_text: str, given: frozenset[str]) -> str:
-    """``yaml_text`` without a permission the model added: only the person gives one.
+def _with_given_permissions(yaml_text: str, given: frozenset[str]) -> str:
+    """``yaml_text`` with exactly the permissions the person gave: a model adds none and
+    takes none away. It is never offered them, so an answer that keeps to the names it was
+    offered leaves out one the person had switched on.
 
-    A draft without one keeps its text as written. Text with no readable ``tools`` list
-    goes to the form with its errors, so there the name itself is taken out.
+    A draft that already has them keeps its text as written. Text with no readable ``tools``
+    list goes to the form with its errors, so there a name that was not given is taken out.
     """
     withheld = _PERMISSIONS - given
     tools = _declared_tools(yaml_text)
@@ -222,10 +226,11 @@ def _without_ungiven_permissions(yaml_text: str, given: frozenset[str]) -> str:
         for name in withheld:
             yaml_text = yaml_text.replace(name, "")
         return yaml_text
-    if withheld.isdisjoint(tools):
+    if withheld.isdisjoint(tools) and given.issubset(tools):
         return yaml_text
     raw = yaml.safe_load(yaml_text)
-    kept = [tool for tool in raw["tools"] if str(tool) not in withheld]
+    kept = [tool for tool in raw.get("tools") or [] if str(tool) not in withheld]
+    kept += sorted(given.difference(tools))
     return yaml.safe_dump({**raw, "tools": kept}, sort_keys=False, allow_unicode=True)
 
 
@@ -279,10 +284,10 @@ def _finalize_text(
     populated iff validation failed, so an exhausted retry hands back the
     best-effort YAML for the structured form to fix (§3.3) — and the caller
     always has the validated-or-errored draft to deliver (D-P0-errors-on-terminal).
-    ``given`` holds the permissions the person's own draft had: no other one stays.
+    ``given`` holds the permissions the person's own draft had: they stay, and no other.
     """
     yaml_text, questions = split_response(text)
-    yaml_text = _without_ungiven_permissions(yaml_text, given)
+    yaml_text = _with_given_permissions(yaml_text, given)
     errors = _validate_yaml(yaml_text)
     draft = AuthoringDraft(
         yaml=yaml_text,

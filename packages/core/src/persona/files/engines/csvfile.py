@@ -65,8 +65,11 @@ _DELIMITERS = (",", ";", "\t", "|")
 _SNIFF_RECORDS = 20
 _SNIFF_CHARS = 65_536
 _NUMBER = re.compile(r"^\s*[+-]?(\d+([.,]\d*)?|[.,]\d+)([eE][+-]?\d+)?\s*$")
-#: A comma that is not a decimal comma: no digit before it, or none after it.
-_PLAIN_COMMA = re.compile(r"(?<![0-9]),|,(?![0-9])")
+#: A comma that is not part of a number: no digit before it, or none after it. The dash of
+#: a price in whole units (``100,-``) stands for the digits after it.
+_PLAIN_COMMA = re.compile(r"(?<![0-9]),|,(?![0-9]|-(?![0-9]))")
+#: The same, but a comma with a space after it may be one inside a sentence.
+_BARE_COMMA = re.compile(r"(?<![0-9]),(?! )|,(?![0-9 ]|-(?![0-9]))")
 _QUOTED_FIELD = re.compile(r'"(?:[^"]++|"")*+"')
 
 _CSV_LIMIT = (
@@ -164,9 +167,12 @@ def sniff_delimiter(text: str) -> str:
     """The delimiter that splits the first records into the same number of cells.
 
     A comma gives way to a delimiter that also splits every record alike and leaves only
-    decimal commas (``1,50``) in its cells: a comma file would show commas elsewhere.
+    the commas of numbers (``1,50``, ``100,-``) in its cells: a comma file would show commas
+    elsewhere. Where the two split equally well, a comma before a space (``Price, net``)
+    is one inside a cell too.
     """
     best, best_score = ",", 0
+    scores: dict[str, int] = {}
     text = text[:_SNIFF_CHARS]
     for candidate in _DELIMITERS:
         counts = [
@@ -177,17 +183,20 @@ def sniff_delimiter(text: str) -> str:
         if not counts or max(counts) < 2:
             continue
         common, frequency = Counter(counts).most_common(1)[0]
-        score = frequency * 1000 + common
+        score = scores[candidate] = frequency * 1000 + common
         if score > best_score:
             best, best_score = candidate, score
     if best == ",":
-        return next((c for c in _DELIMITERS[1:] if _leaves_decimal_commas(text, c)), best)
+        for candidate in _DELIMITERS[1:]:
+            tie = scores.get(candidate) == best_score
+            if _leaves_no_comma(text, candidate, _BARE_COMMA if tie else _PLAIN_COMMA):
+                return candidate
     return best
 
 
-def _leaves_decimal_commas(text: str, delimiter: str) -> bool:
+def _leaves_no_comma(text: str, delimiter: str, comma: re.Pattern[str]) -> bool:
     """Whether ``delimiter`` splits every sampled record of ``text`` into the same number of
-    cells (two or more), with no comma in them but decimal ones and quoted ones."""
+    cells (two or more), with no ``comma`` in a cell that is not quoted."""
     records = split_records(text, delimiter)
     if len(text) >= _SNIFF_CHARS and len(records) > 1:
         records = records[:-1]  # the sample may end inside its last record
@@ -196,7 +205,7 @@ def _leaves_decimal_commas(text: str, delimiter: str) -> bool:
     if len(widths) != 1 or min(widths) < 2:
         return False
     return not any(
-        _PLAIN_COMMA.search(raw)
+        comma.search(raw)
         for record in records
         for raw in record.raw_fields
         if _QUOTED_FIELD.fullmatch(raw) is None

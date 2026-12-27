@@ -10,6 +10,7 @@ import pypdf
 import pytest
 from persona.files.engines import engine_for
 from persona.files.engines.pdffile import LIMITS
+from persona.files.errors import UnsupportedFileOperationError
 
 from . import _pdf
 from ._helpers import edit
@@ -167,3 +168,45 @@ def test_a_field_filled_in_edit_after_edit_keeps_its_appearance(fixture: str) ->
 
 def _object(reference: Any) -> Any:  # noqa: ANN401
     return reference.get_object()
+
+
+@pytest.mark.parametrize(
+    ("extra", "entries"),
+    [
+        (b"/MK << /R 90 >> ", b"/BBox [0 0 20 200] /Matrix [0 1 -1 0 200 0]"),
+        (b"/MK << /R 270 >> ", b"/BBox [0 0 20 200] /Matrix [0 -1 1 0 0 20]"),
+        (b"/MK << /R -90 >> ", b"/BBox [0 0 200 20]"),
+        (b"", b"/BBox [0 0 20 200] /Matrix [0 1 -1 0 200 0]"),
+    ],
+)
+def test_a_field_turned_on_its_side_is_refused_since_its_text_would_be_squashed(
+    extra: bytes, entries: bytes
+) -> None:
+    op = {"op": "fill_fields", "fields": [{"name": "name", "value": "Ada"}]}
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        PDF.apply(_data(TEXT, entries=entries, extra=extra), edit("pdf", op))
+    assert (caught.value.reason, caught.value.operation_number) == ("field_turned", 1)
+    assert caught.value.context["detail"] == "name"
+
+
+@pytest.mark.parametrize("turn", [b"0", b"180", b"360"])
+def test_a_field_that_is_level_or_upside_down_is_filled(turn: bytes) -> None:
+    _, operations = _filled(_data(TEXT, extra=b"/MK << /R " + turn + b" >> "), "Ada")
+    assert b"Tj" in _operators(operations)
+
+
+@pytest.mark.parametrize(
+    "extra", [b"/MK null", b"/MK << /R null >>"], ids=["no colours", "no turn"]
+)
+def test_an_empty_entry_means_the_same_as_none(extra: bytes) -> None:
+    op = {"op": "fill_fields", "fields": [{"name": "name", "value": "new"}]}
+    assert PDF.apply(_data(TEXT, extra=extra), edit("pdf", op)).data
+
+
+@pytest.mark.parametrize("matrix", [b"null", b"[]", b"[1]"])
+def test_a_matrix_no_viewer_can_use_is_not_a_turn(matrix: bytes) -> None:
+    from persona.files.engines._pdfbox import turned
+
+    data = _data(TEXT, entries=b"/BBox [0 0 200 20] /Matrix " + matrix)
+    (widget,) = pypdf.PdfReader(io.BytesIO(data)).pages[0]["/Annots"]
+    assert turned(widget.get_object()) is False

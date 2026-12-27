@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { useApi } from "@/lib/api/use-api";
 import { deleteArtifact } from "@/lib/artifact-delete";
 import { cn } from "@/lib/utils";
+import { workspaceFetchCache } from "@/lib/workspace-ref";
 
 interface ArtifactMetadataView {
   source: string;
@@ -198,7 +199,10 @@ export function ArtifactGallery({ personaId, initial }: ArtifactGalleryProps) {
       const token = await getToken();
       const res = await fetch(
         `${API}/v1/personas/${encodeURIComponent(personaId)}/uploads/${item.ref}`,
-        { headers: token ? { Authorization: `Bearer ${token}` } : undefined },
+        {
+          cache: workspaceFetchCache(item.ref),
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        },
       );
       if (!res.ok) throw new Error(`${res.status}`);
       const blob = await res.blob();
@@ -440,7 +444,10 @@ function FilePreview({
         const token = await getToken();
         const res = await fetch(
           `${API}/v1/personas/${encodeURIComponent(personaId)}/uploads/${item.ref}`,
-          { headers: token ? { Authorization: `Bearer ${token}` } : undefined },
+          {
+            cache: workspaceFetchCache(item.ref),
+            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          },
         );
         if (!res.ok) throw new Error(`${res.status}`);
         if (isPdf(item)) {

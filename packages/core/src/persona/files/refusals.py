@@ -67,6 +67,8 @@ UnsupportedReason = Literal[
     "single_line_field",
     "unsupported_characters",
     "wrong_value_type",
+    "field_turned",
+    "ambiguous_date",
 ]
 
 #: Why a read says a file is not editable: damage, or a kind with no engine.
@@ -187,6 +189,14 @@ REFUSAL_SENTENCES: dict[str, str] = {
         "written; plain Latin letters, digits and punctuation work."
     ),
     "wrong_value_type": "A text field takes text, and a checkbox takes true or false.",
+    "field_turned": (
+        "That form field is turned on its side, and text written into it here could not be "
+        "read, so it is not filled; fill it in a PDF viewer."
+    ),
+    "ambiguous_date": (
+        "That date can be read in more than one way, so it is not written into a date cell; "
+        "write the one you mean as year-month-day, for example 2026-01-31."
+    ),
     "layout_has_no_title": (
         "That layout has no title placeholder, so a slide made from it cannot take a title; "
         "choose a layout with one, or add the slide without a title."

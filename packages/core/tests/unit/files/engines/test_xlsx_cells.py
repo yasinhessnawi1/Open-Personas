@@ -249,3 +249,97 @@ def test_a_signed_workbook_is_read_but_not_edited(marker: str) -> None:
     with pytest.raises(FileEditWouldDamageError) as caught:
         XLSX.apply(data, edit("xlsx", _set("S", {"ref": "A1", "value": 1})))
     assert caught.value.reason == "signed"
+
+
+# ----- dates as a person writes them ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("27.12.2026", "2026-12-27"),
+        ("12/27/2026", "2026-12-27"),
+        ("27-12-2026", "2026-12-27"),
+        ("5.5.2026", "2026-05-05"),
+        ("2026/1/5", "2026-01-05"),
+        ("27.12.2026 14:30", "2026-12-27T14:30:00"),
+        ("12/27/2026 2:30 PM", "2026-12-27T14:30:00"),
+        ("27.12.2026 00:00", "2026-12-27"),
+    ],
+)
+def test_a_dotted_or_slashed_date_with_one_reading_is_stored_as_that_date(
+    text: str, shown: str
+) -> None:
+    out = _apply(_book(_cell(1, 7)), _set("S", {"ref": "A1", "value": text}))
+    assert b't="inlineStr"' not in parts(out)[SHEET1]
+    assert _value(out, "A1") == shown
+    assert _notes(out) == ()
+
+
+@pytest.mark.parametrize(
+    ("text", "first", "second"),
+    [
+        ("05.01.2026", "2026-01-05", "2026-05-01"),
+        ("5/1/2026", "2026-01-05", "2026-05-01"),
+        ("27.12.26", "2026-12-27", "1926-12-27"),
+    ],
+)
+def test_a_date_with_two_readings_is_refused_in_a_date_cell_and_names_both(
+    text: str, first: str, second: str
+) -> None:
+    ops = [_set("S", {"ref": "B1", "value": 1}), _set("S", {"ref": "A1", "value": text})]
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        _apply(_book(_cell(1, 7)), *ops)
+    assert (caught.value.reason, caught.value.operation_number) == ("ambiguous_date", 2)
+    detail = caught.value.context["detail"]
+    assert "A1" in detail
+    assert first in detail
+    assert second in detail
+
+
+@pytest.mark.parametrize(
+    ("style", "text"), [(0, "05.01.2026"), (0, "27/12/2026"), (1, "31.02.2026")]
+)
+def test_a_written_date_that_stays_text_is_named(style: int, text: str) -> None:
+    out = _apply(_book(_cell(style, 7)), _set("S", {"ref": "A1", "value": text}))
+    assert _value(out, "A1") == text
+    (note,) = _notes(out)
+    assert note.endswith(": A1.")
+
+
+@pytest.mark.parametrize("text", ["1.2.3", "10.0.0.1", "1/2", "12.50", "27.12/2026"])
+def test_numbers_with_points_are_not_taken_for_a_date(text: str) -> None:
+    out = _apply(_book(_cell(1, 7)), _set("S", {"ref": "A1", "value": text}))
+    assert _value(out, "A1") == text
+    assert _notes(out) == ()
+
+
+# ----- newer functions --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("formula", "stored"),
+    [
+        ("=XLOOKUP(1,A:A,B:B)", "_xlfn.XLOOKUP(1,A:A,B:B)"),
+        ("=sum(xlookup(1,A:A,B:B))", "sum(_xlfn.XLOOKUP(1,A:A,B:B))"),
+        ("=FILTER(A:A,B:B)", "_xlfn._xlws.FILTER(A:A,B:B)"),
+        ("=STDEV.S(A:A)+STDEV(A:A)", "_xlfn.STDEV.S(A:A)+STDEV(A:A)"),
+        ("=_xlfn.XLOOKUP(1,A:A,B:B)", "_xlfn.XLOOKUP(1,A:A,B:B)"),
+        ("=_xlfn._xlws.SORT(A:A)", "_xlfn._xlws.SORT(A:A)"),
+        ("=IF(A1,\"IFS(1)\",'IFS('!B1)", "IF(A1,\"IFS(1)\",'IFS('!B1)"),
+        ("=SUM(T[[IFS(]:[b]])", "SUM(T[[IFS(]:[b]])"),
+        ("=MYIFS(1)+My.IFS(2)", "MYIFS(1)+My.IFS(2)"),
+    ],
+)
+def test_a_newer_function_is_stored_under_the_name_the_file_format_gives_it(
+    formula: str, stored: str
+) -> None:
+    out = _apply(_book(_cell(0, 7)), _set("S", {"ref": "C1", "formula": formula}))
+    cell = openpyxl.load_workbook(io.BytesIO(out))["S"]["C1"]
+    assert cell.value == "=" + stored
+    again = next(c.formula for c in _read(out).cells if c.ref == "C1")
+    assert _apply(out, _set("S", {"ref": "C1", "formula": again})) == out
+
+
+def test_the_limits_say_what_to_do_for_functions_that_name_variables() -> None:
+    assert any("_xlpm." in limit for limit in LIMITS)

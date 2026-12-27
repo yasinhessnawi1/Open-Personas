@@ -52,6 +52,7 @@ from persona_api.services import (
     forget_conversation_graph,
     memory_service,
     notifications_service,
+    turn_documents,
     worker_gate,
 )
 from persona_api.services.approval_reply import answer_approval
@@ -572,30 +573,12 @@ async def _send(
     # persona_id from the conversation (the workspace path is
     # persona-scoped); falls back to an empty context when nothing's
     # attached — text-only behaviour is byte-for-byte unchanged.
-    document_store_builder = getattr(request.app.state, "build_document_store", None)
-    document_context = None
-    try:
-        conversation_row = chat_service.get_conversation(
-            rls_engine=request.app.state.rls_engine,
-            conversation_id=conversation_id,
-        )
-        persona_id_for_docs = str(conversation_row["persona_id"])
-        document_context = await document_service.build_document_context(
-            parser=request.app.state.document_parser,
-            file_storage=request.app.state.file_storage,
-            owner_id=user.id,
-            persona_id=persona_id_for_docs,
-            conversation_id=conversation_id,
-            user_message=body.content,
-            document_store=(document_store_builder() if document_store_builder else None),
-            # D-FV0-31: a document whose index never started is picked up here.
-            index_scheduler=getattr(request.app.state, "document_index_scheduler", None),
-        )
-    except Exception:  # noqa: BLE001 — document path is best-effort
-        # If document-context construction fails, log + continue with
-        # text-only behaviour. The persona just doesn't see the docs
-        # this turn; the chat flow stays usable rather than hard-erroring.
-        document_context = None
+    document_context = await turn_documents.turn_document_context(
+        request.app.state,
+        owner_id=user.id,
+        conversation_id=conversation_id,
+        user_message=body.content,
+    )
 
     # Spec P1 (D-P1-detached-execution): start the turn as a DETACHED background
     # task + stream its live tail. ``start_chat_turn`` persists the user message +

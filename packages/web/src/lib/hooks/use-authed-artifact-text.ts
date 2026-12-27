@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useAuth } from "@/auth";
+import { workspaceFetchCache } from "@/lib/workspace-ref";
 
 const API = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
@@ -46,6 +47,7 @@ export function useAuthedArtifactText(
           `${API}/v1/personas/${encodeURIComponent(personaId)}/uploads/${workspacePath}`,
           {
             signal: controller.signal,
+            cache: workspaceFetchCache(workspacePath),
             headers: token ? { Authorization: `Bearer ${token}` } : {},
           },
         );
