@@ -43,6 +43,7 @@ def test_core_endpoints_present(spec: dict) -> None:
     assert "/v1/me/credits" in paths
     assert "/v1/me/usage/month" in paths
     assert "/v1/me/background-limit" in paths
+    assert "/v1/billing/purchases/{purchase_id}/withdraw" in paths
     assert "/healthz" in paths
     assert "/livez" in paths
 

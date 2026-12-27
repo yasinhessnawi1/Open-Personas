@@ -132,7 +132,8 @@ class LedgerGroup(StrEnum):
 
     BACKGROUND = "background"
     ASKED_FOR = "asked_for"
-    #: Credits that came in. Never part of what was spent.
+    #: Credits that came in, or that left with a purchase the person withdrew from. Never part
+    #: of what was spent.
     NOT_SPENDING = "not_spending"
 
 
@@ -179,7 +180,12 @@ LEDGER_GROUPS: Final[Mapping[str, LedgerGroup]] = MappingProxyType(
                 "voice",
                 "voice_pick",
             ),
-            LedgerGroup.NOT_SPENDING: ("auto_topup", "payg_topup", "subscription_renewal"),
+            LedgerGroup.NOT_SPENDING: (
+                "auto_topup",
+                "payg_topup",
+                "purchase_withdrawal",
+                "subscription_renewal",
+            ),
         }.items()
         for reason in reasons
     }

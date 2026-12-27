@@ -479,8 +479,8 @@ def test_a_paid_row_written_after_the_billing_step_is_copied_before_the_delete()
 
 
 def test_the_retained_insert_compiles_for_every_kind_of_row_together() -> None:
-    """A credit row, a PAYG grant and the subscription carry different fields; the multi-row
-    INSERT must still compile for Postgres (it did not, and only CI found it)."""
+    """A credit row, a PAYG grant, a withdrawal and the subscription carry different fields; the
+    multi-row INSERT must still compile for Postgres (it did not, and only CI found it)."""
     from datetime import UTC, datetime  # noqa: PLC0415
 
     from sqlalchemy.dialects import postgresql  # noqa: PLC0415
@@ -514,6 +514,16 @@ def test_the_retained_insert_compiles_for_every_kind_of_row_together() -> None:
             "reason": "pro",
             "stripe_subscription_id": "sub_1",
             "occurred_at": None,
+        },
+        {
+            **common,
+            "source_table": "purchase_withdrawals",
+            "source_id": "pg_1",
+            "reason": ae.WITHDRAWAL_OPEN,
+            "credits": 700,
+            "billing_key": "bk",
+            "cost_cents": 700,
+            "occurred_at": until,
         },
     ]
 

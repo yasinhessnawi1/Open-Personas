@@ -713,7 +713,9 @@ no container runtime is planned. The seam is marked `SEAM: per-tenant MCP runtim
 A failed nightly backup, an erasure failed or unfinished for 15 minutes or a persona create
 unfinished for 30 (hourly, `bin/erasurecheck.sh`; the api's sweep erases such a create after
 15, so one still there means that sweep is not running; each count is its own query, and
-the create count is skipped with a notice until migration 069 has run), a disk-usage check over 85 % (daily, `bin/diskcheck.sh`) or a
+the create count is skipped with a notice until migration 069 has run), a withdrawal from a
+purchase that waits for its refund (same check; within the hour, then once a day at 07:00 UTC,
+"Withdrawals from a purchase" below), a disk-usage check over 85 % (daily, `bin/diskcheck.sh`) or a
 backup refused for lack of free space (`OP_BACKUP_MIN_FREE_GB` in the profile, 20 on
 Oracle) is never silent: the unit's `OnFailure=` runs `bin/alert.sh`, which
 
@@ -978,6 +980,51 @@ lift it there.
 
 To turn it off, set it to false and restart. New background work runs again at once. Work that
 already waits keeps its time, which is within nine hours after that person's month turned.
+
+## Withdrawals from a purchase
+
+On the Billing page a person can withdraw from a credit pack or a plan they paid for in the last
+14 days. The app stores the request and what is refunded, takes the refunded credits off the
+balance, and emails a confirmation when the email channel is configured. **You make the refund at
+Stripe, within 14 days of the request.** Off until `PERSONA_WITHDRAWALS_ENABLED=true` in
+`api.env`; it needs migration 082, billing switched on, and an alert command (above), since the
+alert is how you hear of a request.
+
+List what waits, the withdrawals of erased accounts included:
+
+```bash
+# on the host, as deploy, in /opt/open-persona/repo/deploy/server
+bin/compose.sh exec -T postgres psql -U persona -d persona -x -c "
+  SELECT purchase_id, kind, product, billing_key, refund_cents, requested_at
+    FROM purchase_withdrawals WHERE refunded_at IS NULL
+  UNION ALL
+  SELECT source_id, 'erased account', '', billing_key, cost_cents, occurred_at
+    FROM retained_billing_records WHERE reason = 'withdrawal_open'
+  ORDER BY requested_at"
+```
+
+For each one, at Stripe:
+
+1. Find the payment (`pi_...`) or the invoice (`in_...`) of `billing_key` and refund
+   `refund_cents` (US cents) of it. It is worked out from the list price: when the payment
+   included tax or a discount, refund the same share of what was really paid. Zero means there
+   is nothing to refund.
+2. For a plan, also cancel the subscription at once, without a proration of its own.
+
+Then say so, with the `purchase_id`; the person sees the date on the Billing page, and the daily
+reminder stops:
+
+```bash
+# on the host, as deploy, in /opt/open-persona/repo/deploy/server
+bin/compose.sh exec -T postgres psql -U persona -d persona -c "
+  UPDATE purchase_withdrawals SET refunded_at = now() WHERE purchase_id = 'THE_ID'"
+# for an erased account:
+bin/compose.sh exec -T postgres psql -U persona -d persona -c "
+  UPDATE retained_billing_records SET reason = 'withdrawal_refunded'
+    WHERE source_table = 'purchase_withdrawals' AND source_id = 'THE_ID'"
+```
+
+To turn it off, set it to false and restart. Stored requests stay, and still need their refund.
 
 ## Sizing and the host profile
 

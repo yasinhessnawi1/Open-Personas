@@ -1087,6 +1087,8 @@ here="$(dirname "$0")"
 sql="${@: -1}"
 printf '%s\n' "${sql}" >> "${here}/asked"
 case "${sql}" in
+  *information_schema.tables*) answer="${STUB_WITHDRAWALS_TABLE:-1}" ;;
+  *"FROM purchase_withdrawals"*) answer="${STUB_WITHDRAWALS:-0}" ;;
   *information_schema*) answer="${STUB_COLUMN}" ;;
   *"FROM personas"*) answer="${STUB_ABANDONED}" ;;
   *"FROM erasures"*) answer="${STUB_STALLED}" ;;
@@ -1102,7 +1104,13 @@ _ABANDONED_SQL = (
 
 
 def _run_erasure_check(
-    tmp_path: Path, *, stalled: str, column: str, abandoned: str
+    tmp_path: Path,
+    *,
+    stalled: str = "0",
+    column: str = "1",
+    abandoned: str = "0",
+    withdrawals_table: str = "1",
+    withdrawals: str = "0",
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run erasurecheck.sh beside a stub compose.sh; return the result and each SQL it sent."""
     bash = shutil.which("bash")
@@ -1120,6 +1128,8 @@ def _run_erasure_check(
         "STUB_STALLED": stalled,
         "STUB_COLUMN": column,
         "STUB_ABANDONED": abandoned,
+        "STUB_WITHDRAWALS_TABLE": withdrawals_table,
+        "STUB_WITHDRAWALS": withdrawals,
     }
     result = subprocess.run(
         [bash, str(bin_dir / "erasurecheck.sh")],
@@ -1178,7 +1188,33 @@ def test_one_failing_count_never_hides_the_other(
     assert result.returncode == 1
     assert kept in result.stderr
     assert failed in result.stderr
-    assert len(sent) == 3, "stalled, the column check and abandoned, one call each"
+    assert len([s for s in sent if "withdrawals" not in s]) == 3, (
+        "stalled, the column check and abandoned, one call each"
+    )
+
+
+def test_the_check_tells_the_owner_that_a_withdrawal_waits_for_its_refund(tmp_path: Path) -> None:
+    """R9-456: the last line, so it is the reason the alert carries, whatever else is wrong."""
+    result, sent = _run_erasure_check(tmp_path, stalled="2", withdrawals="1")
+    assert result.returncode == 1
+    assert "2 erasure(s) failed" in result.stderr
+    assert "1 withdrawal(s) from a purchase wait for a refund" in result.stderr.splitlines()[-1]
+    (asked,) = [s for s in sent if "FROM purchase_withdrawals" in s]
+    assert "refunded_at IS NULL" in asked
+    assert "retained_billing_records WHERE reason = 'withdrawal_open'" in asked, "erased accounts"
+
+
+@pytest.mark.parametrize("fails", ["withdrawals_table", "withdrawals"])
+def test_withdrawals_that_cannot_be_counted_are_an_alert(tmp_path: Path, fails: str) -> None:
+    result, _sent = _run_erasure_check(tmp_path, **{fails: "FAIL"})
+    assert result.returncode == 1
+    assert "could not count withdrawals from a purchase" in result.stderr
+
+
+def test_the_check_skips_withdrawals_before_migration_082(tmp_path: Path) -> None:
+    result, _sent = _run_erasure_check(tmp_path, withdrawals_table="0", withdrawals="FAIL")
+    assert result.returncode == 0, result.stderr
+    assert "not migrated yet (082)" in result.stdout
 
 
 def test_the_erasure_check_skips_the_abandoned_count_before_migration_069(

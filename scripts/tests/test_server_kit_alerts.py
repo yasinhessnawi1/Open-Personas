@@ -812,4 +812,5 @@ def test_an_erasure_check_failure_line_carries_the_error_priority(
         assert errors == [
             "<3>erasurecheck: could not count stalled erasures",
             "<3>erasurecheck: could not count abandoned persona creates",
+            "<3>erasurecheck: could not count withdrawals from a purchase",
         ], stderr

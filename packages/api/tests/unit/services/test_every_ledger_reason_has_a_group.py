@@ -23,6 +23,7 @@ _WRITERS = frozenset(
         "grant_payg_lot_idempotent",
         "refund",
         "reset_allowance_idempotent",
+        "take_back",
     }
 )
 _UNREADABLE = "?"
