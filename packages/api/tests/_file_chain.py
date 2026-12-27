@@ -27,6 +27,7 @@ from persona.files.operations import FileEdit
 from persona.files.paths import PROTECTED_PATH_SENTENCE
 from persona.schema.tools import ToolCall
 from persona_api.services.artifact_storage import artifact_key
+from persona_api.services.document_service import staged_documents_folder
 from persona_api.services.file_registry import FileRegistrar, content_hash, version_path
 from persona_api.services.file_version_store import PostgresFileVersionStore
 from pydantic import TypeAdapter
@@ -615,7 +616,7 @@ def check_a_by_name_and_a_staged_ref_record_no_version_at_their_path(chain: Chai
     )
 
     staged, by_name = _content(seen, "file_inspect")
-    assert staged.startswith("Refused (staged_copy)"), staged
+    assert json.loads(staged)["file"]["name"] == "contract.txt"  # the document itself
     assert json.loads(by_name)["file"]["origin"] == "uploaded"
     recorded = chain.all_versions()
     assert len(recorded) == before + 1  # the by-name file's version 1, nothing staged
@@ -635,6 +636,35 @@ def check_a_by_name_and_a_staged_ref_record_no_version_at_their_path(chain: Chai
     v1, v2 = chain.versions(file_id)
     assert chain.bytes_at(v1.workspace_path) == b"by name\n"
     assert chain.bytes_at(v2.workspace_path) == b"by name\nedited\n"
+
+
+# ----- The path the prompt gives for an attached document -----------------------------------
+
+
+def check_the_path_in_the_prompt_edits_the_document(chain: Chain) -> None:
+    """The prompt names ``<files_folder>/<filename>``, which is a copy staged for the tools.
+    A persona that follows it reads and changes the document, under the document's rules."""
+    chain.upload("terms.txt", b"terms v1\n", "text/plain")
+    path = f"{staged_documents_folder(chain.conv)}/terms.txt"
+    change = {
+        "file": path,
+        "base_version": 1,
+        "operations": [{"op": "append_text", "text": "persona\n"}],
+    }
+
+    seen = chain.turn([("file_inspect", {"file": path}), ("file_edit", change)])
+
+    file = json.loads(_one(seen, "file_inspect"))["file"]
+    assert (file["name"], file["origin"]) == ("terms.txt", "uploaded")
+    assert _one(seen, "file_edit").startswith("Refused (consent_required)")
+
+    chain.grant()
+    granted = chain.turn([("file_edit", change)])
+
+    assert _one(granted, "file_edit").startswith("Saved terms.txt as version 2.")
+    v1, v2 = chain.versions(file["file_id"])
+    assert chain.bytes_at(v1.workspace_path) == b"terms v1\n"
+    assert chain.bytes_at(v2.workspace_path) == b"terms v1\npersona\n"
 
 
 # ----- Review B (B-H3): a mangled delete leaves the persona's version -----------------------

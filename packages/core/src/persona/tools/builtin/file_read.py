@@ -69,7 +69,7 @@ def _answer_for_other_kinds(path: str, suffix: str) -> ToolResult | None:
         tool_name="file_read",
         content=(
             f"Nothing was read: {path} is {kind}, and file_read can only read plain text, "
-            "so do not guess what is in it."
+            "so do not guess what is in it. If you have file_inspect, read it with that."
         ),
         is_error=True,
     )

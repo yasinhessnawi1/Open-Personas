@@ -79,7 +79,7 @@ class TestFileReadHappyPath:
         assert result.is_error is True
         assert result.content == (
             f"Nothing was read: {name} is {kind}, and file_read can only read plain text, "
-            "so do not guess what is in it."
+            "so do not guess what is in it. If you have file_inspect, read it with that."
         )
 
     @pytest.mark.asyncio

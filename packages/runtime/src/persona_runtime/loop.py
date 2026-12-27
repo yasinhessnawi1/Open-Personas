@@ -833,7 +833,7 @@ class ConversationLoop:
         self._scanned_skills = scanned_skills
         self._skills_by_name = {s.name: s for s in scanned_skills}
         self._history = history_manager
-        self._builder = prompt_builder
+        self._builder = prompt_builder.for_tools(toolbox.names())
         self._router = router
         self._tiers = tier_registry
         self._turn_log_writer = turn_log_writer

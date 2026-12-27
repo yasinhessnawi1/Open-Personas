@@ -35,6 +35,7 @@ from _file_chain import (
     check_a_user_rollback_is_the_personas_next_read,
     check_both_doors_refuse_an_upload_in_lockstep,
     check_the_chain,
+    check_the_path_in_the_prompt_edits_the_document,
 )
 from fastapi.testclient import TestClient
 from test_file_edit_service import _app, _World
@@ -98,6 +99,10 @@ def test_both_doors_refuse_an_upload_in_lockstep(chain: Chain) -> None:
 
 def test_a_by_name_and_a_staged_ref_record_no_version_at_their_path(chain: Chain) -> None:
     check_a_by_name_and_a_staged_ref_record_no_version_at_their_path(chain)
+
+
+def test_the_path_in_the_prompt_edits_the_document(chain: Chain) -> None:
+    check_the_path_in_the_prompt_edits_the_document(chain)
 
 
 def test_a_mangled_delete_leaves_the_bytes(chain: Chain) -> None:

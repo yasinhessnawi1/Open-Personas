@@ -27,9 +27,10 @@ from __future__ import annotations
 
 import hashlib
 import unicodedata
+from copy import copy
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from persona.backends.prompt_cache import PromptCacheHints, read_cache_hints
 from persona.language_capability import (
@@ -144,7 +145,21 @@ _FILE_WORKSPACE_CONVENTIONS = (
     'code_execution, save it under intermediate/ (e.g. file_write("intermediate/'
     'data.csv", ...)) — files there are loaded into the code_execution sandbox '
     "automatically. Never claim you cannot access a file you created or that was "
-    "uploaded; read it with file_read first."
+    "uploaded; read it with {reader} first."
+)
+
+# Spec FV0: which of the ways to a file reads it, and which changes the file itself. Said only
+# when the model has the tools. Without it a model edits a copy in the sandbox and says the file
+# is changed.
+_FILE_INSPECT_CONVENTIONS = (
+    "file_read reads plain text only. Read a PDF, Word, Excel or PowerPoint file with file_inspect."
+)
+_FILE_EDIT_CONVENTIONS = (
+    "To change a file that already exists, yours or an uploaded one, call file_inspect on it and "
+    "then file_edit: that changes the file itself and keeps the earlier version. code_execution "
+    "only has a copy, as the file was when this turn began: what it changes there does not reach "
+    "the file. For a change file_edit cannot make, such as adding a chart, use code_execution and "
+    "say that you made a new file. Say that a file is changed only after file_edit has said so."
 )
 
 # MCP self-extension gap-detection block (Spec N4, N4-D-4). Capability-gated —
@@ -662,6 +677,24 @@ def _without_oldest(
 class PromptBuilder:
     """Assembles the system prompt + history + user message (spec §5)."""
 
+    #: The tools the model is offered with these prompts (:meth:`for_tools`).
+    _tools: frozenset[str] = frozenset()
+
+    def for_tools(self, names: Iterable[str]) -> Self:
+        """This builder for a model that is offered the tools ``names``.
+
+        ``file_inspect`` and ``file_edit`` do not follow the persona's own list, so the prompt
+        speaks of them only when they are among ``names``.
+        """
+        mine = copy(self)
+        mine._tools = frozenset(names)
+        return mine
+
+    @property
+    def _reader(self) -> str:
+        """``file_read`` reads plain text only, ``file_inspect`` every kind that can be edited."""
+        return "file_inspect" if "file_inspect" in self._tools else "file_read"
+
     def build(
         self,
         persona: Persona,
@@ -1115,17 +1148,18 @@ class PromptBuilder:
             ["You must NOT:", *(f"{i}. {c}" for i, c in enumerate(constraints, start=1))]
         )
 
-    @staticmethod
-    def _convention_sections(persona: Persona) -> list[str | None]:
+    def _convention_sections(self, persona: Persona) -> list[str | None]:
         """How to use files and tools, by the persona's allow-list, and how to write."""
         tools = set(persona.tools)
         return [
             # The persistent working dir + the file_write/code_execution bridge
             # (intermediate/), so the model uses files correctly even in a task with NO
             # attached documents.
-            _FILE_WORKSPACE_CONVENTIONS
+            _FILE_WORKSPACE_CONVENTIONS.format(reader=self._reader)
             if {"file_read", "file_write", "code_execution"} & tools
             else None,
+            _FILE_INSPECT_CONVENTIONS if "file_inspect" in self._tools else None,
+            _FILE_EDIT_CONVENTIONS if {"file_inspect", "file_edit"} <= self._tools else None,
             # D-19-X-prompt-builder-produced-files-verification.
             _PRODUCED_FILES_VERIFICATION if "code_execution" in tools else None,
             # MCP self-extension gap-detection (N4-D-4): in-role gaps only, propose-not-act.
@@ -1313,8 +1347,7 @@ class PromptBuilder:
             ],
         )
 
-    @staticmethod
-    def _render_attached_documents_synopsis(document_context: DocumentContext) -> str:
+    def _render_attached_documents_synopsis(self, document_context: DocumentContext) -> str:
         """Render the "what's in scope" synopsis — Dominant Concern #2 defence.
 
         Per D-14-X-synopsis-source: auto-generated from filename + format +
@@ -1361,7 +1394,7 @@ class PromptBuilder:
             synopsis
             + "\nThe original uploaded files are on disk at "
             + f"{folder}/<filename> (relative to your working directory). To read "
-            + f'a document\'s actual contents, use file_read("{folder}/<filename>") '
+            + f'a document\'s actual contents, use {self._reader}("{folder}/<filename>") '
             + f'or, inside code_execution, open("{folder}/<filename>"); list '
             + f'os.listdir("{folder}") to see them. Do NOT say you cannot access '
             + "an attached file."
