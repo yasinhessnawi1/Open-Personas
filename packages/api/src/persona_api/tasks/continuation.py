@@ -168,7 +168,7 @@ class TaskContinuation:
                 self._signal(owner_id, task.id, TaskState.COMPLETED.value)  # terminal — A11 ping
             return
         if outcome.disposition == LegDisposition.WAITING_APPROVAL:
-            # A3 gate: the leg recorded a durable proposal and ended (no append). Park the task
+            # A3 gate: the leg recorded a durable proposal and ended. Park the task
             # waiting(on_user) at zero cost — the user resolves it in the Approvals inbox or by
             # replying in chat (both wired via ApprovalResolutionService). The proactive C0
             # "may I do
@@ -176,11 +176,11 @@ class TaskContinuation:
             # goes through ``announce_parked_proposal`` (the PENDING guard lives there). This
             # comment claimed the opposite until 2026-09-15, long after the hook landed, and a
             # note saying a thing is missing is how a second copy of it gets written.
-            # R9-163: record WHAT it waits for before parking. The gated leg wrote no
-            # checkpoint of its own (it executed nothing), so without this the task page,
-            # the persona's own grounded answer and the next leg's continuity window all
-            # showed a task that waits for an unnamed something.
-            self._record_obstacle(owner_id, task, outcome.blocked_on, now=now)
+            # R9-163: WHAT it waits for is on the head before the park, for the task page, the
+            # persona's own grounded answer and the next leg. The gated leg's own checkpoint
+            # says it (R9-419); only when that one is not in the notes is it written here.
+            if outcome.checkpoint is None:
+                self._record_obstacle(owner_id, task, outcome.blocked_on, now=now)
             self.wait_on_user(owner_id, task.id, now=now)
             _log.info(
                 "task waiting(on_user) — approval",
@@ -509,7 +509,8 @@ class TaskContinuation:
         a task that got moving again stops being described as stuck without anyone
         remembering to erase anything.
 
-        Used by two parks, the APPROVAL gate and :meth:`park_at_bound`; see
+        Used by :meth:`park_at_bound`, and by the APPROVAL gate when the gated leg's own
+        checkpoint, which names the obstacle itself (R9-419), was refused; see
         :meth:`react_to_dead_leg` for why the stuck park does not call it: advancing the head
         there breaks the revival sweep's correlation between a task and the job that died on
         it. Both callers are safe because no dead job exists at that head (the job doing the

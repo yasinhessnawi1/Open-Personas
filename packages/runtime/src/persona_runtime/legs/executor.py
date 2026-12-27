@@ -42,8 +42,9 @@ from persona.tasks import (
     reconstruct_context,
 )
 
-from persona_runtime.agentic.run import CancelToken, RunStatus
+from persona_runtime.agentic.run import CancelToken, Run, RunGatedError, RunStatus
 from persona_runtime.agentic.step import StepType
+from persona_runtime.legs.gated import gated_checkpoint
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
         EventFire,
         EventTrigger,
         RecentLegSummary,
+        ResumeTrigger,
         Revived,
         ScheduledFire,
         Task,
@@ -62,7 +64,7 @@ if TYPE_CHECKING:
     )
 
     from persona_runtime.agentic.events import RunEvent
-    from persona_runtime.agentic.run import Run, StepUsage
+    from persona_runtime.agentic.run import StepUsage
 
 _log = get_logger("legs.executor")
 
@@ -82,12 +84,13 @@ class LegDisposition(StrEnum):
 
     ``CONTINUE`` — the leg hit its box / max-steps / was drain-cancelled: another leg
     resumes from the checkpoint. ``COMPLETED`` — the leg reached ``[FINAL]``. ``FAILED`` —
-    the run errored. ``WAITING_APPROVAL`` — a gated action was proposed (A3): the leg ended
-    with **no checkpoint, no execution**; the task parks ``waiting(on_user)`` until the user
-    decides (A3-D-X-gate-mechanism). ``WAITING_USER`` — the model asked the user a question
-    (Spec W1, D-W1-34): unlike the approval park the leg DID work, so its checkpoint is
-    appended with the question in ``open_questions``, and the task parks ``waiting(on_user)``
-    until the reply route resumes it with the answer in the next leg's trigger.
+    the run errored. ``WAITING_APPROVAL``: a gated action was proposed (A3). The action has
+    not run; what the leg did before it is appended with its spend and names what the task
+    waits for (R9-419), and the task parks ``waiting(on_user)`` until the user decides
+    (A3-D-X-gate-mechanism). ``WAITING_USER``: the model asked the user a question
+    (Spec W1, D-W1-34): the leg's checkpoint is appended with the question in
+    ``open_questions``, and the task parks ``waiting(on_user)`` until the reply route resumes
+    it with the answer in the next leg's trigger.
     """
 
     CONTINUE = "continue"
@@ -103,18 +106,21 @@ class LegOutcome:
 
     Attributes:
         task: The post-append task (head advanced + ledger accrued), or the durable task
-            on a re-delivery no-op / a gate (unadvanced).
-        checkpoint: The checkpoint written this leg — ``None`` on a ``WAITING_APPROVAL`` gate
-            (the leg ended before producing one).
+            on a re-delivery no-op.
+        checkpoint: The checkpoint written this leg. ``None`` only on a ``WAITING_APPROVAL``
+            gate whose record is not in the store, because the store refused it or another
+            write took its place: nothing of the leg was committed then, so it is not charged
+            either, and the task still parks on the proposal.
         run: The agentic run (status, steps, output) — the durable run record T7 links;
-            ``None`` on a ``WAITING_APPROVAL`` gate (the run raised before returning).
+            ``None`` on a ``WAITING_APPROVAL`` gate (the run raised before returning; its
+            finished steps are in the checkpoint and in the run record's own snapshots).
         disposition: What the outcome implies (continue / completed / failed / waiting_approval).
         box_limit: Which box bound tripped (``None`` if the run ended on its own).
         spend: The per-kind spend metered for this leg (accrued into the ledger), in ledger
             micros, the injected meter's unit, which is the CURRENCY unit the contract's
             ``total_budget_micros`` cap is written in (:func:`persona.tasks.micros_from_cents`
-            is the one conversion into it). Empty on a gate: the partial pre-gate model
-            spend is not ledgered (no ``Run`` to meter; the proposal is the value).
+            is the one conversion into it). A gate's spend is what the leg cost up to the
+            stop, accrued like any other leg's (R9-419).
         resume_at: A timed-wait directive — when set, the task should go
             ``waiting(until_time)`` and the continuation is scheduled for this instant (a
             "re-check in 4h" leg). ``None`` → an immediate continuation. Read off the
@@ -125,8 +131,8 @@ class LegOutcome:
             ``WAITING_APPROVAL`` gate (the durable referent the approval flow resumes against);
             ``None`` otherwise.
         blocked_on: The obstacle this leg ran into, in one human sentence, when there IS one
-            (R9-163). The executor only ever LEARNS it — recording it durably is the park's
-            job, because the leg that gated wrote no checkpoint of its own. ``None`` on every
+            (R9-163). It is on the gated leg's own checkpoint too, which is what every
+            surface reads. ``None`` on every
             ordinary outcome, and on a leg that merely ended on a question: a question is
             answered by the person reading it, not an obstacle in the world.
         stop_reason: Why a CANCELLED run was stopped early, as the cancel token was tripped
@@ -199,6 +205,17 @@ class CheckpointSink(Protocol):
         spend: Mapping[SpendKind, int],
         now: datetime,
     ) -> Task: ...
+
+    def append_applied(
+        self,
+        task: Task,
+        checkpoint: TaskCheckpoint,
+        *,
+        spend: Mapping[SpendKind, int],
+        now: datetime,
+    ) -> tuple[Task, bool]:
+        """:meth:`append`, and whether the checkpoint was written."""
+        ...
 
 
 class BasicCheckpointWriter:
@@ -431,19 +448,18 @@ class LegExecutor:
                 )
         except GatedActionProposedError as exc:
             # A3 gate (A3-D-X-gate-mechanism): the PolicyGatedToolbox recorded the proposal
-            # durably BEFORE raising, then the exception propagated through the unmodified loop
-            # to here. The leg made no checkpoint progress and executed nothing — park the task
-            # waiting(on_user) against the recorded proposal (the continuation drives the C0
-            # ask, T8). No append, no spend ledgered (no Run to meter).
-            return LegOutcome(
+            # durably BEFORE raising, then the exception propagated through the loop to here.
+            # The gated action did not run. What the leg did before it is kept and its spend
+            # accrued (R9-419); the continuation then parks the task on the proposal.
+            return self._stop_for_approval(
+                exc,
                 task=task,
-                checkpoint=None,
-                run=None,
-                disposition=LegDisposition.WAITING_APPROVAL,
+                prior=prior_checkpoint,
+                trigger=trigger,
+                task_str=task_str,
+                seq=effective_seq,
                 box_limit=watcher.box_limit,
-                spend={},
-                proposal_id=exc.context.get("proposal_id"),
-                blocked_on=_gate_obstacle(exc),
+                now=now,
             )
 
         # R9-220: the leg kind is what the leg cap counts; obstacle, approval and reply
@@ -489,6 +505,72 @@ class LegExecutor:
             stop_reason=token.reason if run.status is RunStatus.CANCELLED else None,
         )
 
+    def _stop_for_approval(
+        self,
+        gate: GatedActionProposedError,
+        *,
+        task: Task,
+        prior: TaskCheckpoint | None,
+        trigger: ResumeTrigger,
+        task_str: str,
+        seq: int,
+        box_limit: LegBoxLimit | None,
+        now: datetime,
+    ) -> LegOutcome:
+        """Append what the leg did before the gate, with its spend, at the leg's own place.
+
+        The append is the store's compare-and-set, so a re-delivered leg accrues nothing
+        twice. The proposal is recorded already and must reach the person whatever happens
+        here: a price that cannot be read leaves the spend out, and when the store refuses the
+        full notes, the notes as they were are tried with the obstacle and the spend. When it
+        refuses those too, or another write took this place while the leg ran, the leg still
+        ends ``WAITING_APPROVAL``, with no checkpoint and so nothing committed.
+        """
+        run = gate.run if isinstance(gate, RunGatedError) else _unreported_run(task, task_str, now)
+        spend: dict[SpendKind, int] = {}
+        try:
+            spend = dict(self._meter(run))
+        except Exception as exc:  # noqa: BLE001 - the recorded proposal must still be asked
+            _log.warning(
+                "the spend of a step that waits for approval could not be read ({error})",
+                task_id=task.id,
+                error=type(exc).__name__,
+            )
+        blocked_on = _gate_obstacle(gate)
+        updated, written = task, None
+        for work in (run, None):
+            try:
+                checkpoint = gated_checkpoint(
+                    task=task,
+                    prior=prior,
+                    run=work,
+                    trigger=trigger,
+                    blocked_on=blocked_on,
+                    seq=seq,
+                    now=now,
+                )
+                updated, applied = self._sink.append_applied(task, checkpoint, spend=spend, now=now)
+            except Exception as exc:  # noqa: BLE001 - the recorded proposal must still be asked
+                _log.warning(
+                    "a step that waits for approval could not be saved ({error})",
+                    task_id=task.id,
+                    with_its_work=work is not None,
+                    error=type(exc).__name__,
+                )
+                continue
+            written = checkpoint if applied else None
+            break
+        return LegOutcome(
+            task=updated,
+            checkpoint=written,
+            run=None,
+            disposition=LegDisposition.WAITING_APPROVAL,
+            box_limit=box_limit,
+            spend=spend,
+            proposal_id=gate.context.get("proposal_id"),
+            blocked_on=blocked_on,
+        )
+
     @staticmethod
     def _render(
         task: Task,
@@ -525,6 +607,17 @@ class LegExecutor:
             sources_known=len(prior.sources_seen) if prior is not None else 0,
         )
         return "\n\n".join(block.content for block in blocks)
+
+
+def _unreported_run(task: Task, task_str: str, now: datetime) -> Run:
+    """The run behind a gate whose runner did not say what it finished: no steps known."""
+    return Run(
+        persona_id=task.persona_id,
+        task=task_str,
+        status=RunStatus.CANCELLED,
+        started_at=now,
+        finished_at=now,
+    )
 
 
 def _gate_obstacle(exc: GatedActionProposedError) -> str:

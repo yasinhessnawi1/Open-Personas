@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["REDACTED", "redact_args"]
+__all__ = ["REDACTED", "redact_args", "redact_structure"]
 
 #: The placeholder substituted for a value whose key matched the denylist.
 REDACTED = "‹redacted›"  # ‹redacted›
@@ -62,7 +62,7 @@ def _is_sensitive_key(key: str) -> bool:
     return any(sub in lowered for sub in _DENY_SUBSTRINGS)
 
 
-def _redact_structure(value: Any) -> Any:  # noqa: ANN401 — args are JSON-shaped, arbitrary
+def redact_structure(value: Any) -> Any:  # noqa: ANN401 - args are JSON-shaped, arbitrary
     """Recursively replace values under sensitive keys, preserving structure.
 
     Catches a secret nested inside a structured arg (e.g.
@@ -70,17 +70,17 @@ def _redact_structure(value: Any) -> Any:  # noqa: ANN401 — args are JSON-shap
     """
     if isinstance(value, dict):
         return {
-            k: (REDACTED if _is_sensitive_key(str(k)) else _redact_structure(v))
+            k: (REDACTED if _is_sensitive_key(str(k)) else redact_structure(v))
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_redact_structure(v) for v in value]
+        return [redact_structure(v) for v in value]
     return value
 
 
 def _summarise_value(value: Any) -> str:  # noqa: ANN401 — args are JSON-shaped, arbitrary
     """Render a (nested-redacted) value to a bounded, JSON-safe string."""
-    redacted = _redact_structure(value)
+    redacted = redact_structure(value)
     if isinstance(redacted, str):
         text = redacted
     else:

@@ -233,9 +233,9 @@ class GatedActionProposedError(PersonaError):
 
     The control-flow signal that ends a leg into ``waiting(on_user)`` (A3-D-X-gate-mechanism):
     the wrapper records the :class:`persona.approvals.ActionProposal` durably, then raises
-    this so it propagates through the **unmodified** agentic loop (whose ``_dispatch`` catches
-    only :class:`ToolNotAllowedError` / :class:`ToolExecutionError`) to the A2 leg executor,
-    which catches it and maps it to a ``WAITING_APPROVAL`` disposition. Carries
+    this so it propagates through the agentic loop (which adds the steps that were finished and
+    raises it again as a subclass, R9-419) to the A2 leg executor, which catches it and maps it to
+    a ``WAITING_APPROVAL`` disposition. Carries
     ``context["proposal_id"]`` so the executor / continuation can drive the approval flow.
 
     Lives in the central error module (not ``persona.tools`` or ``persona.approvals``) so the

@@ -324,7 +324,7 @@ def _blocked_reason(engine: Engine, task_id: str = "t1") -> str | None:
 
 
 def _gate_outcome(task: Task, blocked_on: str) -> LegOutcome:
-    """What the executor hands back when a leg hits the A3 approval gate: no checkpoint."""
+    """A leg at the A3 approval gate whose own record the store refused: no checkpoint."""
     return LegOutcome(
         task=task,
         checkpoint=None,
@@ -443,7 +443,7 @@ def test_an_ordinary_leg_clears_the_obstacle(migrated_engine: Engine, app_engine
 def test_an_approval_park_names_what_it_waits_for(
     migrated_engine: Engine, app_engine: Engine
 ) -> None:
-    """A gated leg wrote no checkpoint at all, so the task waited for an unnamed something."""
+    """Also when the gated leg's own checkpoint, which names it (R9-419), was refused."""
     task = _seed_active_task(migrated_engine)
     tasks = TaskStore(app_engine)
     cont = TaskContinuation(

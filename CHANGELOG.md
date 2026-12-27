@@ -184,6 +184,9 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **A task that stops to ask for your approval keeps the work it did before the question
+  (R9-419).** The next step starts from what was already searched, read and written. That work is
+  charged once at its real cost and counts toward the task's budget, whether you approve or deny.
 - **The MCP server speaks the 2026-07-28 protocol, and the earlier ones, at the same address.**
   `persona-core` and `persona-api` use version 2 of the `mcp` library, so `persona-core` now
   needs `mcp>=2.4` and `httpx2`. Personas reach tool servers as before, except that a redirect

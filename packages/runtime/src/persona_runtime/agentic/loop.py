@@ -78,7 +78,14 @@ from persona_runtime.agentic.context_window import (
 )
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.agentic.pruner import PROTECTED_STEPS, ToolResultPruner
-from persona_runtime.agentic.run import CancelToken, Run, RunStatus, StepUsage, UsageCall
+from persona_runtime.agentic.run import (
+    CancelToken,
+    Run,
+    RunGatedError,
+    RunStatus,
+    StepUsage,
+    UsageCall,
+)
 from persona_runtime.agentic.step import (
     CallSkippedNote,
     ContextPrunedNote,
@@ -387,8 +394,9 @@ class AgenticLoop:
         ``error``, its class on ``error_class``, an ``error`` event on the stream,
         and a closing ``StepType.ERROR`` step whose text is that same failure. The
         paths that reach it are enumerated at the handler below. The A3 approval
-        gate's ``GatedActionProposedError`` propagates unchanged: it means the leg
-        is waiting for a person, not that the run broke.
+        gate's ``GatedActionProposedError`` still ends the run as an exception: it
+        means the leg is waiting for a person, not that the run broke. It leaves as
+        a :class:`RunGatedError`, which adds the steps that were finished (R9-419).
 
         Args:
 
@@ -561,6 +569,7 @@ class AgenticLoop:
                         latency_ms,
                         last_bad_tool,
                         on_event,
+                        steps=steps,
                         on_step_usage=on_step_usage,
                     )
                     steps.append(step)
@@ -684,12 +693,22 @@ class AgenticLoop:
                 status = RunStatus.MAX_STEPS_REACHED
                 output = await self._end_on_summary(context, steps, on_step_usage)
                 await self._emit(on_event, RunEvent.max_steps(len(steps), output))
-        except GatedActionProposedError:
+        except GatedActionProposedError as gate:
             # The A3 approval gate is a control signal, not a failure. The proposal is
-            # already recorded durably and the leg parks the task on it, so this one
-            # travels untouched, exactly as it did before this file learned to record
-            # failures at all.
-            raise
+            # already recorded durably and the leg parks the task on it, so it is raised
+            # again, not recorded as an error. What the run finished goes with it (R9-419):
+            # the leg keeps that work for the step after the answer.
+            raise RunGatedError(
+                gate,
+                Run(
+                    persona_id=persona_id,
+                    task=task,
+                    status=RunStatus.CANCELLED,
+                    steps=steps,
+                    started_at=started_at,
+                    finished_at=datetime.now(UTC),
+                ),
+            ) from gate
         except Exception as exc:  # noqa: BLE001, every terminal outcome is a status (D-06-2)
             # An unrecoverable failure is a terminal outcome like any other, so it ends
             # the same way: a status, a described run, and a step that says WHERE it
@@ -773,6 +792,7 @@ class AgenticLoop:
         last_bad_tool: str | None,
         on_event: Callable[[RunEvent], Awaitable[None]] | None,
         *,
+        steps: list[Step],
         on_step_usage: Callable[[StepUsage], Awaitable[None]] | None = None,
     ) -> tuple[Step, str | None, list[ConversationMessage]]:
         """Dispatch every tool call this step requested; feed results back (§5.1/§5.2).
@@ -785,6 +805,9 @@ class AgenticLoop:
         R9-317: a tool that calls a model (``text_summarize``) records the call in the
         side-call scope around its dispatch, and each recorded call is reported to the
         run's meter as a ``tool`` usage of this step.
+
+        R9-419: when a call stops for an approval, the calls of this step that had answered
+        are added to ``steps`` (the run's working list) before the signal goes on.
         """
         await self._emit(
             on_event,
@@ -811,6 +834,19 @@ class AgenticLoop:
             try:
                 with side_call_scope() as side_calls:
                     result, note = await self._dispatch(call, step_num=step_num, on_event=on_event)
+            except GatedActionProposedError:
+                steps.append(
+                    Step(
+                        type=StepType.TOOL_CALL,
+                        tool_calls=list(response.tool_calls[: len(results)]),
+                        results=results,
+                        notes=notes,
+                        tier_used=tier,
+                        tokens=tokens,
+                        latency_ms=latency_ms,
+                    )
+                )
+                raise
             finally:
                 for priced in side_calls.rounds:
                     await _report(on_step_usage, _tool_usage(step_num, priced))

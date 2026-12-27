@@ -1207,6 +1207,8 @@ def _register_task_leg_tenant(
             tasks=task_store,
             checkpoints=CheckpointStore(rls_engine, token_budget=checkpoint_token_budget),
         ).tell,
+        # R9-419: a step that died after it saved its question only asks it.
+        open_approval=ApprovalStore(rls_engine).get_pending_for_task,
         # Spec M3 (T4b): OWNER-billed, CAS-ridden idempotent leg billing. The
         # ``cost_source`` is the shared pricing chain (full catalog coverage);
         # ``rls_engine`` is the same owner-scoped engine the stores use (the A0

@@ -108,6 +108,16 @@ class _Sink:
     def get_latest(self, owner_id: str, task_id: str) -> TaskCheckpoint | None:
         return None
 
+    def append_applied(
+        self,
+        task: Task,
+        checkpoint: TaskCheckpoint,
+        *,
+        spend: Mapping[SpendKind, int] | None = None,
+        now: datetime,
+    ) -> tuple[Task, bool]:
+        return self.append(task, checkpoint, spend=spend, now=now), True
+
     def append(
         self,
         task: Task,

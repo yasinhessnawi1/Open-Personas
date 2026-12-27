@@ -101,6 +101,7 @@ from persona_api.tasks.start import PAUSE_RECHECK, StepStart
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from persona.approvals import ActionProposal
     from persona.billing.basis import CostBasis
     from persona.jobs import JobContext, JobRegistry
     from persona.tasks import StuckReport, Task, TaskCheckpoint
@@ -170,7 +171,8 @@ MAX_RECENT_LEG_SUMMARIES = 5
 #: leg instead (``persona_api.tasks.hold``: the decision is carried out and the task moves
 #: to ACTIVE under its pause, where Resume carries it on), so an approval park would no
 #: longer strand here. Keeping it held is unchanged behaviour; moving it into this set is a
-#: separate decision (a held gated leg re-runs on Resume and re-proposes).
+#: separate decision. The held leg's work is saved and charged (R9-419), so Resume starts a
+#: new leg from there, which asks for the action again.
 _SETTLED_UNDER_A_PAUSE: Final = frozenset({LegDisposition.COMPLETED, LegDisposition.WAITING_USER})
 
 
@@ -561,10 +563,10 @@ class _LegRunRecord:
 
         Only the A3 approval gate reaches here: ``GatedActionProposedError`` propagates
         out of the loop, so there is no run to read a status from. ``cancelled`` is the
-        honest member of the ``runs_status_check`` vocabulary — the run stopped early and
-        executed nothing — with the gate's reason in ``error``. (``awaiting_user`` is NOT
-        used: the restart sweep reaps it as an orphan on the premise that an in-process
-        response queue is waiting, and for a gated leg none is.)
+        honest member of the ``runs_status_check`` vocabulary (the run stopped early and
+        the gated action did not run), with the gate's reason in ``error``.
+        (``awaiting_user`` is NOT used: the restart sweep reaps it as an orphan on the
+        premise that an in-process response queue is waiting, and for a gated leg none is.)
         """
         run_record.persist_terminal(
             self._engine,
@@ -721,6 +723,7 @@ class TaskLegHandler:
         milestones: MilestoneRecorder | None = None,
         drain: LegDrainSignal | None = None,
         tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
+        open_approval: Callable[[str, str], ActionProposal | None] | None = None,
         event_channel: UserEventChannel | None = None,
         held_until: HeldUntil | None = None,
     ) -> None:
@@ -761,6 +764,9 @@ class TaskLegHandler:
         # recorded into the task's notes and says whether it wrote any. ``None`` (a plain A2
         # worker, which has no approvals) asks nothing.
         self._tell_unrecorded_approvals = tell_unrecorded_approvals
+        # R9-419: given (owner_id, task_id), the proposal the task has open. ``None`` (a plain
+        # A2 worker, which has no approvals) means that no step ends on one.
+        self._open_approval = open_approval
         # Spec A4 (T10): the digest hook — publishes a granularity-gated update after the leg's
         # continuation applies. Optional + best-effort; a plain A2 worker wires none.
         self._on_milestone = on_milestone
@@ -838,10 +844,11 @@ class TaskLegHandler:
     ) -> None:
         """Owner-bill a committed leg's real cost, CAS-ridden idempotent (Spec M3, T4b, D-M3-R5).
 
-        Called ONLY when the leg's checkpoint CAS-append committed (disposition
-        CONTINUE / COMPLETED). The deduct is keyed ``billing_key = {task_id}:leg:{seq}``
-        — the SAME identity as the checkpoint — so a re-delivered leg (which re-runs
-        the model, re-accumulates the same cost, and CAS-no-ops the checkpoint) hits
+        Called ONLY when the leg's checkpoint CAS-append committed (:func:`_committed`),
+        which includes a leg that stopped for an approval. The deduct is keyed
+        ``billing_key = {task_id}:leg:{seq}``, the SAME identity as the checkpoint, so a
+        re-delivered leg (which re-runs the model, re-accumulates the same cost, and
+        CAS-no-ops the checkpoint) hits
         the ``ON CONFLICT (billing_key) DO NOTHING`` gate and does NOT double-charge.
         Uses ``capture_up_to_idempotent`` (floored) — a completed leg captures what
         the owner can afford rather than hard-failing already-done work. Fail-soft:
@@ -861,20 +868,20 @@ class TaskLegHandler:
         """
         if self._credits_policy is None or self._rls_engine is None:
             return
-        cost_cents, basis = cost.result()
-        sandbox_cents = cost.sandbox_cents()
-        if basis is None and sandbox_cents <= 0.0:
-            return  # nothing metered this leg (no model call, no sandbox), nothing to bill
-        charge = credits_charged(
-            provider_cents=cost_cents,
-            infra_flat_cents=sandbox_cents,
-            markup=self._billing_config.credit_markup,
-            floor=self._agentic_floor,
-        )
-        # A leg that only ran code has no model basis; the charge is real infra either way,
-        # so record it as such rather than returning early and billing nothing at all.
-        effective_basis = basis or "infra_flat"
         try:
+            cost_cents, basis = cost.result()
+            sandbox_cents = cost.sandbox_cents()
+            if basis is None and sandbox_cents <= 0.0:
+                return  # nothing metered this leg (no model call, no sandbox), nothing to bill
+            charge = credits_charged(
+                provider_cents=cost_cents,
+                infra_flat_cents=sandbox_cents,
+                markup=self._billing_config.credit_markup,
+                floor=self._agentic_floor,
+            )
+            # A leg that only ran code has no model basis; the charge is real infra either way,
+            # so record it as such rather than returning early and billing nothing at all.
+            effective_basis = basis or "infra_flat"
             self._credits_policy.capture_up_to_idempotent(
                 rls_engine=self._rls_engine,
                 user_id=owner,
@@ -954,6 +961,9 @@ class TaskLegHandler:
                     context={"task_id": task.id},
                 )
             _log.info("task leg skipped (paused)", task_id=task.id)
+            return
+        # R9-419: before anything that decides whether work may start, because none does.
+        if await self._ask_what_a_dead_step_left(owner, task, payload, now=now):
             return
         # R9-239 (part 2): a Revived leg is only ever queued for a task that is not waiting
         # (Resume on a paused live task, Raise cap, the stranded sweep). Finding the task
@@ -1171,23 +1181,18 @@ class TaskLegHandler:
             disposition=outcome.disposition.value,
         )
         # Spec M3 (T4b): OWNER-bill the leg's real cost, RIDING the CAS-committed
-        # append. Only the dispositions that appended a checkpoint are billed
-        # (FAILED / WAITING_APPROVAL do not; the CheckpointTooLargeError park returned
-        # above) — so we bill exactly the committed-work dispositions. Keyed
-        # ``{task_id}:leg:{seq}`` (the checkpoint's identity), so a re-delivered leg
-        # is a no-op via ``ON CONFLICT (billing_key) DO NOTHING`` — the deduct NEVER
-        # rides ``context.meter`` (which fires on every at-least-once execution).
-        # Spec W1 (D-W1-34): WAITING_USER belongs here. The approval park bills nothing
-        # because it executed nothing; a leg that stopped on a question ran real steps,
-        # appended their checkpoint, and spent real model credits doing it.
+        # append. Only a leg whose checkpoint was appended is billed (a FAILED one was
+        # not; the CheckpointTooLargeError park returned above), so we bill exactly the
+        # committed work. Keyed ``{task_id}:leg:{seq}`` (the checkpoint's identity), so a
+        # re-delivered leg is a no-op via ``ON CONFLICT (billing_key) DO NOTHING``: the deduct
+        # NEVER rides ``context.meter`` (which fires on every at-least-once execution).
+        # Both parks belong here: a leg that stopped on a question (D-W1-34) or for an
+        # approval (R9-419) ran real steps, appended their checkpoint, and spent real model
+        # credits doing it. An approval is charged here, once, whatever the answer will be.
         # The distillation rides the SAME leg charge (one billing_key, one deduct), not a
         # second row: it is part of what this leg cost, not a surface of its own, so it is
         # summed inside ``_LegCost.result`` rather than added here.
-        if self._billing_enabled() and outcome.disposition in (
-            LegDisposition.CONTINUE,
-            LegDisposition.COMPLETED,
-            LegDisposition.WAITING_USER,
-        ):
+        if self._billing_enabled() and _committed(outcome):
             await self._bill_leg(owner, task, payload.trigger, seq, cost)
         # Spec A2 (T10, D-A2-4): what the persona will REMEMBER of this leg. At the same
         # boundary as the spend accounting and before the continuation, because a FAILED
@@ -1267,14 +1272,8 @@ class TaskLegHandler:
             if (
                 outcome.disposition is LegDisposition.WAITING_APPROVAL
                 and outcome.proposal_id is not None
-                and self._on_approval_parked is not None
             ):
-                try:
-                    await self._on_approval_parked(owner, outcome.proposal_id)
-                except Exception as exc:  # noqa: BLE001 — additive; never fail the parked leg
-                    _log.warning(
-                        "approval announce failed task_id={tid}: {err}", tid=task.id, err=str(exc)
-                    )
+                await self._announce_approval(owner, task.id, outcome.proposal_id)
         # Spec A4 (T10): after the state settles, publish a granularity-gated digest update. The
         # post-leg task carries the settled state; the hook decides milestone/completion + gating.
         # Best-effort — a delivery hiccup must never fail or re-deliver the (already-done) leg.
@@ -1295,6 +1294,51 @@ class TaskLegHandler:
                 _log.warning(
                     "task lifecycle emit failed task_id={tid}: {err}", tid=task.id, err=str(exc)
                 )
+
+    async def _ask_what_a_dead_step_left(
+        self, owner: str, task: Task, payload: TaskLegPayload, *, now: datetime
+    ) -> bool:
+        """Finish a step that saved its work and its question and then died (R9-419).
+
+        The process can die after the step's own ``blocked`` record is in the notes and before
+        the task waits or the person is told. The job is then delivered again. Run again, the
+        model would read its own notes and could finish instead of asking, with the question
+        still open. So the task is set to wait and the person is told, and nothing else: no
+        model call and no charge. The person may be told twice when the process died after
+        telling them; it can never be missed.
+
+        Returns:
+            Whether this job was such a step, and is done now.
+        """
+        if self._open_approval is None or self._continuation is None:
+            return False
+        head = self._checkpoints.get_latest(owner, task.id)
+        seq = 0 if payload.predecessor_seq is None else payload.predecessor_seq + 1
+        # Later than its own place when another write took that one: the question then went in
+        # behind it, and this step has no place left to write to either.
+        if (
+            head is None
+            or head.checkpoint_seq < seq
+            or checkpoint_kind(task.id, head.leg_id) is not CheckpointKind.BLOCKED
+        ):
+            return False
+        proposal = self._open_approval(owner, task.id)
+        if proposal is None:
+            return False
+        if not (task.state is TaskState.WAITING and task.wait_kind is WaitKind.ON_USER):
+            self._continuation.wait_on_user(owner, task.id, now=now)
+        await self._announce_approval(owner, task.id, proposal.proposal_id)
+        _log.info("a step delivered again only asked", task_id=task.id, checkpoint_seq=seq)
+        return True
+
+    async def _announce_approval(self, owner: str, task_id: str, proposal_id: str) -> None:
+        """Voice the question. Best effort: the durable proposal and the inbox are the floor."""
+        if self._on_approval_parked is None:
+            return
+        try:
+            await self._on_approval_parked(owner, proposal_id)
+        except Exception as exc:  # noqa: BLE001 - additive; never fail the parked leg
+            _log.warning("approval announce failed task_id={tid}: {err}", tid=task_id, err=str(exc))
 
     def _lost_without_this_step(
         self, owner: str, task: Task, trigger: ResumeTrigger, *, now: datetime
@@ -1331,8 +1375,8 @@ class TaskLegHandler:
         decided here; it belongs to the wait transition, and
         :meth:`~persona_api.tasks.continuation.TaskContinuation.wait_on_user` emits it.
 
-        A gated leg (``WAITING_APPROVAL``) carries no checkpoint because it executed nothing, so
-        there is nothing to compare and nothing to record; its park writes the waiting note.
+        A gated leg (``WAITING_APPROVAL``) records nothing here either: its park writes the
+        waiting note, and one note per leg is enough.
 
         At-least-once, like the leg's ``runs`` row and its A0 metering: a re-delivered leg
         re-runs and writes a second note, while the checkpoint and the ledger stay exactly-once
@@ -1343,6 +1387,8 @@ class TaskLegHandler:
         it. A leg whose milestone could not be written has still done its job.
         """
         if self._milestones is None or outcome.checkpoint is None:
+            return
+        if outcome.disposition is LegDisposition.WAITING_APPROVAL:
             return
         milestone = milestone_for(
             is_first_leg=is_first_leg,
@@ -1446,9 +1492,10 @@ class TaskLegHandler:
         """Let the leg's work move the contract's acceptance criteria (R9-164).
 
         Only a leg that ran and produced a checkpoint may settle anything, and only if its
-        run did not error: a gated leg executed nothing, and a failed one established
-        nothing. Stated here rather than left to the assessor's own short-circuit, so the
-        rule is visible at the call site that decides whether to pay for a model call.
+        run did not error: a gated leg has not finished its work yet, and a failed one
+        established nothing. Stated here rather than left to the assessor's own
+        short-circuit, so the rule is visible at the call site that decides whether to pay
+        for a model call.
 
         The assessor proposes and the core gate decides; the store applies the survivors
         inside a row lock, against the contract as it stands at the write.
@@ -1548,6 +1595,17 @@ def _an_answer_took_its_place(head: TaskCheckpoint | None, predecessor: int | No
     )
 
 
+def _committed(outcome: LegOutcome) -> bool:
+    """Whether the leg's checkpoint was appended, which is what makes it owed.
+
+    A gated leg has none when the store refused its record or another write took its place in
+    the notes while it ran. Nothing of its work is kept or counted then, so it is not charged;
+    a charge under its key would also make a later leg at that place look like a repeat. An
+    ordinary leg has one either way: its append says nothing when it was delivered again.
+    """
+    return outcome.checkpoint is not None and outcome.disposition is not LegDisposition.FAILED
+
+
 def _run_stop_reason(outcome: LegOutcome) -> run_record.RunStopReason | None:
     """Why the leg's run was stopped early, in the run record's vocabulary (R9-158).
 
@@ -1628,6 +1686,7 @@ def register_task_leg_handler(
     milestones: MilestoneRecorder | None = None,
     drain: LegDrainSignal | None = None,
     tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
+    open_approval: Callable[[str, str], ActionProposal | None] | None = None,
     event_channel: UserEventChannel | None = None,
     held_until: HeldUntil | None = None,
 ) -> None:
@@ -1661,6 +1720,7 @@ def register_task_leg_handler(
                 milestones=milestones,
                 drain=drain,
                 tell_unrecorded_approvals=tell_unrecorded_approvals,
+                open_approval=open_approval,
                 event_channel=event_channel,
                 held_until=held_until,
             ),
