@@ -825,6 +825,53 @@ class TestSynopsisUploadAccessHint:
         assert 'os.listdir("uploads/conv_1")' in text
 
 
+class TestWhichToolReadsAndChangesAFile:
+    """Spec FV0: on the live server a persona edited a copy in the sandbox, or gave up,
+    because the prompt named only ``file_read`` and ``code_execution``."""
+
+    @staticmethod
+    def _text(builder: PromptBuilder, persona: Persona, context: RetrievedContext) -> str:
+        document = _descriptor("q3.xlsx", "xlsx", size_bytes=1024)
+        content = builder.build(
+            persona,
+            context,
+            history=[],
+            skill_index="",
+            user_message="change B1",
+            max_tokens=8000,
+            document_context=DocumentContext(attached_documents=(document,)),
+        )[0].content
+        assert isinstance(content, str)
+        return content
+
+    def test_with_the_file_tools_it_sends_the_model_to_them(
+        self, builder: PromptBuilder, persona: Persona, empty_context: RetrievedContext
+    ) -> None:
+        both = builder.for_tools(["file_inspect", "file_edit", "code_execution"])
+        text = self._text(both, persona, empty_context)
+
+        assert 'use file_inspect("uploads/<filename>")' in text
+        assert "call file_inspect on it and then file_edit" in text
+        assert "file is changed only after file_edit has said so" in text
+
+    def test_a_persona_that_cannot_edit_is_not_told_to(
+        self, builder: PromptBuilder, persona: Persona, empty_context: RetrievedContext
+    ) -> None:
+        text = self._text(builder.for_tools(["file_inspect"]), persona, empty_context)
+
+        assert "Excel or PowerPoint file with file_inspect" in text
+        assert "file_edit" not in text
+
+    def test_without_the_tools_the_prompt_never_names_them(
+        self, builder: PromptBuilder, persona: Persona, empty_context: RetrievedContext
+    ) -> None:
+        builder.for_tools(["file_inspect", "file_edit"])  # a copy: the builder stays as it was
+        text = self._text(builder, persona, empty_context)
+
+        assert 'use file_read("uploads/<filename>")' in text
+        assert "file_inspect" not in text
+
+
 class TestATitleCannotStartALine:
     """Fourth security review finding 6, at the last step: the runtime cleans titles too."""
 

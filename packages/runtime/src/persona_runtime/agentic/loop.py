@@ -327,7 +327,7 @@ class AgenticLoop:
         # + the optional injection audit sink (``None`` ⇒ no-op).
         self._skill_consent: SkillConsentPort = skill_consent or DenyUnvettedConsent()
         self._audit = audit_logger
-        self._builder = prompt_builder
+        self._builder = prompt_builder.for_tools(toolbox.names())
         self._router = router  # reserved for chat-style routing; step-tier is _tier_for_step
         self._tiers = tier_registry
         self._compactor = compactor or StepHistoryCompactor()

@@ -7,7 +7,9 @@ tool dispatch from the request's sandbox context, so a cached toolbox stays scop
 
 - **Resolve** goes through :meth:`FileEditService.open_ref`: a file id, or a workspace ref
   under the shared rule (an uploaded file first, then the conversation's, then the most
-  recent, D-FV0-23 as amended), registering a ref no file names yet.
+  recent, D-FV0-23 as amended), registering a ref no file names yet. The copy of a
+  conversation document that a turn stages for the tools means the document: that path is
+  the one the prompt names.
 - **Reads** (inspect, render) read the named version's bytes and run the kind's engine in
   the worker pool, bounded by the contract. A file with no engine is described, never read.
   Reads are not audited (D-03-21) and need no grant.
@@ -19,7 +21,7 @@ tool dispatch from the request's sandbox context, so a cached toolbox stays scop
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from persona.errors import PersonaNotFoundError
 from persona.files.errors import UnsupportedFileOperationError
@@ -29,9 +31,11 @@ from persona.files.model import FileListing
 from persona.files.ports import FileInspection, FileRendering
 from persona.files.reads import OtherRead
 
+from persona_api.services import document_service
 from persona_api.services.artifact_storage import artifact_key
 from persona_api.services.file_edit_service import FileActor, file_edit_service_for
 from persona_api.services.file_version_store import PostgresFileVersionStore
+from persona_api.workspace_paths import persona_prefix
 
 if TYPE_CHECKING:
     from persona.files.kinds import EditableKind
@@ -90,8 +94,30 @@ class PersonaFileGateway:
         return await self._service.open_ref(
             owner_id=self._owner,
             persona_id=self._persona,
-            ref=ref,
+            ref=await asyncio.to_thread(self._document_of, ref),
             conversation_id=self._conversation,
+        )
+
+    def _document_of(self, ref: str) -> str:
+        """The document's own path when ``ref`` is its staged copy, else ``ref`` unchanged."""
+        parts = ref.split("/")
+        if len(parts) != 3 or parts[0] != "uploads":  # noqa: PLR2004 - uploads/<conversation>/<name>
+            return ref
+        scope: dict[str, Any] = {
+            "file_storage": self._storage,
+            "owner_id": self._owner,
+            "persona_id": self._persona,
+            "conversation_id": parts[1],
+        }
+        doc_ref = document_service.staged_copies(**scope).get(ref)
+        document = doc_ref and document_service.find_document(**scope, doc_ref=doc_ref)
+        if not document:
+            return ref
+        original = document_service.document_original_key(
+            document, owner_id=self._owner, persona_id=self._persona, conversation_id=parts[1]
+        )
+        return (
+            original.removeprefix(persona_prefix(self._owner, self._persona)) if original else ref
         )
 
     def _version(self, file_id: str, version: int | None) -> tuple[FileRef, FileVersion]:

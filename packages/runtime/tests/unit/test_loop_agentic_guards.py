@@ -733,3 +733,25 @@ def test_a_step_persisted_before_notes_existed_still_loads() -> None:
     step = Step.model_validate(legacy)
 
     assert step.notes == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_can_edit_files_is_told_how() -> None:
+    """The prompt follows the tools of this very run, not the persona's own list."""
+
+    @tool(name="file_inspect", description="Read a file.")
+    async def file_inspect(file: str) -> ToolResult:
+        return ToolResult(tool_name="file_inspect", content=file)
+
+    @tool(name="file_edit", description="Change a file.")
+    async def file_edit(file: str) -> ToolResult:
+        return ToolResult(tool_name="file_edit", content=file)
+
+    said: dict[bool, str] = {}
+    for can_edit, tools in ((True, [file_inspect, file_edit]), (False, [_flaky])):
+        loop, _backend = _make_loop([_resp("done")], tools=list(tools))
+        context, _notes = await loop._build_initial_context("astrid", "change B1")
+        said[can_edit] = str(context[0].content)
+
+    assert "call file_inspect on it and then file_edit" in said[True]
+    assert "file_edit" not in said[False]
