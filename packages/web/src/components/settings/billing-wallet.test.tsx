@@ -253,7 +253,8 @@ describe("billing wallet", () => {
       expect(slot("billing-wallet-balance")?.textContent).toBe("$5"),
     );
     expect(slot("billing-wallet-pending")).toBeNull();
-    expect(window.location.search).toBe(""); // so a reload is a normal visit
+    // So a reload is a normal visit. An effect cleans the address, after the balance shows.
+    await waitFor(() => expect(window.location.search).toBe(""));
     await waitFor(() =>
       expect(slot("billing-wallet-balance")?.textContent).toBe("$15"),
     );
