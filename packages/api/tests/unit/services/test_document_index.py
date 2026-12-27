@@ -628,7 +628,8 @@ class TestTheJobHandler:
         quota = InMemoryIndexQuota(window_seconds=100.0)
         assert quota.reset_in(OWNER) == 0.0
         quota.add(OWNER, 5)
-        assert 99.0 < quota.reset_in(OWNER) <= 100.0
+        # Adding the window to the clock and taking the clock off again can round a hair up.
+        assert quota.reset_in(OWNER) == pytest.approx(100.0, abs=1.0)
 
     def test_the_quota_left_bounds_the_slice(
         self, storage: LocalFileStorage, backend: _Backend, monkeypatch: pytest.MonkeyPatch
