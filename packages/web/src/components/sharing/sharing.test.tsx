@@ -308,7 +308,8 @@ describe("the owner's section", () => {
       "value",
       `${window.location.origin}/invite#tok`,
     );
-    expect(document.activeElement).toBe(link);
+    // The focus moves just after the element appears.
+    await waitFor(() => expect(document.activeElement).toBe(link));
   });
 
   it("removes a member only after the owner confirmed", async () => {
