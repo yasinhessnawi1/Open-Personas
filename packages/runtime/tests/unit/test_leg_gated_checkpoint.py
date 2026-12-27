@@ -281,6 +281,22 @@ def test_no_secret_that_can_be_recognised_reaches_the_notes() -> None:
     assert "'user': 'a'" in said
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        'Result: {"password": "hunter2"}',
+        "{'password': 'hunter2'}",
+        '"api_key" = "hunter2"',
+        "Authorization: Basic hunter2",
+        "password: hun\u200dter2",
+    ],
+)
+def test_a_labelled_secret_in_plain_text_is_masked(answer: str) -> None:
+    said = _said(_call("mcp_read", answer, body=answer))
+
+    assert "hunter2" not in said.replace("\u200d", "")
+
+
 def test_a_secret_at_the_place_where_text_is_cut_is_masked_too() -> None:
     long = "word " * 700 + _KEY
 

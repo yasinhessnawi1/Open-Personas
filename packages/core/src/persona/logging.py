@@ -59,7 +59,36 @@ _ERROR_MESSAGE_MAX_CHARS: Final[int] = 300
 # of them masked the head of a key and printed the rest (a ``rk_live_<21>.<24>`` key did).
 _KEY_CHARS: Final[str] = r"[A-Za-z0-9._~+/=-]"
 
+#: A value in quotes, to the closing one: ``"..."``, ``'...'``, and ``\\"...\\"`` as JSON inside
+#: a string writes it. One without a closing quote runs to the end of the text.
+_QUOTED: Final[str] = r"""(?:\\*"[^"]*"?|\\*'[^']*'?)"""
+
+#: One ``name=value`` of an Authorization header that is signed instead of carrying a key.
+_AUTH_PARAMETER: Final[str] = rf"""[\w-]+=(?:{_QUOTED}|[^\s"',]*)"""
+
+#: What follows ``Authorization:``. The scheme is masked with its value: a known scheme with
+#: whatever comes next, any other word only when what comes next looks like a key.
+_AUTH_VALUE: Final[str] = (
+    rf"(?:{_QUOTED}"
+    rf"|[\w-]+\s+{_AUTH_PARAMETER}(?:\s*,\s*{_AUTH_PARAMETER})*"
+    r"""|(?:basic|bearer|token|api-?key|negotiate|ntlm|dpop)\s+[^\s"',&]+"""
+    rf"|[\w-]+\s+(?=[A-Za-z._~+/-]*[0-9=]){_KEY_CHARS}{{8,}}"
+    r"""|[^\s"',&]+)"""
+)
+
+#: The end of a label: its own closing quote, then ``=`` or ``:``.
+_LABEL_END: Final[str] = r"""\\*["'`]?\s*[=:]\s*"""
+
+#: Characters that take no place on the screen. One inside a key or a label hides it from the
+#: patterns below, while a person or a model still reads the whole key.
+_INVISIBLE: Final[re.Pattern[str]] = re.compile(
+    "[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+"
+)
+
 _RECOGNISABLE_SECRET_SHAPES: Final[tuple[re.Pattern[str], ...]] = (
+    # ``Authorization: <scheme> <credentials>``, whole and first: ``Bearer`` alone would
+    # leave the other schemes.
+    re.compile(rf"(?i)[\"'`]?\bauthorization{_LABEL_END}{_AUTH_VALUE}"),
     # ``Bearer <token>`` (case-insensitive), token = non-space run.
     re.compile(r"(?i)\bbearer\s+[^\s\"']+"),
     # ``sk-...`` in any form: OpenAI (``sk-proj-``), OpenRouter (``sk-or-v1-``),
@@ -90,10 +119,11 @@ _RECOGNISABLE_SECRET_SHAPES: Final[tuple[re.Pattern[str], ...]] = (
         r"|PGP PRIVATE KEY BLOCK)-----"
     ),
     # ``api_key=...`` / ``api-key: ...`` / ``token=...`` / ``secret=...`` /
-    # ``password=...`` / ``authorization: ...``: label + delimiter + value.
+    # ``password=...``: label + delimiter + value, either in quotes or not. The label may end
+    # a longer name (``client_secret``).
     re.compile(
-        r"(?i)\b(api[_-]?key|access[_-]?token|token|secret|password|authorization)"
-        r"\s*[=:]\s*[^\s\"',&]+"
+        r"""(?i)["'`]?(?<![A-Za-z0-9])(?:api[_-]?key|access[_-]?token|token|secret|password)"""
+        rf"""{_LABEL_END}(?:{_QUOTED}|[^\s"',&]+)"""
     ),
 )
 
@@ -102,6 +132,22 @@ _SECRET_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     # Bare long opaque runs (>=40 chars of key/hash/base64 alphabet).
     re.compile(rf"\b{_KEY_CHARS}{{40,}}\b"),
 )
+
+
+def _without_hiding(text: str) -> str:
+    """``text`` without the invisible characters that touch a plain ASCII character.
+
+    Between other letters they are kept: Persian and the Indic scripts are written with them,
+    and they join emoji.
+    """
+
+    def _kept(found: re.Match[str]) -> str:
+        around = (
+            text[max(found.start() - 1, 0) : found.start()] + text[found.end() : found.end() + 1]
+        )
+        return "" if any("!" <= char <= "~" for char in around) else found.group()
+
+    return _INVISIBLE.sub(_kept, text)
 
 
 def looks_like_secret(text: str) -> bool:
@@ -117,7 +163,8 @@ def looks_like_secret(text: str) -> bool:
     Returns:
         Whether any recognisable credential shape occurs in ``text``.
     """
-    return any(pattern.search(text) for pattern in _RECOGNISABLE_SECRET_SHAPES)
+    shown = _without_hiding(text)
+    return any(pattern.search(shown) for pattern in _RECOGNISABLE_SECRET_SHAPES)
 
 
 def redact_secrets(text: str, *, max_chars: int = _ERROR_MESSAGE_MAX_CHARS) -> str:
@@ -142,7 +189,7 @@ def redact_secrets(text: str, *, max_chars: int = _ERROR_MESSAGE_MAX_CHARS) -> s
     Returns:
         The redacted, length-capped string.
     """
-    scrubbed = text
+    scrubbed = _without_hiding(text)
     for pattern in _SECRET_PATTERNS:
         scrubbed = pattern.sub(_SECRET_MARKER, scrubbed)
     if len(scrubbed) > max_chars:

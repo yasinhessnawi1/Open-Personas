@@ -848,11 +848,12 @@ class TaskLegHandler:
         which includes a leg that stopped for an approval. The deduct is keyed
         ``billing_key = {task_id}:leg:{seq}``, the SAME identity as the checkpoint, so a
         re-delivered leg (which re-runs the model, re-accumulates the same cost, and
-        CAS-no-ops the checkpoint) hits
-        the ``ON CONFLICT (billing_key) DO NOTHING`` gate and does NOT double-charge.
+        CAS-no-ops the checkpoint) hits the ``ON CONFLICT
+        (billing_key) DO NOTHING`` gate and does NOT double-charge.
         Uses ``capture_up_to_idempotent`` (floored) — a completed leg captures what
         the owner can afford rather than hard-failing already-done work. Fail-soft:
-        a billing error never fails the (already-committed) leg.
+        a billing error never fails the (already-committed) leg. A gated leg whose process
+        dies between the append and this call, or whose billing fails, stays uncharged.
 
         Prices the leg's MODEL cost plus its SANDBOX spend. The sandbox execution inside a
         leg is NOT billed by the tool: the tool bills only outside a leg (it defers the
@@ -1133,6 +1134,24 @@ class TaskLegHandler:
             # the way the distillation already is (D-W1-44). Skipped entirely for a task
             # with no criteria, which is most ad hoc ones, so it costs nothing to have.
             await self._settle_criteria(owner, task, outcome)
+        # Spec M3 (T4b): OWNER-bill the leg's real cost, RIDING the CAS-committed
+        # append. Only a leg whose checkpoint was appended is billed (a FAILED one was
+        # not; the CheckpointTooLargeError park returned above), so we bill exactly the
+        # committed work. Keyed ``{task_id}:leg:{seq}`` (the checkpoint's identity), so a
+        # re-delivered leg is a no-op via ``ON CONFLICT (billing_key) DO NOTHING``: the deduct
+        # NEVER rides ``context.meter`` (which fires on every at-least-once execution).
+        # Both parks belong here: a leg that stopped on a question (D-W1-34) or for an
+        # approval (R9-419) ran real steps, appended their checkpoint, and spent real model
+        # credits doing it. An approval is charged here, once, whatever the answer will be.
+        # The distillation rides the SAME leg charge (one billing_key, one deduct), not a
+        # second row: it is part of what this leg cost, not a surface of its own, so it is
+        # summed inside ``_LegCost.result`` rather than added here.
+        # Before the run record, the metering and everything else that can raise (R9-419): a
+        # gated leg that is delivered again only asks, so its charge has no second chance.
+        # Not before the assessment above, whose model call is part of an ordinary leg's
+        # cost; a gated leg has no run to assess, so nothing stands between it and this.
+        if self._billing_enabled() and _committed(outcome):
+            await self._bill_leg(owner, task, payload.trigger, seq, cost)
         # The run finished (COMPLETED / CONTINUE / FAILED), or the A3 gate ended the leg with
         # no run at all — settle the durable record either way, before anything downstream
         # (metering, billing, the continuation) can raise and strand it in ``running``.
@@ -1180,20 +1199,6 @@ class TaskLegHandler:
             checkpoint_seq=seq,
             disposition=outcome.disposition.value,
         )
-        # Spec M3 (T4b): OWNER-bill the leg's real cost, RIDING the CAS-committed
-        # append. Only a leg whose checkpoint was appended is billed (a FAILED one was
-        # not; the CheckpointTooLargeError park returned above), so we bill exactly the
-        # committed work. Keyed ``{task_id}:leg:{seq}`` (the checkpoint's identity), so a
-        # re-delivered leg is a no-op via ``ON CONFLICT (billing_key) DO NOTHING``: the deduct
-        # NEVER rides ``context.meter`` (which fires on every at-least-once execution).
-        # Both parks belong here: a leg that stopped on a question (D-W1-34) or for an
-        # approval (R9-419) ran real steps, appended their checkpoint, and spent real model
-        # credits doing it. An approval is charged here, once, whatever the answer will be.
-        # The distillation rides the SAME leg charge (one billing_key, one deduct), not a
-        # second row: it is part of what this leg cost, not a surface of its own, so it is
-        # summed inside ``_LegCost.result`` rather than added here.
-        if self._billing_enabled() and _committed(outcome):
-            await self._bill_leg(owner, task, payload.trigger, seq, cost)
         # Spec A2 (T10, D-A2-4): what the persona will REMEMBER of this leg. At the same
         # boundary as the spend accounting and before the continuation, because a FAILED
         # outcome raises out of ``apply`` and a failure the persona cannot recall is the one

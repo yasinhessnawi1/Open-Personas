@@ -37,6 +37,7 @@ from persona_api.approvals import ApprovalResolver, ApprovalStore, ExecutedActio
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import personas as personas_t
 from persona_api.jobs.queue import JobQueue
+from persona_api.services.llm_usage_collector import _active_sink
 from persona_api.services.task_control_service import cancel_task, pause_task, resume_task
 from persona_api.tasks import TaskLegHandler, TaskLegPayload
 from persona_api.tasks.continuation import TaskContinuation
@@ -374,6 +375,43 @@ async def test_a_step_that_died_before_the_task_waited_only_asks(house: _House) 
     assert house.task.ledger.model_micros == 300
     await house.answer(InboxDecision.APPROVE)
     assert house.email.sent == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asks", [True, False])
+@pytest.mark.parametrize("where", ["_settle_run_record", "_record_milestone"])
+async def test_what_comes_after_the_work_is_saved_cannot_cost_the_charge(
+    house: _House, where: str, asks: bool
+) -> None:
+    house.persona.asks = asks
+
+    await _step_that_dies_at(house, TaskLegHandler, where)
+
+    assert house.ledger.rows == {"t1:leg:0": (_REASON, 3 if asks else 1)}
+
+
+@pytest.mark.asyncio
+async def test_the_check_of_what_is_done_is_in_the_one_charge(
+    house: _House, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It is a model call too, made after the step's own work was saved."""
+    house.persona.asks = False
+
+    async def _checks(*_: object) -> None:
+        sink = _active_sink.get()
+        assert sink is not None  # still inside what the step is charged for
+        sink.record(
+            provider="openrouter",
+            model="some/model",
+            prompt_tokens=10,
+            completion_tokens=10,
+            cost_usd=0.02,
+        )
+
+    monkeypatch.setattr(TaskLegHandler, "_settle_criteria", _checks)
+    await house.step()
+
+    assert house.ledger.rows == {"t1:leg:0": (_REASON, 3)}  # 0.4 and 2 cents
 
 
 @pytest.mark.asyncio
