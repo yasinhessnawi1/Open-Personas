@@ -16,6 +16,7 @@ bomb scenarios) — that's allowed under the same dependency.
 from __future__ import annotations
 
 import importlib.util
+import random
 import struct
 import zlib
 from io import BytesIO
@@ -642,8 +643,11 @@ class TestOnlyThePictureIsStored:
         assert _clean_picture(gif[:repeats] + b"\0" + gif[repeats:], "image/gif") == gif
 
     def test_a_moving_picture_damaged_after_its_first_frame_is_stored(self) -> None:
-        frames = [Image.effect_noise((40, 40), 90), Image.effect_noise((40, 40), 60)]
+        # The same noise each time: now and then other noise holds the mark of a frame itself.
+        noise = random.Random(1)
+        frames = [Image.frombytes("L", (40, 40), noise.randbytes(1600)) for _ in range(2)]
         whole = _saved(frames[0], "GIF", save_all=True, append_images=frames[1:], duration=100)
+        assert whole.count(b"\x21\xf9") == 2
         second = whole.index(b"\x21\xf9", whole.index(b"\x21\xf9") + 2)
         with Image.open(BytesIO(_clean_picture(whole[: second + 12], "image/gif"))) as img:
             assert img.size == (40, 40)
