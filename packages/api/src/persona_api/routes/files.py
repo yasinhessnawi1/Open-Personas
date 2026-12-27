@@ -10,7 +10,8 @@ too; the service records the ``file.edit`` audit row.
   rule when a path is shared (the request's conversation's file, else the most recent);
   a ref no file names registers lazily (D-FV0-02).
 - ``GET .../files/{file_id}``: the file and its head.
-- ``GET .../files/{file_id}/versions``: every version, oldest first.
+- ``GET .../files/{file_id}/versions``: the versions, oldest first, a page at a time and
+  without their operations (each can be hundreds of KiB); a file's head has its own.
 - ``GET .../files/{file_id}/versions/{n}/content``: version ``n``'s bytes, served by the
   same function and header rules as the uploads serve route (``nosniff``, attachment for
   office types after their structure check, the immutable cache for ``files/`` refs).
@@ -102,8 +103,13 @@ class FileDetail(BaseModel):
     head: FileVersion
 
 
+#: The most versions one answer of the version list holds.
+MAX_LISTED_VERSIONS: int = 200
+
+
 class FileVersions(BaseModel):
-    """Every version of a file, oldest first."""
+    """A page of a file's versions, oldest first, each without its operations. There are
+    more when the last one is older than ``file.head_version``: ask again ``after`` it."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -392,14 +398,11 @@ async def resolve_file(
     service = _service(request)
     resolved: ResolvedRef = await _run(
         partial(
-            asyncio.to_thread,
-            partial(
-                service.resolved,
-                owner_id=user.id,
-                persona_id=persona_id,
-                ref=ref,
-                conversation_id=conversation_id,
-            ),
+            service.open_ref,
+            owner_id=user.id,
+            persona_id=persona_id,
+            ref=ref,
+            conversation_id=conversation_id,
         )
     )
     return resolved
@@ -444,16 +447,20 @@ async def list_file_versions(
     persona_id: PersonaIdPath,
     file_id: str,
     request: Request,
+    after: int = Query(default=0, ge=0),
+    limit: int = Query(default=MAX_LISTED_VERSIONS, ge=1, le=MAX_LISTED_VERSIONS),
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> FileVersions:
-    """Every version of the file, oldest first."""
+    """The file's versions after version ``after``, oldest first, without operations."""
     _ensure_persona_visible(request, persona_id)
     service = _service(request)
 
     def _versions() -> FileVersions:
         file = _owned_file(service, user, persona_id, file_id)
         store = PostgresFileVersionStore(request.app.state.rls_engine, user.id)
-        return FileVersions(file=file, versions=store.versions(file.file_id))
+        return FileVersions(
+            file=file, versions=store.versions(file.file_id, after=after, limit=limit)
+        )
 
     versions: FileVersions = await asyncio.to_thread(_versions)
     return versions

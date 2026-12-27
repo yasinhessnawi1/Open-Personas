@@ -66,7 +66,7 @@ def run(
     seen: dict[str, Any] = {"refused": False, "registered_first": False, "error": None}
     settled = threading.Event()
     producer_thread: dict[str, threading.Thread] = {}
-    real_lock = file_version_store.PostgresFileVersionStore._lock_paths  # noqa: SLF001
+    real_lock = file_version_store.PostgresFileVersionStore.lock_paths
 
     def _lock(
         self: file_version_store.PostgresFileVersionStore,
@@ -81,7 +81,7 @@ def run(
             settled.set()
         real_lock(self, conn, persona_id, paths)
 
-    monkeypatch.setattr(file_version_store.PostgresFileVersionStore, "_lock_paths", _lock)
+    monkeypatch.setattr(file_version_store.PostgresFileVersionStore, "lock_paths", _lock)
 
     plain = LocalFileStorage(root)
     registrar = FileRegistrar(

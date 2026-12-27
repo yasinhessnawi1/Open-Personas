@@ -23,13 +23,14 @@ library and saved again, so nothing the library does not model is lost.
   a ``fileSharing`` that only recommends opening read-only is not.
 - **Refused for a cell:** inside an array formula or data table (``in_array_formula``); a
   shared formula's master (``shared_formula_master``); a table's header row
-  (``table_header``); inside a pivot table (``in_pivot_table``); past Excel's grid
+  (``table_header``); inside a pivot table (``in_pivot_table``); hidden under a merged range
+  (``merged_cell``, naming the range's top left cell); past Excel's grid
   (``out_of_range``). A part the byte scanner should not trust is ``unsupported_layout``.
 """
 
 from __future__ import annotations
 
-import datetime as dt
+import bisect
 import io
 import posixpath
 import re
@@ -38,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from xml.etree import ElementTree
 
 from persona.documents.errors import CorruptDocumentError
+from persona.files.engines._celldates import CellDates, looks_like_a_date
 from persona.files.engines._ooxml import (
     CONTENT_TYPES,
     MAX_COLUMNS,
@@ -99,6 +101,12 @@ LIMITS: tuple[str, ...] = (
     "spreadsheet application recalculates them all when it opens the file.",
     "Dates and times are shown as ISO 8601 text, counted from the workbook's own epoch "
     "(1900, or 1904 when the workbook uses it).",
+    "A date or time is stored as one only when it is written exactly as a read shows it "
+    "(2026-10-10, 2026-10-10T09:30:00, 09:30:00) into a cell that already has a date or time "
+    "format; anywhere else it is stored as text, and the read then names the cell as text.",
+    "A formula is written in the form the file stores: English function names, commas between "
+    "arguments and a point in decimals.",
+    "A merged range takes a value only in its top left cell.",
     "Cells are named in A1 style; rows and sheet numbers count from 1. Styles, number "
     "formats, comments and objects are not shown.",
     "A written cell keeps its style and a new cell has none; text that starts with = is "
@@ -142,8 +150,6 @@ _INTEGER = re.compile(r"-?[0-9]+")
 _SHEET_PROTECTION = re.compile(
     rb"<(?:[A-Za-z_][\w.\-]*:)?sheetProtection\b[^>]*\ssheet\s*=\s*[\"'](?:1|true)[\"']"
 )
-#: Quoted text and bracketed sections of a number format: not date or time tokens.
-_QUOTED = re.compile(r'"[^"]*"|\[[^\]]*\]|\\.')
 #: workbook.xml children that come after ``calcPr``, in the schema's order.
 _AFTER_CALC_PR = {
     b"oleSize",
@@ -238,6 +244,7 @@ class Workbook:
     def damage(self) -> DamageReason | None:
         names = self.package.names()
         folded = [(n, n.casefold(), self.package.content_type(n).casefold()) for n in names]
+        package_rels = self.package.relationships("")
         if any(
             any(t in kind for t in _MACRO_TYPES)
             or name.startswith(_MACRO_FOLDERS)
@@ -256,6 +263,10 @@ class Workbook:
                 kinds = {m.group(1).lower() for m in _VML_OBJECT.finditer(shapes)}
                 if kinds - {b"note"} or b"imagedata" in shapes.lower():
                     return "workbook_has_drawings"
+        if any(r.type.endswith("digital-signature/origin") for r in package_rels) or any(
+            name.startswith("_xmlsignatures/") for _, name, _ in folded
+        ):
+            return "signed"
         if self.strict:
             return "strict_ooxml"
         if self.password_to_modify:
@@ -322,6 +333,10 @@ class Workbook:
                     inherited = base[index] if index < len(base) else True
                     styles.locked.append(own if own is not None else inherited)
         return styles
+
+    def dates(self) -> CellDates:
+        styles = self.styles()
+        return CellDates(styles.formats, styles.codes, date1904=self.date1904)
 
     def shared_strings(self, needed: set[int]) -> dict[int, str]:
         part = self.workbook_part("sharedStrings")
@@ -497,7 +512,9 @@ class _Sheets:
         for n, entry in enumerate(workbook.sheets, start=1):
             entry.number = n
 
-    def rename(self, sheet: str, new_name: str, *, number: int) -> None:
+    def rename(self, sheet: str, new_name: str, *, number: int, pending: list[str]) -> None:
+        """Rename a sheet nothing refers to: no part, and none of ``pending``, the formulas
+        this edit has yet to write."""
         workbook = self.workbook
         entry = workbook.sheet(sheet)
         if entry is None:
@@ -510,7 +527,10 @@ class _Sheets:
         ):
             raise _unsupported("sheet_exists", "rename_sheet", number, new_name)
         # A change of case keeps every reference working (names compare ignoring case).
-        if entry.name.casefold() != new_name.casefold() and self.referenced(entry.name):
+        if entry.name.casefold() != new_name.casefold() and (
+            any(names_sheet(formula, entry.name) for formula in pending)
+            or self.referenced(entry.name)
+        ):
             raise _unsupported("sheet_referenced", "rename_sheet", number, entry.name)
         data, _, _, elements = self._parts()
         element = next(
@@ -652,21 +672,7 @@ class _Decoder:
     """Turns a cell as written into the read's value: strings looked up, dates as text."""
 
     def __init__(self, workbook: Workbook, sheet: SheetXml | None, cells: list[RawCell]) -> None:
-        from openpyxl.styles.numbers import (  # noqa: PLC0415 - read-only helpers, in the worker
-            BUILTIN_FORMATS,
-            is_date_format,
-            is_timedelta_format,
-        )
-
-        self._date1904 = workbook.date1904
-        self._styles = workbook.styles()
-        self._dates: dict[int, bool] = {}
-        self._times: dict[int, bool] = {}  # a time with no date part (hh:mm:ss)
-        for index, number in enumerate(self._styles.formats):
-            code = self._styles.codes.get(number, BUILTIN_FORMATS.get(number, "General"))
-            self._dates[index] = is_date_format(code) and not is_timedelta_format(code)
-            bare = _QUOTED.sub("", code).lower()
-            self._times[index] = self._dates[index] and "y" not in bare and "d" not in bare
+        self._dates = workbook.dates()
         needed = {int(c.value) for c in cells if c.type == "s" and c.value and c.value.isdigit()}
         self._strings = workbook.shared_strings(needed)
         self._sheet = sheet
@@ -690,19 +696,8 @@ class _Decoder:
             number = int(text) if _INTEGER.fullmatch(text) else float(text)
         except ValueError:
             return text
-        if self._dates.get(cell.style):
-            return self._date(number, time_only=self._times.get(cell.style, False))
-        return number
-
-    def _date(self, number: float, *, time_only: bool) -> CellScalar:
-        moment = _moment(number, date1904=self._date1904)
-        if moment is None:
-            return number
-        if time_only:
-            return moment.time().isoformat()
-        if moment.time() == dt.time(0, 0):
-            return moment.date().isoformat()
-        return moment.isoformat()
+        shown = self._dates.shown(number, cell.style)
+        return number if shown is None else shown
 
     def formula(self, cell: RawCell) -> str | None:
         if cell.formula is None:
@@ -733,23 +728,6 @@ class _Decoder:
             )
         except Exception:  # noqa: BLE001 - a formula openpyxl cannot move is shown as None
             return None
-
-
-def _moment(number: float, *, date1904: bool) -> dt.datetime | None:
-    """A serial date as a moment: days from 1904-01-01, or from 1900 with Excel's fictitious
-    29 February 1900 (serial 60, which has no moment)."""
-    if date1904:
-        base = dt.datetime(1904, 1, 1)
-    elif number >= 61 or 0 <= number < 1:
-        base = dt.datetime(1899, 12, 30)
-    elif 1 <= number < 60:
-        base = dt.datetime(1899, 12, 31)
-    else:
-        return None
-    try:
-        return base + dt.timedelta(milliseconds=round(number * 86_400_000))
-    except OverflowError:
-        return None
 
 
 @dataclass
@@ -841,11 +819,16 @@ class XlsxEngine:
     kind: Literal["xlsx"] = "xlsx"
 
     def inspect(self, data: bytes, window: ReadWindow | None) -> FileRead:
+        return self._inspect(data, window)[0]
+
+    def _inspect(self, data: bytes, window: ReadWindow | None) -> tuple[XlsxRead, list[str]]:
+        """The read, and its cells that hold text which looks like a date."""
         workbook = Workbook(data)
         chosen = window if isinstance(window, CellWindow) else CellWindow()
         found = _window(workbook, chosen)
         decoder = _Decoder(workbook, found.xml, found.cells)
         cells: list[CellRead] = []
+        text_dates: list[str] = []
         spent, truncated = 0, found.more
         for raw in found.cells:
             formula = decoder.formula(raw)
@@ -868,23 +851,40 @@ class XlsxEngine:
                 )
             )
             truncated = truncated or formula_cut or value_cut
+            if (
+                formula is None
+                and raw.type in ("s", "inlineStr", "str")
+                and isinstance(decoded, str)
+                and looks_like_a_date(decoded)
+            ):
+                text_dates.append(cells[-1].ref)
         reason = workbook.damage()
         extra: dict[str, Any] = {}
         if reason is not None:
             extra = {"editable": False, "not_editable_reason": reason}
-        return XlsxRead(
+        notes = _named("These cells hold text that looks like a date, not a date", text_dates)
+        if found.xml is not None:
+            top, left, bottom, right = found.box
+            merged = [
+                _ref(box)
+                for box in found.xml.merged()
+                if box[0] <= bottom and box[2] >= top and box[1] <= right and box[3] >= left
+            ]
+            notes += _named("Merged ranges here", merged)
+        read = XlsxRead(
             sheets=_sheet_infos(workbook),
             window=CellWindow(sheet=found.sheet.name[:31] or None, cell_range=_ref(found.box)),
             sheet=found.sheet.name[:31] or "?",
             cells=tuple(cells),
             truncated=truncated,
-            limits=LIMITS,
+            limits=(*LIMITS, *notes),
             **extra,
         )
+        return read, text_dates
 
     def render(self, data: bytes, window: ReadWindow | None) -> RenderedText:
-        read = self.inspect(data, window)
-        assert isinstance(read, XlsxRead)
+        read, text_dates = self._inspect(data, window)
+        as_text = set(text_dates)
         header = f"sheet {read.sheet}, cells {read.window.cell_range}" + "\n"  # type: ignore[union-attr]
         parts, size, last_row = [header], len(header.encode()), 0
         more = read.truncated
@@ -892,7 +892,8 @@ class XlsxEngine:
             if cell.formula is not None:
                 line = f"{cell.ref}: {cell.formula}  (cached: {cell.cached_value})\n"
             else:
-                line = f"{cell.ref}: {cell.value}\n"
+                mark = "  (text, not a date)" if cell.ref in as_text else ""
+                line = f"{cell.ref}: {cell.value}{mark}\n"
             size += len(line.encode("utf-8"))
             if size > MAX_RENDER_BYTES:
                 more = True
@@ -947,7 +948,13 @@ class XlsxEngine:
             elif isinstance(op, AddSheet):
                 _Sheets(workbook).add(op.name, op.position, number=number)
             elif isinstance(op, RenameSheet):
-                _Sheets(workbook).rename(op.sheet, op.new_name, number=number)
+                pending = [
+                    value.formula
+                    for targets in writes.values()
+                    for value, _ in targets.values()
+                    if value.formula is not None
+                ]
+                _Sheets(workbook).rename(op.sheet, op.new_name, number=number, pending=pending)
             else:  # pragma: no cover - the edit's union admits nothing else
                 msg = "not an xlsx operation"
                 raise TypeError(msg)
@@ -956,7 +963,8 @@ class XlsxEngine:
             require_spliceable(part, sheet_data)
             sheet = SheetXml(sheet_data)
             _check_cells(workbook, part, sheet, targets)
-            workbook.package.write(part, sheet.write({k: v for k, (v, _) in targets.items()}))
+            values = _with_dates(workbook, sheet, {k: v for k, (v, _) in targets.items()})
+            workbook.package.write(part, sheet.write(values))
         if writes:
             _recalculate(workbook)
         if not workbook.package.changed:
@@ -990,13 +998,16 @@ def _check_cells(
         pages = location.get("rowPageCount", "0") if location is not None else "0"
         top = box[0] - (int(pages) + 1 if pages.isdigit() and int(pages) > 0 else 0)
         pivots.append((max(top, 1), box[1], box[2], box[3]))
+    covered = _covered(sheet, targets)
     styles = workbook.styles() if sheet.sheet_protected() else None
+    rows = {row for row, _ in targets} if styles is not None else ()
+    cell_styles = {row: sheet.styles_in(row) for row in rows}
     for (row, column), (_, number) in sorted(targets.items(), key=lambda t: t[1][1]):
         reason: UnsupportedReason | None = None
         if styles is not None:
             # A protected sheet: only the cells its author unlocked may change. A new cell
             # has no style, so it is locked, as in Excel.
-            style = sheet.style_of(row, column)
+            style = cell_styles[row].get(column)
             if style is None or styles.is_locked(style):
                 reason = "sheet_protected"
         if reason is not None:
@@ -1009,6 +1020,15 @@ def _check_cells(
             reason = "table_header"
         elif any(_inside(row, column, box) for box in pivots):
             reason = "in_pivot_table"
+        elif (row, column) in covered:
+            box = covered[row, column]
+            raise _unsupported(
+                "merged_cell",
+                "set_cells",
+                number,
+                f"{a1(row, column)} is hidden under the merged range {_ref(box)}; "
+                f"write {a1(box[0], box[1])} instead",
+            )
         if reason is not None:
             raise UnsupportedFileOperationError(
                 kind="xlsx",
@@ -1019,6 +1039,48 @@ def _check_cells(
             )
 
 
+def _covered(
+    sheet: SheetXml, targets: dict[tuple[int, int], tuple[NewValue, int]]
+) -> dict[tuple[int, int], tuple[int, int, int, int]]:
+    """The targets that would put something under a merged range's top left cell, where no
+    one sees it, each with its range. Emptying such a cell is fine."""
+    filled = sorted(
+        position
+        for position, (new, _) in targets.items()
+        if new.value is not None or new.formula is not None
+    )
+    found: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+    for box in sheet.merged() if filled else ():
+        for position in filled[bisect.bisect_left(filled, (box[0], 0)) :]:
+            if position[0] > box[2]:
+                break
+            if _inside(*position, box) and position != box[:2]:
+                found[position] = box
+    return found
+
+
+def _with_dates(
+    workbook: Workbook, sheet: SheetXml, values: dict[tuple[int, int], NewValue]
+) -> dict[tuple[int, int], NewValue]:
+    """``values`` with each date or time that is written as a read shows it, into a cell with
+    a date format, as the number that format shows."""
+    texts = {
+        position: new.value
+        for position, new in values.items()
+        if isinstance(new.value, str) and looks_like_a_date(new.value)
+    }
+    if not texts:
+        return values
+    dates = workbook.dates()
+    styles = {row: sheet.styles_in(row) for row in {row for row, _ in texts}}
+    dated = dict(values)
+    for (row, column), text in texts.items():
+        serial = dates.serial(text, styles[row].get(column, 0))
+        if serial is not None:
+            dated[row, column] = NewValue(serial)
+    return dated
+
+
 def _inside(row: int, column: int, box: tuple[int, int, int, int]) -> bool:
     return box[0] <= row <= box[2] and box[1] <= column <= box[3]
 
@@ -1026,6 +1088,18 @@ def _inside(row: int, column: int, box: tuple[int, int, int, int]) -> bool:
 def _ref(box: tuple[int, int, int, int]) -> str:
     start, end = a1(box[0], box[1]), a1(box[2], box[3])
     return start if start == end else f"{start}:{end}"
+
+
+#: The most cells or ranges one note of a read names.
+_MAX_NAMED = 20
+
+
+def _named(what: str, refs: list[str]) -> tuple[str, ...]:
+    """One sentence naming ``refs`` (the first ones, and how many more), or none."""
+    if not refs:
+        return ()
+    more = len(refs) - _MAX_NAMED
+    return (f"{what}: {', '.join(refs[:_MAX_NAMED])}{f' and {more} more' if more > 0 else ''}.",)
 
 
 def _cut_scalar(value: CellScalar) -> tuple[CellScalar, bool]:

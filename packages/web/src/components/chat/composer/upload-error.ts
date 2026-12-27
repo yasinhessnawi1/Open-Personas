@@ -46,7 +46,20 @@ const SENTENCE: Record<string, string> = {
   upload_in_progress: "busy",
   uploads_arriving: "busy",
   index_backlog_full: "waiting_for_index",
+  // The connection, and the waits the server asks for.
+  upload_too_slow: "too_slow",
+  parse_cooldown: "wait_after_slow_file",
+  parse_budget_exhausted: "wait_after_many_files",
 };
+
+/** How long the server asks to wait, in whole minutes, rounded up. */
+function waitMinutes(error: ApiError): number {
+  const seconds =
+    Number(error.context?.retry_after_seconds) ||
+    error.rateLimit.retryAfter ||
+    60;
+  return Math.max(1, Math.ceil(seconds / 60));
+}
 
 /**
  * @param error  What `uploadImage`, `uploadDocument` or `uploadTaskAttachment` threw.
@@ -70,5 +83,8 @@ export function uploadErrorMessage(
     SENTENCE[error.code] ??
     SENTENCE[error.status] ??
     "failed";
-  return t(`validation.${sentence}`, values);
+  return t(`validation.${sentence}`, {
+    ...values,
+    minutes: waitMinutes(error),
+  });
 }

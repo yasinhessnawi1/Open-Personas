@@ -64,11 +64,15 @@ QUOTE = '"'
 _DELIMITERS = (",", ";", "\t", "|")
 _SNIFF_RECORDS = 20
 _SNIFF_CHARS = 65_536
-_NUMBER = re.compile(r"^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$")
+_NUMBER = re.compile(r"^\s*[+-]?(\d+([.,]\d*)?|[.,]\d+)([eE][+-]?\d+)?\s*$")
+#: A comma that is not a decimal comma: no digit before it, or none after it.
+_PLAIN_COMMA = re.compile(r"(?<![0-9]),|,(?![0-9])")
+_QUOTED_FIELD = re.compile(r'"(?:[^"]++|"")*+"')
 
 _CSV_LIMIT = (
-    "Rows and columns count from 1. Whether the first row is a header is a guess; an edit "
-    "never changes a cell it does not name."
+    "Rows and columns count from 1. The delimiter is worked out from the first rows, and "
+    "whether the first row is a header is a guess; an edit never changes a cell it does not "
+    "name."
 )
 
 
@@ -157,7 +161,11 @@ def encode_field(value: str, delimiter: str) -> str:
 
 
 def sniff_delimiter(text: str) -> str:
-    """The delimiter that splits the first records into the same number of cells."""
+    """The delimiter that splits the first records into the same number of cells.
+
+    A comma gives way to a delimiter that also splits every record alike and leaves only
+    decimal commas (``1,50``) in its cells: a comma file would show commas elsewhere.
+    """
     best, best_score = ",", 0
     text = text[:_SNIFF_CHARS]
     for candidate in _DELIMITERS:
@@ -172,7 +180,27 @@ def sniff_delimiter(text: str) -> str:
         score = frequency * 1000 + common
         if score > best_score:
             best, best_score = candidate, score
+    if best == ",":
+        return next((c for c in _DELIMITERS[1:] if _leaves_decimal_commas(text, c)), best)
     return best
+
+
+def _leaves_decimal_commas(text: str, delimiter: str) -> bool:
+    """Whether ``delimiter`` splits every sampled record of ``text`` into the same number of
+    cells (two or more), with no comma in them but decimal ones and quoted ones."""
+    records = split_records(text, delimiter)
+    if len(text) >= _SNIFF_CHARS and len(records) > 1:
+        records = records[:-1]  # the sample may end inside its last record
+    records = [r for r in records[:_SNIFF_RECORDS] if not r.blank]
+    widths = {len(r.raw_fields) for r in records}
+    if len(widths) != 1 or min(widths) < 2:
+        return False
+    return not any(
+        _PLAIN_COMMA.search(raw)
+        for record in records
+        for raw in record.raw_fields
+        if _QUOTED_FIELD.fullmatch(raw) is None
+    )
 
 
 def _guess_header(rows: list[list[str]]) -> bool:

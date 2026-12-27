@@ -130,14 +130,14 @@ def test_file_write_still_writes_the_personas_own_paths(world: _World) -> None:
 def test_the_filesystem_servers_write_file_refuses_them_too(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from mcp.server.fastmcp.exceptions import ToolError
+    from mcp.server.mcpserver.exceptions import ToolError
     from persona.tools.mcp.builtin import filesystem_server
 
     targets = _targets(world)
     monkeypatch.setenv(
         "PERSONA_FILESYSTEM_SCOPE_ROOT", str(world.workspace / world.owner / world.pid)
     )
-    server = filesystem_server.build("127.0.0.1", 0)
+    server = filesystem_server.build()
 
     async def _write(path: str) -> Any:  # noqa: ANN401
         return await server.call_tool("write_file", {"path": path, "content": "x"})

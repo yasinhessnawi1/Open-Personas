@@ -25,7 +25,12 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
-from persona.files.paths import canonical_ref, fold, protected_path_reason
+from persona.files.paths import (
+    canonical_ref,
+    fold,
+    protected_name_reason,
+    protected_path_reason,
+)
 from persona.logging import get_logger
 from pydantic import ValidationError
 
@@ -489,10 +494,13 @@ async def delete_artifact(
         _remove()
         return
     # Review B, B-H3: a path a version names is never deleted by its ref here (whole
-    # files go above, by the same canonical ref). Version bytes under ``files/`` in any
-    # letter case are refused outright, and anything else is removed only under the
-    # path's lock, after checking that no file references it (``remove_if_unreferenced``).
-    if protected_path_reason(ref) == "version":
+    # files go above, by the same canonical ref): an object is removed only under the
+    # path's lock, after checking that no file references it in any letter case
+    # (``remove_if_unreferenced``). An object under ``files/`` that no file names was left
+    # by a write or a delete that failed, and goes like any other. A sidecar there is
+    # never an object of its own: no row names it, though its version is still there.
+    name = ref.rsplit("/", 1)[-1]
+    if protected_path_reason(ref) == "version" and protected_name_reason(name) is not None:
         raise _file_managed(ref)
     removed = PostgresFileVersionStore(rls_engine, user.id).remove_if_unreferenced(
         persona_id, ref, _remove

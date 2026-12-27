@@ -309,8 +309,6 @@ _FILE_VIOLATIONS: list[tuple[dict[str, Any], str]] = [
     ({"origin": "found"}, "files_origin_check"),
     ({"kind": "exe"}, "files_kind_check"),
     ({"head_version": 0}, "files_head_version_check"),
-    ({"document_ref": "d1"}, "files_document_ref_check"),  # produced, no conversation
-    ({"document_ref": "d1", "origin": "uploaded"}, "files_document_ref_check"),
     ({"persona_id": "p_user_b"}, "fk_files_persona_owner"),
     ({"conversation_id": "nowhere"}, "files_conversation_id_fkey"),
     ({"id": "f_kept"}, "files_pkey"),
@@ -391,12 +389,12 @@ def test_deleting_a_conversation_nulls_a_produced_files_home_and_keeps_its_histo
 
 
 @pytest.mark.parametrize("origin", ["uploaded", "produced"])
-def test_a_conversation_with_a_documents_file_cannot_be_deleted_before_it(
+def test_code_that_knows_no_files_can_delete_a_conversation_with_a_documents_file(
     seeded: Engine, origin: str
 ) -> None:
-    """SET NULL would break files_document_ref_check, so the delete is refused: the
-    document's file, uploaded or made for the conversation (ruling U3), must go first
-    (the owner's option A, done by T9b's delete)."""
+    """After a rollback the code before this migration deletes the conversation's row alone.
+    The document's file, uploaded or made for the conversation (ruling U3), only loses its
+    home. The code with files deletes it first (the owner's option A, T9b)."""
     with seeded.begin() as conn:
         _insert_file(
             conn,
@@ -406,17 +404,15 @@ def test_a_conversation_with_a_documents_file_cannot_be_deleted_before_it(
             conversation_id="c_user_a",
             document_ref="d1",
         )
-    with pytest.raises(IntegrityError) as caught, seeded.begin() as conn:
-        conn.execute(text("DELETE FROM conversations WHERE id = 'c_user_a'"))
-    assert _constraint(caught.value) == "files_document_ref_check"
     with seeded.begin() as conn:
-        conn.execute(text("DELETE FROM files WHERE id = 'f1'"))
         conn.execute(text("DELETE FROM conversations WHERE id = 'c_user_a'"))
+        left = conn.execute(text("SELECT conversation_id, document_ref FROM files")).one()
+    assert tuple(left) == (None, "d1")
 
 
 def test_deleting_a_persona_or_a_user_takes_its_files_and_versions(seeded: Engine) -> None:
-    """Documents' files included: the cascade that nulls the conversation also deletes
-    the file, so files_document_ref_check never stands in the way."""
+    """Documents' files included, whichever of its two foreign keys a cascade reaches
+    first."""
     with seeded.begin() as conn:
         for owner in ("user_a", "user_b"):
             _insert_file(conn, owner, f"f_{owner}")

@@ -1026,9 +1026,8 @@ def delete_persona_row(
     Channels that have this persona foregrounded forget it first. The channel's foreign key is
     composite, ``(active_persona_id, owner_id)``, and its plain ``ON DELETE SET NULL`` nulls
     the NOT NULL ``owner_id`` too (migration 060 narrows that on Postgres 15 and later; SQLite
-    cannot). The persona's files go before the row too (Spec FV0): the cascade can reach a
-    conversation before its document's file, whose ``ON DELETE SET NULL`` then breaks
-    ``files_document_ref_check`` and refuses the whole delete. Their bytes are the caller's.
+    cannot). The persona's files go before the row too (Spec FV0), so that no file's row is
+    seen without its conversation. Their bytes are the caller's.
     So do its documents waiting for the index, which no foreign key ties to the persona.
     The foreign key cascade then takes conversations, messages, tasks, runs and the rest.
     Runs inside the caller's transaction; 0 when the row is already gone, which is what a

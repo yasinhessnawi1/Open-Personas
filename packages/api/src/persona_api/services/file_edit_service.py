@@ -5,7 +5,8 @@ The persona's ``file_edit`` tool (T15) and the REST edit and rollback routes (T1
 
 1. **Resolve** the file by id, or by a workspace ref (D-FV0-23's rule when a path is shared).
    A ref no file names yet registers lazily (D-FV0-02): a file from before FV0 in place, a
-   pre-FV0 document with its bytes copied to ``files/`` first.
+   pre-FV0 document with its bytes copied to ``files/`` first. A name the persona's own
+   tools write names what is there now (:mod:`~persona_api.services.file_names`).
 2. **Refuse before any worker starts** (D-FV0-08): a kind with no engine, an edit of another
    kind, a head larger than the kind's edit cap (from the row, before its bytes are read),
    a base that is not the head (D-FV0-19), and then the consent gate (T12, D-FV0-24:
@@ -14,16 +15,22 @@ The persona's ``file_edit`` tool (T15) and the REST edit and rollback routes (T1
 4. **Edit** in the worker pool, under the owner's admission and budget (T2's job contract,
    which also validates the reply). A refusal comes back as the contract's error, untouched.
    An edit that changed nothing records nothing.
-5. **Put** the new bytes at ``files/<hash>/<name>``, with the head's F5 sidecar carried over
-   (D-FV0-04), under the path's race lock, then **compare-and-set** the head and record the
-   version with its provenance (D-FV0-20), in one transaction.
-6. **The working copy** of a conversation document (re-plan 2(a)) is written through
-   ``FileStorage``, only while this version is still the head.
+5. **Compare-and-set** the head and record the version with its provenance (D-FV0-20), then
+   **put** the new bytes at ``files/<hash>/<name>``, with the head's F5 sidecar carried over
+   (D-FV0-04), in one transaction under the path's race lock: a stale edit stores nothing.
+6. **The working copy** of a conversation document (re-plan 2(a)), or the persona's own name
+   for a file it wrote, is written through ``FileStorage``, only while this version is still
+   the head.
 7. **Audit** a user's edit (``file.edit``, D-FV0-20); a persona's edit is audited by its
    tool (T15).
 8. **Publish** after commit, through the ``on_version`` hook (T14 attaches the
    ``file.version`` event, D-FV0-21). Nothing publishes on a stale base, a refusal or an
    edit that changed nothing.
+
+**From the commit on, the edit is saved** and is followed through: steps 5 to 8 finish even
+when the caller is cancelled, and a failure after the commit is logged, never reported as a
+failed edit. A document left behind its file's head that way is brought to it the next time
+its ref is resolved (:meth:`FileEditService.open_ref`).
 
 A rollback (D-FV0-19) is the same path without the worker: the store's rollback, then the
 working copy at version K's bytes, the audit and the publish.
@@ -40,7 +47,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from persona.documents.ingest import IngestStrategy, decide_strategy
 from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
@@ -61,17 +68,19 @@ from persona_api.services.artifact_metadata import is_any_sidecar
 from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.document_index import run_fenced
 from persona_api.services.file_edit_consent import UploadEditConsent
+from persona_api.services.file_names import PersonaFileNames, is_persona_name
 from persona_api.services.file_registry import (
     VERSIONS_PREFIX,
     FileRegistrar,
+    clean_name,
     content_hash,
     version_path,
 )
-from persona_api.services.file_version_store import PostgresFileVersionStore
+from persona_api.services.file_version_store import PathInUseError, PostgresFileVersionStore
 from persona_api.workspace_paths import persona_prefix
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
 
     from persona.documents.parsers import ParseResult
     from persona.files.model import FileRef, FileVersion
@@ -102,6 +111,10 @@ REGISTRATION_ACTOR = "file_resolver"
 
 #: The audit action of a user's edit or rollback (D-FV0-20, the upload route's precedent).
 AUDIT_ACTION = "file.edit"
+
+#: How long a cancelled caller waits for a saved edit to be followed through. Past it the
+#: work goes on by itself; a cancel is not held for as long as a stuck storage call.
+FINISH_WAIT_SECONDS: float = 10.0
 
 
 class StagedCopyError(PersonaError):
@@ -245,15 +258,18 @@ class FileEditService:
             return EditResult(file=target, version=head, changed=False)
         new_data = outcome.data
         await asyncio.to_thread(_refuse_too_long, outcome.parse_result)
-        result = await asyncio.to_thread(
-            self._commit_edit, owner_id, persona_id, target, head, edit, new_data, actor
+        return await _to_its_end(
+            self._save(
+                owner_id,
+                functools.partial(
+                    self._commit_edit, owner_id, persona_id, target, head, edit, new_data, actor
+                ),
+                data=new_data,
+                parse_result=outcome.parse_result,
+                actor=actor,
+                what=edit.kind,
+            )
         )
-        rewritten = await asyncio.to_thread(
-            self._after_commit, owner_id, result, new_data, outcome.parse_result, actor, edit.kind
-        )
-        await self._requeue(owner_id, result, rewritten)
-        self._publish(owner_id, result)
-        return result
 
     async def rollback(
         self,
@@ -288,15 +304,18 @@ class FileEditService:
             )
             parse_result = await self._reparse(owner_id, data, target.display_name)
             await asyncio.to_thread(_refuse_too_long, parse_result)
-        result = await asyncio.to_thread(
-            self._commit_rollback, owner_id, persona_id, target, rollback, actor
+        return await _to_its_end(
+            self._save(
+                owner_id,
+                functools.partial(
+                    self._commit_rollback, owner_id, persona_id, target, rollback, actor
+                ),
+                data=data,
+                parse_result=parse_result,
+                actor=actor,
+                what="rollback",
+            )
         )
-        rewritten = await asyncio.to_thread(
-            self._after_commit, owner_id, result, data, parse_result, actor, "rollback"
-        )
-        await self._requeue(owner_id, result, rewritten)
-        self._publish(owner_id, result)
-        return result
 
     def resolve(
         self, *, owner_id: str, persona_id: str, file: str, conversation_id: str | None = None
@@ -313,7 +332,8 @@ class FileEditService:
         self, owner_id: str, persona_id: str, file: str, conversation_id: str | None
     ) -> tuple[FileRef, bool]:
         """The file, and whether it was found by its legacy ref (a by-name path from
-        before FV0, recorded once and copied, Review B B-M1).
+        before FV0, recorded once and copied, Review B B-M1). A name only the persona's
+        tools write is not one: it names the file at its head.
 
         Raises:
             NonCanonicalRefError: A ref not in its one canonical spelling (Review B, B-H3).
@@ -328,6 +348,8 @@ class FileEditService:
         file_id = store.file_for_ref(persona_id, ref, conversation_id)
         if file_id is not None:
             return store.get_file(file_id), False
+        if is_persona_name(ref):
+            return self._named_by_the_persona(owner_id, persona_id, ref), False
         file_id = store.file_for_legacy_ref(persona_id, ref)
         if file_id is None:
             file_id = self._register(owner_id, persona_id, ref)
@@ -338,23 +360,91 @@ class FileEditService:
     ) -> ResolvedRef:
         """What a workspace ref names (D-FV0-03): the file (registered lazily if need be),
         and the version the ref is, the latest one stored at that path; a document's
-        working copy, which is no version's path, is the head. Synchronous.
+        working copy or a persona's own name, which is no version's path, is the head.
+        Synchronous.
 
         Raises:
             PersonaNotFoundError: Nothing this owner and persona can see.
         """
         file, by_legacy_ref = self._resolve_ref(owner_id, persona_id, ref, conversation_id)
-        versions = PostgresFileVersionStore(self._engine, owner_id).versions(file.file_id)
-        at_path = [v.version for v in versions if v.workspace_path == ref]
-        if at_path:
-            version = max(at_path)
+        at_path = PostgresFileVersionStore(self._engine, owner_id).version_at(file.file_id, ref)
+        if at_path is not None:
+            version = at_path
         elif by_legacy_ref and file.document_ref is None:
             version = 1  # a by-name ref from before FV0 is what version 1 copied
         else:
-            version = file.head_version  # a document's working copy follows the head
+            version = file.head_version  # a working copy follows the head
         return ResolvedRef(file=file, version=version)
 
+    async def open_ref(
+        self, *, owner_id: str, persona_id: str, ref: str, conversation_id: str | None = None
+    ) -> ResolvedRef:
+        """:meth:`resolved`, and a document whose directory an earlier edit could not bring
+        to its file's head is brought there now."""
+        found = await asyncio.to_thread(
+            functools.partial(
+                self.resolved,
+                owner_id=owner_id,
+                persona_id=persona_id,
+                ref=ref,
+                conversation_id=conversation_id,
+            )
+        )
+        if found.file.document_ref is not None:
+            try:
+                await self._repair_document(owner_id, found.file)
+            except Exception:  # noqa: BLE001 - the file is found; its document stays behind
+                _log.warning("could not bring a document to the head of {}", found.file.file_id)
+        return found
+
     # ----- the steps ------------------------------------------------------------------------
+
+    async def _save(
+        self,
+        owner_id: str,
+        commit: Callable[[], EditResult],
+        *,
+        data: bytes | None,
+        parse_result: ParseResult | None,
+        actor: FileActor,
+        what: str,
+    ) -> EditResult:
+        """Commit, then everything a committed version brings. Only ``commit`` can fail it."""
+        result = await asyncio.to_thread(commit)
+        rewritten = await asyncio.to_thread(
+            self._after_commit, owner_id, result, data, parse_result, actor, what
+        )
+        await self._requeue(owner_id, result, rewritten)
+        self._publish(owner_id, result)
+        return result
+
+    async def _repair_document(self, owner_id: str, file: FileRef) -> None:
+        """Bring a document's directory to its file's head, if it is behind it."""
+        if not await asyncio.to_thread(self._is_behind, owner_id, file):
+            return
+        store = PostgresFileVersionStore(self._engine, owner_id)
+        head = await asyncio.to_thread(store.version, file.file_id, file.head_version)
+        data = await asyncio.to_thread(
+            self._storage.get, artifact_key(owner_id, file.persona_id, head.workspace_path)
+        )
+        parse_result = await self._reparse(owner_id, data, file.display_name)
+        result = EditResult(file=file, version=head, changed=True)
+        rewritten = await asyncio.to_thread(
+            self._rewrite_document, owner_id, result, data, parse_result
+        )
+        await self._requeue(owner_id, result, rewritten)
+
+    def _is_behind(self, owner_id: str, file: FileRef) -> bool:
+        """Whether the document's ``.meta.json``, which a rewrite writes last, names an
+        earlier version than the head (none is version 1, before any edit)."""
+        document = document_service.find_document(
+            file_storage=self._storage,
+            owner_id=owner_id,
+            persona_id=file.persona_id,
+            conversation_id=str(file.conversation_id),
+            doc_ref=str(file.document_ref),
+        )
+        return document is not None and (document.file_version or 1) < file.head_version
 
     def _prepare(
         self, owner_id: str, persona_id: str, file: str, actor: FileActor
@@ -378,21 +468,22 @@ class FileEditService:
         data: bytes,
         actor: FileActor,
     ) -> EditResult:
-        """Put the new bytes (and the head's sidecar) under the path's lock, then the
-        compare-and-set and the version row, in one transaction."""
+        """The compare-and-set and the version row, then the new bytes (and the head's
+        sidecar), in one transaction under the path's lock."""
         registrar = self._registrar(owner_id, persona_id)
         content = registrar.content_at(version_path(data, target.display_name), data)
-        put_bytes = registrar.putter(content.workspace_path, data, media_type=target.media_type)
         sidecar = read_sidecar(
             self._storage, artifact_key(owner_id, persona_id, head.workspace_path)
         )
         new_key = artifact_key(owner_id, persona_id, content.workspace_path)
 
-        def put() -> None:
-            put_bytes()
+        def carry_sidecar() -> None:
             if sidecar is not None:  # the head's sidecar, with each new version (D-FV0-04)
                 write_sidecar(self._storage, new_key, sidecar)
 
+        stored = registrar.bytes_for(
+            content.workspace_path, data, media_type=target.media_type, then=carry_sidecar
+        )
         return registrar.store.append_version(
             target.file_id,
             base_version=edit.base_version,
@@ -401,7 +492,8 @@ class FileEditService:
             actor=actor.actor_id,
             conversation_id=registrar.home(actor.conversation_id),
             operations=tuple(op.model_dump(mode="json") for op in edit.operations),
-            put=put,
+            put=stored.put,
+            discard=stored.discard,
             # Review B third pass, D-1: a persona's edit never lands on a path an upload
             # or another producer's version uses.
             exclusive_path=actor.source == "persona_self",
@@ -434,13 +526,26 @@ class FileEditService:
         actor: FileActor,
         what: str,
     ) -> DocumentRef | None:
-        """A document's directory, then the audit row. Both after commit: a stale or
-        refused edit never reaches here. Returns the rewritten document, if any."""
-        rewritten = (
-            self._rewrite_document(owner_id, result, data, parse_result)
-            if data is not None
-            else None
-        )
+        """The working copy (a document's directory, or the persona's name for its file),
+        then the audit row. Both after commit: a stale or refused edit never reaches here,
+        and neither failure undoes the version or stops the other. Returns the rewritten
+        document, if any."""
+        rewritten: DocumentRef | None = None
+        try:
+            if result.file.document_ref is None:
+                self._update_name(owner_id, result.file, result.version)
+            elif data is not None:
+                rewritten = self._rewrite_document(owner_id, result, data, parse_result)
+        except Exception:  # noqa: BLE001 - the version is saved; the next resolve repairs this
+            _log.exception("a saved version's working copy was not updated", what=what)
+        try:
+            self._audit(owner_id, result, actor, what)
+        except Exception:  # noqa: BLE001 - the version is saved, with its own provenance
+            _log.exception("a saved version was not audited", what=what)
+        return rewritten
+
+    def _audit(self, owner_id: str, result: EditResult, actor: FileActor, what: str) -> None:
+        """The audit row of a user's edit; a persona's is its tool's."""
         if actor.source == "user":
             metadata = {
                 "persona_id": result.file.persona_id,
@@ -457,7 +562,29 @@ class FileEditService:
                 target=result.file.file_id,
                 metadata=metadata,
             )
-        return rewritten
+
+    def _update_name(self, owner_id: str, file: FileRef, head: FileVersion) -> None:
+        """Write the head's bytes at the persona's own name for ``file``, if it has one and
+        that still means this file, so ``file_read`` reads there what was saved."""
+        store = PostgresFileVersionStore(self._engine, owner_id)
+
+        def _write(ref: str) -> None:
+            data = self._storage.get(artifact_key(owner_id, file.persona_id, head.workspace_path))
+            self._storage.put_atomic(
+                artifact_key(owner_id, file.persona_id, ref), data, content_type=file.media_type
+            )
+
+        PersonaFileNames(self._engine, owner_id, store).update(
+            file, functools.partial(self._hash_at, owner_id, file.persona_id), _write
+        )
+
+    def _hash_at(self, owner_id: str, persona_id: str, ref: str) -> str | None:
+        """The hash of the bytes at ``ref``, or ``None`` when there is no file there."""
+        key = artifact_key(owner_id, persona_id, ref)
+        try:
+            return content_hash(self._storage.get(key)) if self._storage.exists(key) else None
+        except SandboxViolationError:
+            return None
 
     def _rewrite_document(
         self,
@@ -609,16 +736,39 @@ class FileEditService:
 
     # ----- lazy registration ----------------------------------------------------------------
 
+    def _named_by_the_persona(self, owner_id: str, persona_id: str, ref: str) -> FileRef:
+        """The file a name the persona's own tools write means now, recorded if no file has
+        those bytes yet. A name an edit could not update is brought to its file's head."""
+        store = PostgresFileVersionStore(self._engine, owner_id)
+        there = self._hash_at(owner_id, persona_id, ref)
+        if there is None:
+            raise _not_found(ref)
+        file_id = PersonaFileNames(self._engine, owner_id, store).file_for(
+            persona_id, ref, display_name=clean_name(ref), content_hash=there
+        )
+        if file_id is None:
+            return store.get_file(self._register(owner_id, persona_id, ref))
+        file = store.get_file(file_id)
+        head = store.version(file_id, file.head_version)
+        if head.content_hash != there:
+            try:
+                self._update_name(owner_id, file, head)
+            except OSError:
+                _log.warning("could not bring a persona's name to the head of {}", file_id)
+        return file
+
     def _register(self, owner_id: str, persona_id: str, ref: str) -> str:
         """Register the file a canonical ref names that no file names yet (D-FV0-02), or
         refuse.
 
-        - **Origin, fail closed** (Review B, B-H2): every lazily registered file is
-          ``uploaded``, whatever its F5 sidecar says. The sidecar sits in the persona's
-          own workspace, so a persona could have written it; the consent gate's answer
-          is never taken from it. A persona needs the grant to edit its own files from
-          before FV0. Files registered where they are produced keep the origin their
-          producer records (T9a).
+        - **Origin, fail closed** (Review B, B-H2): a file in the folders the product
+          stores a user's files in is ``uploaded``, whatever its F5 sidecar says. The
+          sidecar sits in the persona's own workspace, so a persona could have written it;
+          the consent gate's answer is never taken from it. A persona needs the grant to
+          edit its own files there from before FV0. Everywhere else only the persona's
+          tools write (:func:`~persona_api.services.file_names.is_persona_name`), so such
+          a file is one it produced. When an upload already has these bytes under this
+          name, the name means the upload, as for any persona's write (C-3).
         - **Version 1 is immutable** (Review B, B-M1): the bytes are copied to
           ``files/<hash>/<name>`` unless the path is already content-addressed (an
           ``uploads/<32 hex><ext>`` whose bytes hash to its name), so a by-name path
@@ -643,15 +793,20 @@ class FileEditService:
         ):
             raise StagedCopyError(ref)
         meta = read_sidecar(self._storage, key)
-        return registrar.register_legacy(
-            ref,
-            name=PurePosixPath(ref).name,
-            origin="uploaded",
-            source="system",
-            actor=REGISTRATION_ACTOR,
-            conversation_id=registrar.home(meta.conversation_id if meta is not None else None),
-            copy=not self._content_addressed(key, ref),
-        ).file.file_id
+        own = is_persona_name(ref)
+        try:
+            return registrar.register_legacy(
+                ref,
+                name=PurePosixPath(ref).name,
+                origin="produced" if own else "uploaded",
+                source="persona_self" if own else "system",
+                actor=persona_id if own else REGISTRATION_ACTOR,
+                conversation_id=registrar.home(meta.conversation_id if meta is not None else None),
+                copy=not self._content_addressed(key, ref),
+                exclusive_path=own,
+            ).file.file_id
+        except PathInUseError as exc:
+            return exc.file_id
 
     def _content_addressed(self, key: str, ref: str) -> bool:
         """Whether ``ref`` is ``uploads/<32 hex><ext>`` holding the bytes its name hashes."""
@@ -739,6 +894,20 @@ def file_edit_service_for(
         document_store=getattr(state, "build_document_store", None),
         index_scheduler=getattr(state, "document_index_scheduler", None),
     )
+
+
+async def _to_its_end(work: Coroutine[Any, Any, EditResult]) -> EditResult:
+    """Await ``work``, which goes on to its end when the caller is cancelled. The cancel
+    waits for it up to :data:`FINISH_WAIT_SECONDS`, then is raised."""
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            await asyncio.wait({task}, timeout=FINISH_WAIT_SECONDS)
+        if task.done() and not task.cancelled() and task.exception() is not None:
+            _log.info("a cancelled edit was not saved: {}", type(task.exception()).__name__)
+        raise
 
 
 def _is_file_id(value: str) -> bool:

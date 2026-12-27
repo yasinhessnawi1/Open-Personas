@@ -449,7 +449,7 @@ def check_the_chain(chain: Chain, case: KindCase) -> None:
         chain.pid,
         chain.conv,
     )
-    assert v2.operations[0]["op"] == case.op["op"]
+    assert chain.store().version(file_id, 2).operations[0]["op"] == case.op["op"]
     assert v2.created_at >= v1.created_at
     assert v2.workspace_path == version_path(expected, case.name)
     assert chain.bytes_at(v2.workspace_path) == expected  # what the worker's engine made

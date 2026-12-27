@@ -898,11 +898,11 @@ class TestUploadBodyIsBoundedInTime:
         assert result["status"] == 408
         assert result["consumed"] < len(chunks)
 
-    def test_a_client_that_goes_silent_is_cut_off_at_the_deadline(
+    def test_a_client_that_goes_silent_is_cut_off_after_the_longest_gap(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
 
-        monkeypatch.setattr(uploads, "MAX_UPLOAD_BODY_SECONDS", 0.5)
+        monkeypatch.setattr(uploads, "MAX_UPLOAD_GAP_SECONDS", 0.5)
         result = self._post(client.app, self._body()[:1], self._HEADERS, then_silence=True)
         assert result["status"] == 408
 
@@ -916,9 +916,23 @@ class TestUploadBodyIsBoundedInTime:
         result = self._post(client.app, chunks, self._HEADERS, gap_seconds=0.2)
         assert result["status"] == 201
 
-    def test_the_deadline_is_sixty_seconds(self) -> None:
+    def test_a_slow_body_that_keeps_arriving_outlasts_the_longest_gap(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A slow link is not a stalled one: only the wait for the next part is that short."""
 
-        assert uploads.MAX_UPLOAD_BODY_SECONDS == 60.0
+        monkeypatch.setattr(uploads, "MAX_UPLOAD_GAP_SECONDS", 0.5)
+        chunks = [*self._body()[:1], *[b"a"] * 10, *self._body()[2:]]
+        result = self._post(client.app, chunks, self._HEADERS, gap_seconds=0.1)
+        assert result["status"] == 201
+
+    def test_the_limits_let_the_largest_file_through_a_slow_link(self) -> None:
+
+        assert uploads.MAX_UPLOAD_GAP_SECONDS == 30.0
+        assert uploads.MAX_UPLOAD_BODY_SECONDS == 600.0
+        slow_link_bytes_per_second = 500_000 / 8
+        needed = uploads.MAX_UPLOAD_BODY_BYTES / slow_link_bytes_per_second
+        assert needed < uploads.MAX_UPLOAD_BODY_SECONDS
 
 
 class TestMissingParserLibrary:
@@ -1288,8 +1302,8 @@ class TestUploadsThroughTheWorkerPool:
             }
             assert _stored_files(root) == []
 
-            # The next upload works (another user's); the hostile file's owner is cooling
-            # down for a minute (F2) and is told when to come back.
+            # The next upload works, another user's and the same user's. After a second such
+            # file the owner is cooling down for a minute and is told when to come back.
             again = client.post(
                 f"/v1/personas/{_PID}/uploads",
                 headers={"Authorization": "Bearer u2"},
@@ -1297,6 +1311,17 @@ class TestUploadsThroughTheWorkerPool:
                 data={"conversation_id": "conv_u1"},
             )
             assert again.status_code == 201, again.text
+            for name, body, expected in (
+                ("memo.txt", b"The lease runs twelve months.", 201),
+                ("report2.pdf", self._bomb(tmp_path), 422),
+            ):
+                own = client.post(
+                    f"/v1/personas/{_PID}/uploads",
+                    headers=_auth(),
+                    files={"file": (name, body, "application/octet-stream")},
+                    data={"conversation_id": "conv_u1"},
+                )
+                assert own.status_code == expected, own.text
             cooling = client.post(
                 f"/v1/personas/{_PID}/uploads",
                 headers=_auth(),

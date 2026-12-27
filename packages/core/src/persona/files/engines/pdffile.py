@@ -13,8 +13,9 @@ annotation operation.
   from the nearest ancestor. Terminal fields that share one qualified name are one field.
 - **Filling a text field** sets ``/V`` and gives every widget a new appearance stream from
   pypdf's generator, so a viewer that draws stored appearances (pdf.js, pdfium) shows the
-  value. ``/NeedAppearances`` is left as the file had it: the generated appearances do not
-  need it, and a file that asked viewers to rebuild appearances still asks. Refused: a
+  value; what the old one drew around its text is kept (``_pdfbox``).
+  ``/NeedAppearances`` is left as the file had it: the generated appearances do not need
+  it, and a file that asked viewers to rebuild appearances still asks. Refused: a
   read-only field (Ff bit 1, ``field_read_only``), text past ``/MaxLen`` (``out_of_range``),
   a line break in a field without the multiline flag (Ff bit 13, ``single_line_field``),
   and characters the field's font cannot encode (``unsupported_characters``: the stored
@@ -50,6 +51,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import CorruptDocumentError
+from persona.files.engines._pdfbox import keep_box
 from persona.files.engines._text import cut, within_read_budget
 from persona.files.errors import (
     FileEditWouldDamageError,
@@ -77,8 +79,10 @@ LIMITS: tuple[str, ...] = (
     "has none).",
     "Form fields are named by their full names (parent.child); text fields and checkboxes "
     "can be filled, radio buttons, lists, signatures and buttons cannot.",
-    "A filled text field gets a new appearance, so viewers show it; nothing else on the "
-    "page changes, and every edit is added after the original bytes, which stay as they were.",
+    "A filled text field gets a new appearance, so viewers show it: the text in the field is "
+    "replaced, and the field's own background and border are kept (drawn from the colours the "
+    "field names when its stored drawing cannot be read). Nothing else on the page changes, "
+    "and every edit is added after the original bytes, which stay as they were.",
     "JavaScript in the form (calculations, formatting, checks) is never run, so a calculated "
     "field may show a stale value until the form is opened in a viewer that runs it.",
     "Comments and other annotations are counted, not shown, and never added or changed.",
@@ -577,6 +581,7 @@ def _fill(data: bytes, operations: tuple[Any, ...]) -> tuple[bytes, dict[str, An
     import pypdf  # noqa: PLC0415
 
     writer = pypdf.PdfWriter(io.BytesIO(data), incremental=True)
+    _skip_used_numbers(writer)
     form = writer._root_object.get("/AcroForm")  # noqa: SLF001 - pypdf's documented root
     form = form.get_object() if form is not None else None
     by_name = {f.name: f for f in _walk_fields(form)} if form is not None else {}
@@ -600,6 +605,23 @@ def _fill(data: bytes, operations: tuple[Any, ...]) -> tuple[bytes, dict[str, An
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue(), expected
+
+
+#: The most object numbers left unused before a new object (a file states its own size).
+_MAX_SKIPPED_NUMBERS = 10_000
+
+
+def _skip_used_numbers(writer: Any) -> None:  # noqa: ANN401
+    """Number new objects after every number the file has used.
+
+    An earlier update's cross-reference stream has a number that no table lists. pypdf would
+    give it to the next new object, and then read the old stream back in that object's
+    place: a field filled twice would lose its appearance.
+    """
+    objects = writer._objects  # noqa: SLF001 - no public way to reserve a number
+    size = _number(writer._reader.trailer.get("/Size")) or 0  # noqa: SLF001
+    missing = size - 1 - len(objects)
+    objects.extend([None] * min(max(missing, 0), _MAX_SKIPPED_NUMBERS))
 
 
 def _fill_one(
@@ -674,8 +696,14 @@ def _write_text(
             page = writer.pages[0]
         if not _encodable(form, widget, value):
             raise _refused("unsupported_characters", number, item.name[:200])
+        for key in ("/MK", "/BS"):  # each widget has its own colours and border
+            view.pop(key, None)
+            if key in widget:
+                view[NameObject(key)] = widget[key]
         stream = TextStreamAppearance.from_text_annotation(writer, page, False, form, view, widget)
         appearance = widget.get("/AP")
+        if appearance is not None:
+            keep_box(appearance.get_object().get("/N"), stream)
         rebuilt = (
             DictionaryObject(appearance.get_object())
             if appearance is not None

@@ -1,6 +1,6 @@
 /**
  * Spec FV0 T14 (D-FV0-21): a `file.version` event fires the existing Files-panel
- * refetch once per event, and reads nothing from the payload.
+ * refetch once per event, as does `resync` (events were lost), and reads nothing from the payload.
  */
 
 import { render } from "@testing-library/react";
@@ -41,9 +41,15 @@ beforeEach(() => {
 });
 
 describe("FileVersionRefresh", () => {
-  it("subscribes to file.version only", () => {
+  it("subscribes to file.version and resync only", () => {
     render(<FileVersionRefresh />);
-    expect([...handlers.keys()]).toEqual(["file.version"]);
+    expect([...handlers.keys()]).toEqual(["file.version", "resync"]);
+  });
+
+  it("refetches the Files panel when the channel lost events", () => {
+    render(<FileVersionRefresh />);
+    fire("resync");
+    expect(notify).toHaveBeenCalledOnce();
   });
 
   it("refetches the Files panel once per event", () => {

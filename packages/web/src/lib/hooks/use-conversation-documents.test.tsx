@@ -145,4 +145,76 @@ describe("useConversationDocuments", () => {
       ).toBe(calls + 1),
     );
   });
+
+  describe("with a slow answer", () => {
+    let answers: Array<(documents: unknown[]) => Promise<void>>;
+
+    beforeEach(() => {
+      answers = [];
+      globalThis.fetch = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            answers.push(async (documents) => {
+              await act(async () =>
+                resolve(
+                  new Response(JSON.stringify(documents), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" },
+                  }),
+                ),
+              );
+            });
+          }),
+      ) as unknown as typeof fetch;
+    });
+    const asked = (n: number) => waitFor(() => expect(answers).toHaveLength(n));
+    const refs = (documents: { doc_ref: string }[]) =>
+      documents.map((d) => d.doc_ref);
+
+    it("keeps a document added, and leaves out one removed, while it was on its way", async () => {
+      const { result } = renderHook(() => useConversationDocuments("conv_1"));
+      await asked(1);
+      act(() => {
+        result.current.addOptimistic(FAKE_DOC_2);
+        result.current.removeOptimistic("report-1");
+      });
+      await answers[0]([FAKE_DOC]);
+      expect(refs(result.current.documents)).toEqual(["memo-1"]);
+      expect(result.current.loading).toBe(false);
+    });
+
+    it("ignores an answer that a newer one has overtaken", async () => {
+      const { result } = renderHook(() => useConversationDocuments("conv_1"));
+      await asked(1);
+      act(() => meHandlers.get("sidebar.changed")?.());
+      await asked(2);
+      await answers[1]([{ ...FAKE_DOC, index_state: "ready" }]);
+      await answers[0]([{ ...FAKE_DOC, index_state: "indexing" }]);
+      expect(result.current.documents[0].index_state).toBe("ready");
+    });
+
+    it("never shows the previous conversation's documents in the next", async () => {
+      const { result, rerender } = renderHook(
+        ({ id }: { id: string }) => useConversationDocuments(id),
+        { initialProps: { id: "conv_1" } },
+      );
+      await asked(1);
+      act(() => result.current.addOptimistic(FAKE_DOC_2));
+      rerender({ id: "conv_2" });
+      await asked(2);
+      expect(result.current.documents).toEqual([]);
+      await answers[1]([]);
+      await answers[0]([FAKE_DOC]);
+      expect(result.current.documents).toEqual([]);
+    });
+  });
+
+  it("refreshes when the live channel lost events", async () => {
+    const { result } = renderHook(() => useConversationDocuments("conv_1"));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const spy = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+    const calls = spy.mock.calls.length;
+    act(() => meHandlers.get("resync")?.());
+    await waitFor(() => expect(spy.mock.calls.length).toBe(calls + 1));
+  });
 });

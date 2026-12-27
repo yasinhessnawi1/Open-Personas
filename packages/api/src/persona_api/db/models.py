@@ -972,10 +972,9 @@ files = Table(
         name="files_kind_check",
     ),
     CheckConstraint("head_version >= 1", name="files_head_version_check"),
-    CheckConstraint(
-        "document_ref IS NULL OR conversation_id IS NOT NULL",
-        name="files_document_ref_check",
-    ),
+    # A document's file has a conversation when it is recorded (the store's rule). There is
+    # no constraint for it: a conversation deleted by the version before files, as after a
+    # rollback, clears ``conversation_id``, and a constraint would refuse that delete.
     Index("idx_files_owner", "owner_id"),
     Index("idx_files_persona_created", "persona_id", "created_at"),
 )

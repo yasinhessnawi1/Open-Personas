@@ -369,7 +369,11 @@ def _directory_entries(
         if after > end:
             raise broken()
         raw = data[name_at:extra_at]
-        entry = zipfile.ZipInfo(raw.decode("utf-8" if flags & _UTF8_FLAG else "cp437"))
+        try:
+            entry_name = raw.decode("utf-8" if flags & _UTF8_FLAG else "cp437")
+        except UnicodeDecodeError as exc:
+            raise broken() from exc
+        entry = zipfile.ZipInfo(entry_name)
         entry.flag_bits = flags
         entry.compress_type = method
         entry.file_size = (

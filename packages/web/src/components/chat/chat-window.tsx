@@ -2,7 +2,7 @@
 
 import { ArrowUp, Square } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import { ChatCompanion } from "@/components/hologram/chat-companion";
 import {
@@ -213,6 +213,12 @@ export function ChatWindow({
   // image attachments — D-F3-X-cap-attached-state-on-conversation-switch
   // explicitly notes the two lifecycles are distinct).
   const documents = useConversationDocuments(conversationId);
+  // The list knows how far each document's index is now; the upload's answer, which the
+  // chips are made from, only how far it was then.
+  const listedDocuments = useMemo(
+    () => new Map(documents.documents.map((d) => [d.doc_ref, d])),
+    [documents.documents],
+  );
 
   // Image-attachment state + upload orchestration (T13 hook).
   // R9-051 — the success/error toast (confirming "{filename} added to this
@@ -434,6 +440,7 @@ export function ChatWindow({
                   <MessageElement
                     key={m.id}
                     message={m}
+                    listedDocuments={listedDocuments}
                     persona={persona}
                     prevMessage={i > 0 ? messages[i - 1] : undefined}
                     onRespondToProactive={
@@ -511,6 +518,8 @@ export function ChatWindow({
                       format={d.format}
                       sizeBytes={d.size_bytes ?? null}
                       pagesWithoutText={d.pages_without_text}
+                      indexState={listedDocuments.get(d.doc_ref)?.index_state}
+                      textPartial={listedDocuments.get(d.doc_ref)?.text_partial}
                       onRemove={(docRef) => void onDocumentRemove(docRef)}
                     />
                   ))}

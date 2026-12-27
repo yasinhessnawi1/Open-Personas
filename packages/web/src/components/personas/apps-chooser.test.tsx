@@ -58,6 +58,7 @@ function app(over: Partial<McpCatalogEntry> = {}): McpCatalogEntry {
 
 function renderChooser(props: {
   apps: McpCatalogEntry[];
+  tools?: string[];
   declaredTools?: string[];
   unavailableMcpServers?: string[];
   connections?: McpConnectionStatus[];
@@ -70,6 +71,7 @@ function renderChooser(props: {
     <NextIntlClientProvider locale="en" messages={messages}>
       <AppsChooser
         apps={props.apps}
+        tools={props.tools}
         declaredTools={props.declaredTools ?? []}
         unavailableMcpServers={props.unavailableMcpServers ?? []}
         connections={props.connections}
@@ -99,6 +101,37 @@ function cardFor(container: HTMLElement, text: string): HTMLElement {
 }
 
 describe("AppsChooser", () => {
+  it("offers the permission to edit uploads with its explanation, and no tool that follows another", () => {
+    const { container, onChange } = renderChooser({
+      apps: [],
+      tools: [
+        "file_write",
+        "file_inspect",
+        "file_render",
+        "file_edit",
+        "file_edit_uploads",
+      ],
+      declaredTools: ["file_write"],
+    });
+    const cards = [
+      ...container.querySelectorAll<HTMLElement>('[data-slot="tool-card"]'),
+    ];
+    expect(cards).toHaveLength(2);
+    expect(cards[0].textContent).toContain("Save a file");
+    const permission = cards[1];
+    expect(permission.textContent).toContain("Edit files you uploaded");
+
+    expand(permission);
+    const detail = permission.querySelector<HTMLElement>(
+      '[data-slot="tool-detail"]',
+    );
+    expect(detail?.textContent).toContain(
+      messages.apps.catalog.file_edit_uploads.description,
+    );
+    fireEvent.click(within(detail as HTMLElement).getByRole("button"));
+    expect(onChange).toHaveBeenCalledWith(["file_write", "file_edit_uploads"]);
+  });
+
   it("renders one card per app with the friendly display name", () => {
     const { container } = renderChooser({
       apps: [

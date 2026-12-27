@@ -191,9 +191,10 @@ SliceState = Literal["gone", "indexing", "ready", "partial"]
 #: A persona, conversation or document id as the index accepts it: no path separator, no
 #: ``..``, nothing a storage key could be steered with (fourth review finding 11). Ids are
 #: ``persona_<hex>`` / ``conv_<hex>`` in production and short slugs in the community
-#: edition and tests, so the shape is checked, not a uuid.
+#: edition and tests, so the shape is checked, not a uuid. A document id may also start with
+#: ``_``: it is made from the file's name (``document_service._make_doc_ref``).
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
-_SAFE_DOC_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
+_SAFE_DOC_REF = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$")
 
 
 def check_index_ids(*, persona_id: str, conversation_id: str, doc_ref: str) -> None:
@@ -2090,12 +2091,15 @@ class LocalDocumentIndexQueue:
                         "document index lost {} times, now failed: {}", restarts, ref.doc_ref
                     )
                     continue
-            await self.schedule(
-                owner_id=owner_id,
-                persona_id=persona_id,
-                conversation_id=conversation_id,
-                doc_ref=ref.doc_ref,
-            )
+            try:
+                await self.schedule(
+                    owner_id=owner_id,
+                    persona_id=persona_id,
+                    conversation_id=conversation_id,
+                    doc_ref=ref.doc_ref,
+                )
+            except ValueError:
+                _log.warning("a document id the index refuses: {}", ref.doc_ref)
 
     async def _run(self) -> None:
         while True:

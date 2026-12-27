@@ -5,7 +5,7 @@ One instance is bound to one owner, one persona and one conversation, with the p
 the actor (``source='persona_self'``, the persona id as actor, D-FV0-20). It is built per
 tool dispatch from the request's sandbox context, so a cached toolbox stays scoped.
 
-- **Resolve** goes through :meth:`FileEditService.resolved`: a file id, or a workspace ref
+- **Resolve** goes through :meth:`FileEditService.open_ref`: a file id, or a workspace ref
   under the shared rule (an uploaded file first, then the conversation's, then the most
   recent, D-FV0-23 as amended), registering a ref no file names yet.
 - **Reads** (inspect, render) read the named version's bytes and run the kind's engine in
@@ -87,8 +87,7 @@ class PersonaFileGateway:
         return FileListing(files=tuple(files), truncated=more)
 
     async def resolve(self, ref: str) -> ResolvedRef:
-        return await asyncio.to_thread(
-            self._service.resolved,
+        return await self._service.open_ref(
             owner_id=self._owner,
             persona_id=self._persona,
             ref=ref,

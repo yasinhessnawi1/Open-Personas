@@ -62,6 +62,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import (
@@ -117,6 +118,7 @@ __all__ = [
     "UPLOAD_WAIT_SECONDS",
     "WORKERS_ENV_VAR",
     "WORKER_ENV_ALLOWLIST",
+    "WORKER_ENV_FIXED",
     "WORKER_MODULE",
     "DocumentParseBudgetError",
     "DocumentParseCooldownError",
@@ -227,6 +229,11 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+#: What every worker's environment has, whatever the api's own says. openpyxl loads numpy,
+#: whose math library otherwise takes address space for a thread per processor, about 40 MB
+#: each, out of :data:`MEMORY_LIMIT_BYTES`.
+WORKER_ENV_FIXED: Mapping[str, str] = MappingProxyType({"OPENBLAS_NUM_THREADS": "1"})
+
 #: Said to the person when a document takes more than a worker's limits to read.
 TOO_MUCH_WORK: str = (
     "This document takes too long to read. Split it into smaller files, or save a simpler "
@@ -292,8 +299,10 @@ def _refusal(error: WorkerError, kind: str) -> PersonaError | None:
 
 
 def worker_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """The environment a worker gets: only :data:`WORKER_ENV_ALLOWLIST`."""
-    return {key: value for key, value in environ.items() if key.upper() in WORKER_ENV_ALLOWLIST}
+    """The environment a worker gets: only :data:`WORKER_ENV_ALLOWLIST` of ``environ``, and
+    :data:`WORKER_ENV_FIXED`."""
+    allowed = {k: v for k, v in environ.items() if k.upper() in WORKER_ENV_ALLOWLIST}
+    return {**allowed, **WORKER_ENV_FIXED}
 
 
 def workers_from_env() -> int:

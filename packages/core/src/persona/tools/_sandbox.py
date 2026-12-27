@@ -65,6 +65,7 @@ __all__ = [
     "protected_write_refusal",
     "read_file_under_root",
     "read_nofollow_bytes",
+    "replace_file_nofollow",
     "require_path_segment",
     "resolve_request_sandbox_root",
     "resolve_sandbox_path",
@@ -226,7 +227,9 @@ def write_nofollow_bytes(
         final_component_only=final_component_only,
     )
     try:
-        os.write(fd, data)
+        left = memoryview(data)
+        while left:  # the system may take less than it was given
+            left = left[os.write(fd, left) :]
     finally:
         os.close(fd)
 
@@ -313,6 +316,25 @@ def delete_regular_file_nofollow(
         return False
     path.unlink()
     return True
+
+
+def replace_file_nofollow(source: Path, target: Path, *, root: Path) -> None:
+    """Put ``source`` in the place of ``target`` in one step (both in the same folder).
+
+    A rename replaces a link at ``target``; it never follows one. What is left is a folder
+    above it: on Windows every component below ``root`` is checked for a link right before
+    the rename, and on POSIX the folders carry the guarantee of :func:`open_nofollow`, which
+    is about the final component. That check and the rename are two steps on Windows.
+
+    Raises:
+        OSError: a link refused, or any other filesystem error.
+        ValueError: the two are not in the same folder.
+    """
+    if source.parent != target.parent:
+        msg = "a file is only replaced by one from its own folder"
+        raise ValueError(msg)
+    make_dirs_nofollow(target.parent, root=root)
+    os.replace(source, target)  # noqa: PTH105 - the module works with os calls throughout
 
 
 def iter_regular_files_nofollow(base: Path) -> Iterator[tuple[Path, int]]:

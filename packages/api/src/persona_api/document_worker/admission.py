@@ -19,9 +19,11 @@ nothing bounded the uploads. This service bounds the owner:
   Past :data:`WORKER_SECONDS_BUDGET` within the last :data:`BUDGET_WINDOW_SECONDS`, the
   owner's parses (uploads and re-parses alike) answer 429 ``parse_budget_exhausted``
   until enough of that time has left the window.
-- **A cooldown after a limit.** A job that ended at a worker limit (killed by the
-  deadline, the CPU or memory limit, a crash, or a reply the api cannot read) bars its
-  owner for :data:`COOLDOWN_SECONDS`: 429 ``parse_cooldown``.
+- **A cooldown after a second limit.** A job ends at a worker limit when it is killed by
+  the deadline, the CPU or memory limit, or a crash, or when the api cannot read its reply.
+  One such file is that file's problem: the owner's other files are still read. A second one
+  while the owner is suspect (below) bars them for :data:`COOLDOWN_SECONDS`: 429
+  ``parse_cooldown``.
 - **Suspect owners go last.** For :data:`SUSPECT_SECONDS` after a limit, the owner is
   suspect (:meth:`DocumentAdmission.is_suspect`): the pool hands them a worker only when
   no other owner is waiting for one (third security review finding 2).
@@ -72,8 +74,8 @@ WORKER_SECONDS_BUDGET: float = 180.0
 #: The sliding window the budget is counted over.
 BUDGET_WINDOW_SECONDS: float = 600.0
 
-#: How long an owner waits after one of their files ended at a worker limit. A hostile
-#: file costs its owner the job's seconds (up to the 60 s deadline) plus this.
+#: How long an owner waits after a second of their files ended at a worker limit within
+#: :data:`SUSPECT_SECONDS`. Each such file also costs its owner the job's seconds.
 COOLDOWN_SECONDS: float = 60.0
 
 #: How long after a limit an owner's parses wait behind every other owner's.
@@ -102,7 +104,7 @@ class DocumentParseBudgetError(PersonaError):
 
 
 class DocumentParseCooldownError(PersonaError):
-    """This owner's last file ended at a worker limit; ``retry_after_seconds`` in context."""
+    """Two of this owner's files ended at a worker limit; ``retry_after_seconds`` in context."""
 
 
 class DocumentUploadsArrivingError(PersonaError):
@@ -250,7 +252,7 @@ class DocumentAdmission:
             now = self._clock()
             until = self._cooldown_until.get(owner_id)
             if until is not None and now < until:
-                msg = "a file of yours could not be read within the limits; try again shortly"
+                msg = "files of yours could not be read within the limits; try again shortly"
                 raise DocumentParseCooldownError(
                     msg,
                     context={
@@ -385,13 +387,14 @@ class DocumentAdmission:
     def charge(self, owner_id: str, seconds: float, *, hit_limit: bool) -> None:
         """Record a finished job: the worker seconds it cost, and whether it hit a limit.
 
-        A limit starts the owner's cooldown and makes them suspect.
+        A limit makes the owner suspect; one that finds them suspect starts their cooldown.
         """
         with self.lock:
             now = self._clock()
             self._spent_locked(owner_id, now).append((now, max(0.0, seconds)))
             if hit_limit:
-                self._cooldown_until[owner_id] = now + self._cooldown
+                if now < self._suspect_until.get(owner_id, now):
+                    self._cooldown_until[owner_id] = now + self._cooldown
                 self._suspect_until[owner_id] = now + self._suspect_seconds
 
     def is_suspect(self, owner_id: str) -> bool:

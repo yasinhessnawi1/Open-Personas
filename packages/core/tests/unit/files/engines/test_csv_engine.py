@@ -406,3 +406,41 @@ def test_any_candidate_delimiter_in_a_value_quotes_it(value: str, write: object)
 def test_a_value_with_no_delimiter_is_still_written_bare() -> None:
     out = CSV.apply(b"name;amount\r\nAda;10\r\n", edit("csv", _set(2, 2, "-12.5"))).data
     assert out == b"name;amount\r\nAda;-12.5\r\n"
+
+
+# ----- decimal commas -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("data", "delimiter", "first"),
+    [
+        (b"A;1,50\nB;2,50\n", ";", ("A", "1,50")),
+        (b"1,5;2,5;3,5\n4,5;5,5;6,5\n", ";", ("1,5", "2,5", "3,5")),
+        (b"1,5\t2,5\n4,5\t5,5\n", "\t", ("1,5", "2,5")),
+        (b"1,5|2,5\n", "|", ("1,5", "2,5")),
+        (b'"Hansen, Ola";1,50\n"Berg, Kari";2,50\n', ";", ("Hansen, Ola", "1,50")),
+        (b"1,2,3\n4,5,6\n", ",", ("1", "2", "3")),  # plain comma file
+        (b"a;b,c\nd;e,f\n", ",", ("a;b", "c")),  # these commas are no decimals
+        (b"1;2,3\n4,5\n", ",", ("1;2", "3")),  # the semicolon is not in every row
+        (b'"a","b;c"\n"d","e;f"\n', ",", ("a", "b;c")),
+    ],
+)
+def test_a_decimal_comma_is_not_taken_for_the_delimiter(
+    data: bytes, delimiter: str, first: tuple[str, ...]
+) -> None:
+    read = CSV.inspect(data, None)
+    assert isinstance(read, CsvRead)
+    assert (read.delimiter, read.rows[0].cells) == (delimiter, first)
+    assert not read.has_header or delimiter == ","
+
+
+def test_a_new_row_takes_the_semicolon_of_a_file_with_decimal_commas() -> None:
+    op = edit("csv", {"op": "append_row", "cells": ["C", "3,50"]}, _set(1, 2, "9"))
+    assert CSV.apply(b"A;1,50\nB;2,50\n", op).data == b'A;9\nB;2,50\nC;"3,50"\n'
+
+
+def test_a_long_file_with_decimal_commas_is_read_by_its_whole_records() -> None:
+    row = b"x" * 9_000 + b";1,5\n"
+    read = CSV.inspect(row * 12, None)
+    assert isinstance(read, CsvRead)
+    assert read.delimiter == ";"

@@ -1847,7 +1847,7 @@ export interface paths {
     };
     /**
      * List File Versions
-     * @description Every version of the file, oldest first.
+     * @description The file's versions after version ``after``, oldest first, without operations.
      */
     get: operations["list_file_versions_v1_personas__persona_id__files__file_id__versions_get"];
     put?: never;
@@ -4663,7 +4663,8 @@ export interface components {
     };
     /**
      * FileVersions
-     * @description Every version of a file, oldest first.
+     * @description A page of a file's versions, oldest first, each without its operations. There are
+     *     more when the last one is older than ``file.head_version``: ask again ``after`` it.
      */
     FileVersions: {
       file: components["schemas"]["FileRef"];
@@ -10152,7 +10153,10 @@ export interface operations {
   };
   list_file_versions_v1_personas__persona_id__files__file_id__versions_get: {
     parameters: {
-      query?: never;
+      query?: {
+        after?: number;
+        limit?: number;
+      };
       header?: never;
       path: {
         /** @description A persona id: persona_ followed by 32 lower-case hex digits. */

@@ -312,17 +312,29 @@ class SheetXml:
         top, bottom = rows[0].number, rows[-1].number
         return f"{a1(top, left)}:{a1(bottom, right)}"
 
-    def style_of(self, row: int, column: int) -> int | None:
-        """The style index of the cell, 0 when it names none, or None when it is not there."""
+    def styles_in(self, row: int) -> dict[int, int]:
+        """The style index of every cell in the row, by column; 0 when a cell names none."""
         index = self.find_row(row)
         rows = self.rows
         if index >= len(rows) or rows[index].number != row or rows[index].empty:
-            return None
+            return {}
+        found = {}
         for cell in self.cells(rows[index]):
-            if cell.column == column:
-                style = attributes(cell.attrs).get("s", "0")
-                return int(style) if style.isascii() and style.isdigit() else 0
-        return None
+            style = attributes(cell.attrs).get("s", "0")
+            found[cell.column] = int(style) if style.isascii() and style.isdigit() else 0
+        return found
+
+    def merged(self) -> list[tuple[int, int, int, int]]:
+        """The merged ranges (``<mergeCell ref>``, after ``sheetData`` in the schema)."""
+        found = []
+        for tag in tags(self.data, self.after_sheet_data):
+            if tag.local == b"mergeCell" and not tag.closing:
+                box = parse_range(attributes(tag.attrs).get("ref", ""))
+                if box is not None:
+                    found.append(box)
+            elif tag.local == b"mergeCells" and tag.closing:
+                break
+        return found
 
     def sheet_protected(self) -> bool:
         """Whether ``<sheetProtection sheet="1">`` (a child of the worksheet, after

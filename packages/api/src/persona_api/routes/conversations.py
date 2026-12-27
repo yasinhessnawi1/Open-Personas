@@ -275,7 +275,7 @@ async def delete_conversation(
     file_storage = getattr(request.app.state, "file_storage", None)
     # Spec FV0 T9b (the owner's option A): every document's file in the conversation,
     # uploaded or made for it, goes BEFORE the row, with the bytes no other file
-    # references. ``files_document_ref_check`` refuses the row delete otherwise. A produced
+    # references, so no document file is left without its conversation. A produced
     # file without a doc ref keeps D-FV0-04: the row delete only clears its home. Also
     # before the documents' objects (Spec FV0 T11): an edit landing meanwhile then finds
     # its file gone after writing and removes what it wrote (the resurrection guard).

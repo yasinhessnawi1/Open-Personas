@@ -55,6 +55,7 @@ UnsupportedReason = Literal[
     "shared_formula_master",
     "table_header",
     "in_pivot_table",
+    "merged_cell",
     "unsupported_layout",
     "sheet_protected",
     "workbook_protected",
@@ -155,6 +156,10 @@ REFUSAL_SENTENCES: dict[str, str] = {
     "sheet_referenced": (
         "Formulas, names or other parts of this workbook refer to that sheet by name, and "
         "renaming it would break them, so it is not renamed."
+    ),
+    "merged_cell": (
+        "That cell is hidden under a merged range, so a value there would never show; write "
+        "to the top left cell of the range instead."
     ),
     "unsupported_layout": (
         "This part of the file is written in a way the editor does not change safely, so it "

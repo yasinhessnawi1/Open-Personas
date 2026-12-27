@@ -419,7 +419,7 @@ def test_the_consent_seam_runs_before_any_worker_and_refuses_with_nothing_record
 
 
 def test_a_put_that_fails_records_no_version(world: _World) -> None:
-    """The bytes go in before the compare-and-set: a version never names bytes not there."""
+    """The put is in the version's transaction: a version never names bytes not there."""
     ref = world.upload("notes.txt", b"a\n", "text/plain")
     real = world.state.file_storage
 
@@ -427,10 +427,9 @@ def test_a_put_that_fails_records_no_version(world: _World) -> None:
         def __getattr__(self, name: str) -> Any:  # noqa: ANN401
             return getattr(real, name)
 
-        def put(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
-            if "/files/" in key:
-                raise OSError
-            return str(real.put(key, data, content_type=content_type))
+        def put_atomic(self, key: str, *_args: Any, **_kwargs: Any) -> str:  # noqa: ANN401
+            assert "/files/" in key
+            raise OSError
 
     with pytest.raises(OSError):  # noqa: PT011 - the storage's own failure, untouched
         world.edit(

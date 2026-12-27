@@ -21,7 +21,11 @@ import {
 } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { ApiError, createApiClient, unwrap } from "@/lib/api/client";
-import { type AppPresentation, presentApp } from "@/lib/apps/app-labels";
+import {
+  type AppPresentation,
+  chooseableTools,
+  presentApp,
+} from "@/lib/apps/app-labels";
 import { cn } from "@/lib/utils";
 import { AppSetupForm } from "./app-setup-form";
 import { type AppState, deriveAppState, isAppEnabled } from "./app-state";
@@ -108,7 +112,10 @@ export function AppsChooser({
 
   // Built-in tools resolved to friendly labels once (the shared app-labels map).
   const toolItems = useMemo(
-    () => tools.map((name) => ({ name, ...presentApp(name, t) }) as ToolItem),
+    () =>
+      chooseableTools(tools).map(
+        (name) => ({ name, ...presentApp(name, t) }) as ToolItem,
+      ),
     [tools, t],
   );
 
@@ -140,7 +147,7 @@ export function AppsChooser({
     [apps, q],
   );
 
-  if (tools.length === 0 && apps.length === 0) {
+  if (toolItems.length === 0 && apps.length === 0) {
     return <p className="text-sm text-muted-foreground">{t("empty")}</p>;
   }
 

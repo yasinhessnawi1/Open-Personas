@@ -194,6 +194,94 @@ def _sheet_name(name: str) -> str:
     return name
 
 
+#: The longest formula Excel opens, in characters.
+_MAX_FORMULA_CHARS = 8_192
+_CLOSES = {"(": ")", "{": "}"}
+_CURLY_QUOTES = "\u201c\u201d\u201e"
+#: A comma outside every bracket joins references, so a number after it is a decimal part
+#: (``1:1``, a whole row, is a reference).
+_DECIMAL_COMMA = re.compile(r",\s*[0-9]+(?![0-9:])")
+
+
+def formula_problem(formula: str) -> str | None:
+    """Why ``formula`` is not one a workbook file can hold, as a sentence that says how to
+    write it, or None.
+
+    A file stores every formula in one form, whatever language the spreadsheet application
+    speaks: commas between arguments, a point in decimals. An application that meets
+    another form reports the workbook as damaged and removes the formula. This checks the
+    form alone: nothing is evaluated, and an unknown function name is not looked up.
+    """
+    if not formula.startswith("="):
+        return "a formula starts with '='"
+    if len(formula) > _MAX_FORMULA_CHARS:
+        return f"a formula is at most {_MAX_FORMULA_CHARS} characters; split it over more cells"
+    if not formula[1:].strip():
+        return "a formula needs something after '=', for example =SUM(A1:A9)"
+    open_brackets: list[str] = []
+    outside: list[str] = []  # the formula outside every bracket, quoted text left out
+    position = 1
+    while position < len(formula):
+        char = formula[position]
+        position += 1
+        if char in "\"'[":
+            end = _quoted_end(formula, position, char)
+            if end is None:
+                return _UNCLOSED[char]
+            position, char = end, "x"  # a value or a name stands here
+        elif char in _CURLY_QUOTES:
+            return _UNCLOSED['"']
+        elif char in _CLOSES:
+            open_brackets.append(_CLOSES[char])
+            char = "x"
+        elif char in ")}]":
+            if not open_brackets or open_brackets.pop() != char:
+                return _UNCLOSED["["]
+            char = "x"
+        elif char == ";" and "}" not in open_brackets:
+            return "separate a formula's arguments with commas, for example =SUM(A1,A2)"
+        if not open_brackets:
+            outside.append(char)
+    if open_brackets:
+        return _UNCLOSED["["]
+    plain = "".join(outside).strip()
+    if _DECIMAL_COMMA.search(plain):
+        return "write a decimal number in a formula with a point, for example =1.5*A1"
+    if plain[0] in "=<>*/^&,%" or plain[-1] in "=<>*/^&,+-":
+        return "a formula has a value on both sides of an operator, for example =A1+B1"
+    return None
+
+
+_UNCLOSED = {
+    '"': 'text in a formula stands between straight double quotes, for example =A1="yes"',
+    "'": "a sheet name with spaces stands between single quotes, for example ='My sheet'!A1",
+    "[": "every opening bracket in a formula needs its closing bracket, for example =SUM(A1:A9)",
+}
+
+
+def _quoted_end(formula: str, position: int, opener: str) -> int | None:
+    """Where the quoted text, quoted name or square brackets opened before ``position`` end.
+
+    A doubled quote is a quote; inside square brackets an apostrophe escapes a character.
+    """
+    depth = 1
+    while position < len(formula):
+        char = formula[position]
+        position += 1
+        if opener == "[":
+            if char == "'":
+                position += 1
+            elif char in "[]":
+                depth += 1 if char == "[" else -1
+                if not depth:
+                    return position
+        elif char == opener:
+            if formula[position : position + 1] != opener:
+                return position
+            position += 1
+    return None
+
+
 #: One line of a text file (no line break in it).
 _Line = Annotated[str, Field(max_length=MAX_WRITE_CHARS), AfterValidator(_one_line)]
 
@@ -351,9 +439,9 @@ class CellWrite(_Op):
             if self.value is not None:
                 msg = "a cell gets a value or a formula, not both"
                 raise ValueError(msg)
-            if not self.formula.startswith("="):
-                msg = "a formula starts with '='"
-                raise ValueError(msg)
+            problem = formula_problem(self.formula)
+            if problem is not None:
+                raise ValueError(problem)
         return self
 
 

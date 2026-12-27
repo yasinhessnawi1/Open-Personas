@@ -123,6 +123,13 @@ def test_a_size_carried_in_a_zip64_extra_field_is_read_from_it() -> None:
 # --------------------------------------------------------------------------- refusals
 
 
+def test_a_name_marked_utf8_that_is_not_utf8_is_refused() -> None:
+    data = _zip([("[Content_Types].xml", _CONTENT_TYPES), ("word/média.xml", b"<a/>")])
+    broken = data.replace("é".encode(), b"\xff\xff")
+    assert broken != data, "precondition: the name was in the archive"
+    assert _reason(broken) == "not_a_zip"
+
+
 def test_bytes_that_are_not_a_zip_are_refused() -> None:
     assert _reason(b"not an archive at all") == "not_a_zip"
 

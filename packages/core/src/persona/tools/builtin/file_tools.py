@@ -8,9 +8,11 @@ conversation, with the persona as the actor (``source='persona_self'``). A ref r
 the shared rule (an uploaded file first, then the conversation's, then the most recent), and
 a ref no file names yet is registered on first use.
 
-- ``file_inspect`` returns the kind's read through a window (the contract's read shape), and
-  the kind's operations, so the next edit can name them. With no file it lists the files the
-  persona can see in this conversation (``scope="persona"`` for all of them).
+- ``file_inspect`` returns the kind's read through a window (the contract's read shape, cut
+  to a size a turn can carry, with a sentence that names the next window:
+  :mod:`persona.tools.builtin._inspect_view`), and the kind's operations, so the next edit
+  can name them. With no file it lists the files the persona can see in this conversation
+  (``scope="persona"`` for all of them).
 - ``file_render`` returns the bounded text view (at most 64 KiB).
 - ``file_edit`` takes ``base_version`` (the version the persona read) and the kind's
   operations. A stale base returns the head and asks for a re-read; a refusal carries its
@@ -27,7 +29,6 @@ A gateway provider that returns ``None`` (no request scope) makes every tool fai
 
 from __future__ import annotations
 
-import json
 import typing
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -60,6 +61,8 @@ from persona.files.windows import WINDOW_TYPE_BY_KIND, ReadWindow
 from persona.logging import get_logger
 from persona.schema.tools import ToolResult
 from persona.tools.audit import ToolAuditEvent, ToolAuditLogger
+from persona.tools.builtin._inspect_view import SIDE_LISTS, fit_inspection
+from persona.tools.builtin._inspect_view import compact as _compact
 from persona.tools.protocol import AsyncTool, tool
 
 if TYPE_CHECKING:
@@ -102,10 +105,6 @@ _NO_SCOPE = (
     "FileToolsUnavailable: the files of this conversation cannot be reached from here "
     "(no request scope). Nothing was read or changed."
 )
-
-
-def _compact(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def _models(annotation: object) -> list[type[BaseModel]]:
@@ -208,6 +207,15 @@ def _invalid(tool_name: str, what: str, exc: ValidationError) -> ToolResult:
     )
 
 
+def _invalid_skip(kind: str, name: str) -> ToolResult:
+    known = ", ".join(SIDE_LISTS.get(kind, ())) or "none"
+    return ToolResult(
+        tool_name=FILE_INSPECT_TOOL_NAME,
+        content=f"Invalid skip: {name[:40]!r} is not a list of a {kind} file (its lists: {known}).",
+        is_error=True,
+    )
+
+
 def make_file_inspect_tool(*, gateway_provider: FileGatewayProvider) -> AsyncTool:
     """Build ``file_inspect`` (read-only; self-knowledge, D-FV0-26)."""
 
@@ -217,7 +225,9 @@ def make_file_inspect_tool(*, gateway_provider: FileGatewayProvider) -> AsyncToo
             "Read a file the user shared or you made, before editing it: give `file` (its "
             "path or file id) to get its version, its content through a window (optional "
             '`window`, e.g. {"start_line": 1, "line_count": 200}) and the operations '
-            "`file_edit` accepts for it. With no `file`, list the files in this "
+            "`file_edit` accepts for it. A long file comes in parts: `more` says how to read "
+            "on, and `skip` leaves out the first entries of a list that has no window, e.g. "
+            '{"tables": 3}. With no `file`, list the files in this '
             'conversation (`scope`: "persona" for all of yours).'
         ),
     )
@@ -226,6 +236,7 @@ def make_file_inspect_tool(*, gateway_provider: FileGatewayProvider) -> AsyncToo
         window: dict[str, Any] | None = None,
         version: int | None = None,
         scope: Literal["conversation", "persona"] = "conversation",
+        skip: dict[str, int] | None = None,
     ) -> ToolResult:
         gateway = gateway_provider()
         if gateway is None:
@@ -241,6 +252,9 @@ def make_file_inspect_tool(*, gateway_provider: FileGatewayProvider) -> AsyncToo
                     tool_name=FILE_INSPECT_TOOL_NAME, content=_compact(payload), data=payload
                 )
             resolved = await gateway.resolve(file)
+            unknown = set(skip or ()) - set(SIDE_LISTS.get(resolved.file.kind, ()))
+            if unknown:
+                return _invalid_skip(resolved.file.kind, sorted(unknown)[0])
             inspection = await gateway.inspect(
                 resolved.file.file_id,
                 window=_window(resolved.file.kind, window),
@@ -253,10 +267,17 @@ def make_file_inspect_tool(*, gateway_provider: FileGatewayProvider) -> AsyncToo
         payload = {
             "file": _file_view(inspection.file),
             "version": inspection.version,
-            "read": inspection.read.model_dump(mode="json"),
             "edit_with": operation_vocabulary(inspection.file.kind),
         }
-        return ToolResult(tool_name=FILE_INSPECT_TOOL_NAME, content=_compact(payload), data=payload)
+        shown = fit_inspection(
+            payload, inspection.read, windowed=window is not None, skip=skip or {}
+        )
+        return ToolResult(
+            tool_name=FILE_INSPECT_TOOL_NAME,
+            content=_compact(shown),
+            truncated=bool(shown["read"].get("truncated")),
+            data=shown,
+        )
 
     return file_inspect
 

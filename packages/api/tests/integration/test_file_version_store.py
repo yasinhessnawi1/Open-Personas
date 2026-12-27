@@ -198,11 +198,15 @@ def test_rollback_and_provenance_on_postgres(seeded: Engine, app_engine: Engine)
     )
     restored = store.rollback(file_id, base_version=2, to_version=1, source="user", actor="user_a")
     versions = store.versions(file_id)
-    assert [(v.version, v.source, v.actor, v.operations, v.restored_from) for v in versions] == [
-        (1, "persona_self", "p_user_a", (), None),
-        (2, "persona_self", "p_user_a", operations, None),
-        (3, "user", "user_a", (), 1),
+    assert [(v.version, v.source, v.actor, v.restored_from) for v in versions] == [
+        (1, "persona_self", "p_user_a", None),
+        (2, "persona_self", "p_user_a", None),
+        (3, "user", "user_a", 1),
     ]
+    # A list leaves the operations out; one version read by its number has them.
+    assert [v.operations for v in versions] == [(), (), ()]
+    assert [store.version(file_id, n).operations for n in (1, 2, 3)] == [(), operations, ()]
+    assert [v.version for v in store.versions(file_id, after=1, limit=1)] == [2]
     assert (restored.version.content_hash, restored.version.workspace_path) == (
         versions[0].content_hash,
         versions[0].workspace_path,
@@ -521,3 +525,99 @@ def test_a_persona_edit_is_kept_off_an_uploads_path_but_may_share_its_own(
     dotless = "fıles/" + _content(1).workspace_path.split("/", 1)[1]
     assert not store.remove_if_unreferenced("p_user_a", dotless, lambda: removed.append("x"))
     assert removed == []
+
+
+def test_a_refused_write_puts_nothing_and_a_failed_put_is_taken_back(
+    seeded: Engine, app_engine: Engine
+) -> None:
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    did: list[str] = []
+    hooks: dict[str, Any] = {
+        "put": lambda: did.append("put"),
+        "discard": lambda: did.append("discard"),
+    }
+    with pytest.raises(PersonaNotFoundError):
+        _create(store, conversation_id="c_gone", put=hooks["put"])
+    file_id = _create(store)
+    with pytest.raises(StaleFileVersionError):
+        store.append_version(
+            file_id,
+            base_version=7,
+            content=_content(2),
+            source="user",
+            actor="user_a",
+            put=hooks["put"],
+        )
+    assert did == []
+
+    def _full() -> None:
+        did.append("put")
+        raise OSError
+
+    with pytest.raises(OSError):  # noqa: PT011 - the storage's own failure
+        store.append_version(
+            file_id,
+            base_version=1,
+            content=_content(2),
+            source="user",
+            actor="user_a",
+            put=_full,
+            discard=hooks["discard"],
+        )
+    assert did == ["put", "discard"]
+    assert _rows(seeded, file_id) == (1, [(1, "p_user_a")])
+
+
+def test_a_personas_delete_waits_for_a_version_being_stored(
+    seeded: Engine, app_engine: Engine
+) -> None:
+    """The new file's row holds its persona, so an erasure removes the persona's folder only
+    after the bytes are in it."""
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    order: list[str] = []
+    deleted = threading.Event()
+
+    def _erase() -> None:
+        with seeded.begin() as conn:
+            conn.execute(text("DELETE FROM personas WHERE id = 'p_user_a'"))
+        order.append("deleted")
+        deleted.set()
+
+    eraser = threading.Thread(target=_erase)
+
+    def _put() -> None:
+        eraser.start()
+        assert not deleted.wait(1)
+        order.append("stored")
+
+    _create(store, put=_put)
+    eraser.join(10)
+    assert order == ["stored", "deleted"]
+    with seeded.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM files")).scalar_one() == 0
+
+
+def test_a_personas_name_moves_to_what_it_wrote_last(app_engine: Engine) -> None:
+    from persona_api.services.file_names import PersonaFileNames
+
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    names = PersonaFileNames(app_engine, "user_a", store)
+    first = _create(store, content=_content(1))
+    _create(store, content=_content(2), origin="uploaded", source="user", actor="user_a")
+
+    def _means(n: int) -> str | None:
+        return names.file_for(
+            "p_user_a",
+            "out/budget.xlsx",
+            display_name="budget.xlsx",
+            content_hash=_content(n).content_hash,
+        )
+
+    assert _means(1) == first
+    assert store.names([first]) == {
+        first: ("out/budget.xlsx", frozenset({_content(1).content_hash}))
+    }
+    assert _means(2) is None  # the user's upload of those bytes is not the persona's
+    second = _create(store, content=_content(3))
+    assert _means(3) == second
+    assert store.names([first, second]).keys() == {second}

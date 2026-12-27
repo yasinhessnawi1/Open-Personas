@@ -216,3 +216,37 @@ def test_write_file_under_root_refuses_any_dotdot_part(layout: tuple[Path, Path]
         with pytest.raises(ValueError, match="not inside the workspace root"):
             write_file_under_root(escape, b"X", root=root)
     assert not (root.parent / "x.txt").exists()
+
+
+def test_a_file_is_replaced_in_one_step_and_a_link_in_its_place_is_not_followed(
+    tmp_path: Path,
+) -> None:
+    from persona.tools._sandbox import replace_file_nofollow
+
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"keep")
+    root = tmp_path / "root"
+    root.mkdir()
+    new, target = root / "new.tmp", root / "a.txt"
+    new.write_bytes(b"new")
+    try:
+        target.symlink_to(outside)
+    except OSError:  # Windows without the right to make links
+        target.write_bytes(b"old")
+    replace_file_nofollow(new, target, root=root)
+    assert target.read_bytes() == b"new"
+    assert not target.is_symlink()
+    assert not new.exists()
+    assert outside.read_bytes() == b"keep"
+
+
+def test_a_file_from_another_folder_replaces_nothing(tmp_path: Path) -> None:
+    from persona.tools._sandbox import replace_file_nofollow
+
+    (tmp_path / "b").mkdir()
+    new, target = tmp_path / "new.tmp", tmp_path / "b" / "a.txt"
+    new.write_bytes(b"new")
+    target.write_bytes(b"old")
+    with pytest.raises(ValueError, match="own folder"):
+        replace_file_nofollow(new, target, root=tmp_path)
+    assert target.read_bytes() == b"old"

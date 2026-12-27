@@ -94,11 +94,14 @@ _MULTIPART_OVERHEAD_BYTES: int = 64 * 1024
 #: The most bytes an upload request body may carry (D-FV0-08, review item 6).
 MAX_UPLOAD_BODY_BYTES: int = image_service.MAX_UPLOAD_BYTES + _MULTIPART_OVERHEAD_BYTES
 
-#: The longest an upload's body may take to arrive (second security review F7). A
-#: client trickling a byte at a time otherwise holds a connection and a request slot
-#: for as long as it likes. Sixty seconds carries the full 20 MiB at about 2.8 Mbit/s;
-#: a slower link can still send a smaller file.
-MAX_UPLOAD_BODY_SECONDS: float = 60.0
+#: The longest an upload may go without any of its body arriving (second security review
+#: F7): a client that goes silent otherwise holds a connection and a request slot.
+MAX_UPLOAD_GAP_SECONDS: float = 30.0
+
+#: The longest an upload's whole body may take to arrive, however steadily it trickles. Ten
+#: minutes carries the full 20 MiB at about 0.3 Mbit/s, so a slow link is not refused, and one
+#: person can hold at most ``MAX_BODIES_PER_OWNER`` connections for that long.
+MAX_UPLOAD_BODY_SECONDS: float = 600.0
 
 #: The rate-limit bucket uploads count against, checked before the body is read.
 _UPLOAD_RATE_LIMIT_KEY = "default"
@@ -110,7 +113,10 @@ def _too_slow() -> HTTPException:
         detail={
             "error": "upload_too_slow",
             "detail": "the upload took too long to arrive",
-            "context": {"max_seconds": str(int(MAX_UPLOAD_BODY_SECONDS))},
+            "context": {
+                "max_seconds": str(int(MAX_UPLOAD_BODY_SECONDS)),
+                "max_gap_seconds": str(int(MAX_UPLOAD_GAP_SECONDS)),
+            },
         },
     )
 
@@ -170,8 +176,9 @@ def _counting_receive(
 
     :data:`MAX_UPLOAD_BODY_BYTES` bounds a chunked body, or one whose ``Content-Length``
     lies: the count is of bytes actually received, whatever the headers said.
-    :data:`MAX_UPLOAD_BODY_SECONDS` bounds how long the whole body may take, from the
-    first read, however slowly it trickles; a read that would wait past it is cut off.
+    :data:`MAX_UPLOAD_GAP_SECONDS` bounds the wait for each next part, and
+    :data:`MAX_UPLOAD_BODY_SECONDS` how long the whole body may take, from the first read,
+    however slowly it trickles; a read that would wait past either is cut off.
     Once the body is complete, ``on_body_done`` runs, and later reads (a disconnect
     check) pass straight through.
     """
@@ -190,7 +197,7 @@ def _counting_receive(
         if remaining <= 0:
             raise _too_slow()
         try:
-            message = await asyncio.wait_for(receive(), remaining)
+            message = await asyncio.wait_for(receive(), min(remaining, MAX_UPLOAD_GAP_SECONDS))
         except TimeoutError:
             raise _too_slow() from None
         if message.get("type") == "http.request":

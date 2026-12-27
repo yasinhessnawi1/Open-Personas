@@ -92,7 +92,27 @@ describe("uploadErrorMessage", () => {
       refusal("index_backlog_full"),
       "several of your documents are still being indexed",
     ],
-    [429, refusal("parse_cooldown"), "Try again in a minute"],
+    [
+      429,
+      refusal("parse_cooldown", {
+        reason: "parse_cooldown",
+        retry_after_seconds: "42",
+      }),
+      "lease.pdf was not read, because one of your files took too long to read just now. Attach it again in 1 minute.",
+    ],
+    [
+      429,
+      refusal("parse_budget_exhausted", {
+        reason: "parse_budget_exhausted",
+        retry_after_seconds: "541",
+      }),
+      "Attach it again in 10 minutes.",
+    ],
+    [
+      408,
+      refusal("upload_too_slow", { max_seconds: "60" }),
+      "The connection was too slow to upload lease.pdf in time. Attach a smaller file, or try again on a faster connection.",
+    ],
     [500, { error: "internal_error" }, "couldn't be uploaded"],
   ])("says what a %i means: %j", (status, body, sentence) => {
     const message = uploadErrorMessage(
@@ -103,6 +123,17 @@ describe("uploadErrorMessage", () => {
 
     expect(message).toContain(sentence);
     expect(message).not.toContain("for the log");
+  });
+
+  it.each([
+    ["the header when the body names no wait", 150, "in 3 minutes"],
+    ["a minute when neither names one", null, "in 1 minute."],
+  ])("takes the wait from %s", (_name, retryAfter, sentence) => {
+    const error = new ApiError(429, refusal("parse_budget_exhausted"), {
+      ...RATE,
+      retryAfter,
+    });
+    expect(uploadErrorMessage(error, FILE, t)).toContain(sentence);
   });
 
   it("says that the connection was lost when there was no answer", () => {

@@ -17,12 +17,15 @@ ownership and RLS hold the same way for all of them:
   however many first resolves race.
 
 Every put runs inside the store's transaction, under the path's race lock (T10's ruling):
-take the lock, put the bytes, insert the version row, commit. A delete of another file that
-named the same content-addressed bytes takes the same lock to check and remove them, so it
-either sees this file's row (and keeps the bytes) or ran first (and this put restores them).
+take the lock, check, insert the rows, put the bytes, commit. A refused file stores nothing,
+and one that fails after its put is taken back (:class:`VersionBytes`). A delete of another
+file that named the same content-addressed bytes takes the same lock to check and remove
+them, so it either sees this file's row (and keeps the bytes) or ran first (and this put
+restores them).
 
-A put whose registration then fails leaves a content-addressed object that nothing names: a
-harmless duplicate, as D-FV0-19 allows.
+A version's bytes are written once: a path that already holds them is left alone, and
+anything else goes in whole or not at all (``FileStorage.put_atomic``), so no later write,
+crash or full disk damages a stored version.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ from persona.files.paths import (
 )
 from persona.media_types import media_type_for
 
+from persona_api.services.artifact_metadata import SIDECAR_SUFFIX
 from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.file_version_store import PostgresFileVersionStore
 
@@ -57,6 +61,8 @@ __all__ = [
     "VERSIONS_PREFIX",
     "FileRegistrar",
     "ProtectedNameError",
+    "VersionBytes",
+    "clean_name",
     "content_hash",
     "registrar_for",
     "version_path",
@@ -73,7 +79,7 @@ def content_hash(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
-def _clean_name(name: str) -> str:
+def clean_name(name: str) -> str:
     """The display name a version's path ends in: the last path segment, with no control
     character, at most 255 characters, never empty."""
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
@@ -108,7 +114,44 @@ def _persona_path_refusal(path: str) -> str | None:
 
 def version_path(data: bytes, name: str) -> str:
     """The workspace-relative path of a version: ``files/<hash>/<name>``."""
-    return f"{VERSIONS_PREFIX}/{content_hash(data)}/{_clean_name(name)}"
+    return f"{VERSIONS_PREFIX}/{content_hash(data)}/{clean_name(name)}"
+
+
+class VersionBytes:
+    """One version's bytes on their way into storage: what the version store runs, under
+    the path's lock, to :meth:`put` them, and to :meth:`discard` them if the version is not
+    recorded after all. ``then`` runs right after the put (a sidecar's write)."""
+
+    def __init__(
+        self,
+        storage: FileStorage,
+        key: str,
+        data: bytes,
+        *,
+        media_type: str,
+        then: Callable[[], object] | None = None,
+    ) -> None:
+        self._storage = storage
+        self._key = key
+        self._data = data
+        self._media_type = media_type
+        self._then = then
+        self._created = False
+
+    def put(self) -> None:
+        """Store the bytes, unless they are there already."""
+        there = self._storage.exists(self._key)
+        if not there or content_hash(self._storage.get(self._key)) != content_hash(self._data):
+            self._storage.put_atomic(self._key, self._data, content_type=self._media_type)
+            self._created = True
+        if self._then is not None:
+            self._then()
+
+    def discard(self) -> None:
+        """Remove what :meth:`put` stored, never bytes that were there before it."""
+        if self._created:
+            self._storage.delete(self._key)
+            self._storage.delete(self._key + SIDECAR_SUFFIX)
 
 
 class FileRegistrar:
@@ -149,9 +192,10 @@ class FileRegistrar:
         self, data: bytes, name: str, *, media_type: str | None = None
     ) -> VersionContent:
         """Put ``data`` at ``files/<hash>/<name>`` through ``FileStorage`` (D-FV0-18), now.
-        Registration puts through :meth:`putter` instead, under the race lock."""
+        Registration hands :meth:`bytes_for` to the store instead, under the race lock."""
         content = self.content_at(version_path(data, name), data)
-        self.putter(content.workspace_path, data, media_type=media_type or _media_type(name))()
+        media = media_type or _media_type(name)
+        self.bytes_for(content.workspace_path, data, media_type=media).put()
         return content
 
     @staticmethod
@@ -161,11 +205,18 @@ class FileRegistrar:
             workspace_path=relative, content_hash=content_hash(data), size_bytes=len(data)
         )
 
-    def putter(self, relative: str, data: bytes, *, media_type: str) -> Callable[[], object]:
-        """The put of ``data`` at ``relative`` through ``FileStorage``, for the store to run
-        inside its transaction, under the path's lock."""
+    def bytes_for(
+        self,
+        relative: str,
+        data: bytes,
+        *,
+        media_type: str,
+        then: Callable[[], object] | None = None,
+    ) -> VersionBytes:
+        """``data`` for the version path ``relative``, for the store to put inside its
+        transaction, under the path's lock."""
         key = artifact_key(self._owner, self._persona, relative)
-        return lambda: self._storage.put(key, data, content_type=media_type)
+        return VersionBytes(self._storage, key, data, media_type=media_type, then=then)
 
     def register_new(  # noqa: PLR0913 - a file's identity and provenance
         self,
@@ -243,6 +294,7 @@ class FileRegistrar:
         conversation_id: str | None = None,
         document_ref: str | None = None,
         copy: bool = False,
+        exclusive_path: bool = False,
     ) -> EditResult:
         """Register a file from before FV0 the first time it is met (D-FV0-02).
 
@@ -251,42 +303,41 @@ class FileRegistrar:
         overwritten by an edit, or any by-name path, which may change: Review B, B-M1):
         then its bytes are put at ``files/<hash>/<name>`` first.
         Idempotent and race-safe: the store's ``register_legacy``. Under the race lock the
-        copy is put; a path recorded in place is put back only if a racing delete removed
-        it (it may be a by-name path, so bytes that are there are never overwritten).
+        copy is put; a path recorded in place is content-addressed, and is put back only if
+        a racing delete removed it. ``exclusive_path`` is as for the store's.
         """
         key = artifact_key(self._owner, self._persona, ref)
         data = self._storage.get(key)
         media = media_type or _media_type(name)
         content = self.content_at(version_path(data, name) if copy else ref, data)
-        put_back = self.putter(content.workspace_path, data, media_type=media)
-        put = put_back if copy else (lambda: None if self._storage.exists(key) else put_back())
+        # A copied file keeps its F5 sidecar beside version 1, so the Files list still
+        # shows it in its conversation (D-FV0-04). Listing only: origin never comes
+        # from a sidecar (Review B, B-H2).
         sidecar = read_sidecar(self._storage, key) if copy and document_ref is None else None
-        if sidecar is not None:
-            # A copied file keeps its F5 sidecar beside version 1, so the Files list still
-            # shows it in its conversation (D-FV0-04). Listing only: origin never comes
-            # from a sidecar (Review B, B-H2).
-            put_bytes, sidecar_key = (
-                put,
-                artifact_key(self._owner, self._persona, content.workspace_path),
-            )
-
-            def put() -> None:
-                put_bytes()
-                write_sidecar(self._storage, sidecar_key, sidecar)
-
+        sidecar_key = artifact_key(self._owner, self._persona, content.workspace_path)
+        stored = self.bytes_for(
+            content.workspace_path,
+            data,
+            media_type=media,
+            then=None
+            if sidecar is None
+            else (lambda: write_sidecar(self._storage, sidecar_key, sidecar)),
+        )
         return self._store.register_legacy(
             persona_id=self._persona,
             legacy_ref=ref,
             origin=origin,
             kind=kind_for_name(name),
-            display_name=_clean_name(name),
-            media_type=media_type or _media_type(name),
+            display_name=clean_name(name),
+            media_type=media,
             content=content,
             source=source,
             actor=actor,
             conversation_id=conversation_id,
             document_ref=document_ref,
-            put=put,
+            put=stored.put,
+            discard=stored.discard,
+            exclusive_path=exclusive_path,
         )
 
     def _create(  # noqa: PLR0913 - a file's identity and provenance
@@ -314,26 +365,20 @@ class FileRegistrar:
             if refused is not None:
                 raise ProtectedNameError(content.workspace_path, refused)
         media = media_type or _media_type(name)
-        put = self.putter(content.workspace_path, data, media_type=media)
-        if then is not None:
-            put_bytes, after = put, then
-
-            def put() -> None:
-                put_bytes()
-                after()
-
+        stored = self.bytes_for(content.workspace_path, data, media_type=media, then=then)
         return self._store.create_file(
             persona_id=self._persona,
             origin=origin,
             kind="other" if kind_other else kind_for_name(name),
-            display_name=_clean_name(name),
+            display_name=clean_name(name),
             media_type=media,
             content=content,
             source=source,
             actor=actor,
             conversation_id=conversation_id,
             document_ref=document_ref,
-            put=put,
+            put=stored.put,
+            discard=stored.discard,
             exclusive_path=persona_write,
         )
 

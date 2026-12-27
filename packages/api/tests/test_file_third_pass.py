@@ -167,7 +167,8 @@ def test_no_module_writes_an_f5_sidecar_but_the_one_writer() -> None:
     writes a key ending in the F5 suffix."""
     src = Path(__file__).resolve().parents[1] / "src" / "persona_api"
     writes = re.compile(
-        r"(\.put\(|write_nofollow_bytes\(|put_if_absent\().*(\bSIDECAR_SUFFIX\b|f5\.json)"
+        r"(\.put\(|write_nofollow_bytes\(|put_if_absent\(|put_atomic\()"
+        r".*(\bSIDECAR_SUFFIX\b|f5\.json)"
     )
     offenders = [
         f"{path.relative_to(src)}:{number}"

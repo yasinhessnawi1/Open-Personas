@@ -11,6 +11,7 @@ import pytest
 from persona_api.document_worker.admission import (
     BUDGET_WINDOW_SECONDS,
     COOLDOWN_SECONDS,
+    SUSPECT_SECONDS,
     WORKER_SECONDS_BUDGET,
     DocumentAdmission,
     DocumentParseBudgetError,
@@ -41,6 +42,7 @@ def test_the_proposed_numbers() -> None:
     assert WORKER_SECONDS_BUDGET == 180.0
     assert BUDGET_WINDOW_SECONDS == 600.0
     assert COOLDOWN_SECONDS == 60.0
+    assert SUSPECT_SECONDS == 600.0
 
 
 class TestTheWorkerTimeBudget:
@@ -84,8 +86,19 @@ class TestTheWorkerTimeBudget:
 
 
 class TestTheCooldown:
-    def test_a_job_that_hit_a_limit_bars_its_owner(self, clock: _Clock) -> None:
+    def test_one_file_that_hit_a_limit_does_not_bar_the_owners_other_files(
+        self, clock: _Clock
+    ) -> None:
         admission = _admission(clock)
+        admission.charge("u1", 2.0, hit_limit=True)
+        admission.check("u1")
+        admission.begin_upload("u1").release()
+        assert admission.is_suspect("u1")  # the owner still goes last
+
+    def test_a_second_limit_soon_after_the_first_bars_its_owner(self, clock: _Clock) -> None:
+        admission = _admission(clock)
+        admission.charge("u1", 2.0, hit_limit=True)
+        clock.now += SUSPECT_SECONDS - 1
         admission.charge("u1", 2.0, hit_limit=True)
         clock.now += COOLDOWN_SECONDS - 1
         with pytest.raises(DocumentParseCooldownError) as caught:
@@ -93,8 +106,16 @@ class TestTheCooldown:
         assert caught.value.context == {"reason": "parse_cooldown", "retry_after_seconds": "1"}
         admission.check("u2")
 
+    def test_a_second_limit_long_after_the_first_counts_as_a_first(self, clock: _Clock) -> None:
+        admission = _admission(clock)
+        admission.charge("u1", 2.0, hit_limit=True)
+        clock.now += SUSPECT_SECONDS
+        admission.charge("u1", 2.0, hit_limit=True)
+        admission.check("u1")
+
     def test_the_owner_is_admitted_again_once_it_ends(self, clock: _Clock) -> None:
         admission = _admission(clock)
+        admission.charge("u1", 2.0, hit_limit=True)
         admission.charge("u1", 2.0, hit_limit=True)
         clock.now += COOLDOWN_SECONDS
         admission.check("u1")
@@ -219,6 +240,7 @@ class TestBodiesArriving:
 class TestSuspectOwners:
     def test_a_limit_makes_the_owner_suspect_beyond_the_cooldown(self, clock: _Clock) -> None:
         admission = _admission(clock, suspect_seconds=300)
+        admission.charge("u1", 1.0, hit_limit=True)
         admission.charge("u1", 1.0, hit_limit=True)
         clock.now += COOLDOWN_SECONDS
         admission.check("u1")  # the cooldown is over

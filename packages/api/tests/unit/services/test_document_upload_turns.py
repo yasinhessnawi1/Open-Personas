@@ -76,8 +76,20 @@ async def test_only_so_many_uploads_of_one_owner_wait() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_file_that_hit_a_limit_ends_the_wait_of_the_ones_behind_it() -> None:
+async def test_a_file_that_hit_a_limit_does_not_refuse_the_ones_behind_it() -> None:
     admission = DocumentAdmission()
+    first = await admission.upload_in_turn("u1")
+    behind = asyncio.create_task(admission.upload_in_turn("u1"))
+    await asyncio.sleep(0.01)
+    admission.charge("u1", 60.0, hit_limit=True)
+    first.release()
+    (await behind).release()
+
+
+@pytest.mark.asyncio
+async def test_a_second_file_that_hit_a_limit_ends_the_wait_of_the_ones_behind_it() -> None:
+    admission = DocumentAdmission()
+    admission.charge("u1", 1.0, hit_limit=True)
     first = await admission.upload_in_turn("u1")
     behind = asyncio.create_task(admission.upload_in_turn("u1"))
     await asyncio.sleep(0.01)

@@ -21,9 +21,10 @@ export type MeEventType =
 
 /**
  * Spec FV0 T14 (D-FV0-21): the `file.version` payload, the server's frozen
- * `FileVersionEvent`. A file has a new version, committed. FV0's consumer uses only
- * the type (it refetches the Files panel); the ids are carried for FV1's open
- * editor. Never trusted as state, and no version bytes are cached from it.
+ * `FileVersionEvent`. A file has a new version, committed. The Files panel
+ * refetches on the type alone; its open preview uses the ids to ask the server whether
+ * the file it shows changed. Never trusted as state, and no version bytes are cached
+ * from it.
  */
 export interface FileVersionEventData {
   v: 1;

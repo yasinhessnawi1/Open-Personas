@@ -197,17 +197,20 @@ def test_a_by_name_artifact_no_file_names_is_still_deleted(world: _World) -> Non
     assert not Path(f"{target}.f5.json").exists()
 
 
-def test_version_bytes_no_row_names_are_refused_not_deleted(world: _World) -> None:
-    """Bytes under files/ are deleted only with their file: an orphan copy left by a
-    transaction that failed stays (a harmless duplicate), and a case variant of the
-    folder is the same folder on a case-insensitive disk."""
+def test_an_object_no_row_names_is_deleted_by_its_one_spelling(world: _World) -> None:
+    """Bytes under files/ that no version names were left by a write or a delete that
+    failed. They are listed, so they can be deleted; a case variant of the folder is the
+    same folder on a case-insensitive disk, and deletes nothing."""
     orphan = world.workspace / world.owner / world.pid / "files" / ("a" * 32) / "x.txt"
     orphan.parent.mkdir(parents=True)
     orphan.write_bytes(b"orphan\n")
-    for spelling in (f"files/{'a' * 32}/x.txt", f"Files/{'a' * 32}/x.txt"):
-        r = world.client.delete(f"/v1/personas/{world.pid}/artifacts/{spelling}")
-        assert r.status_code in (404, 409), (spelling, r.text)
+    url = f"/v1/personas/{world.pid}/artifacts"
+    r = world.client.delete(f"{url}/Files/{'a' * 32}/x.txt")
+    assert r.status_code == 404, r.text
     assert orphan.read_bytes() == b"orphan\n"
+    r = world.client.delete(f"{url}/files/{'a' * 32}/x.txt")
+    assert r.status_code == 204, r.text
+    assert not orphan.exists()
 
 
 # ----- lazy registration (B-M1) ----------------------------------------------------------

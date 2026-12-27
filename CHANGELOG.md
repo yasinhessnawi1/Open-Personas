@@ -47,12 +47,17 @@ Per-spec entries are added by the close-out phase of each spec.
   in place: a cell set, a paragraph reworded, a field filled, lines replaced. What
   the edit does not touch is kept as it was, and a file that cannot be changed
   safely (tracked changes, macros, a signature, a protected sheet) is refused with
-  the reason instead of being damaged. Every change is a new version you can see,
-  with who made it and what it did, and any earlier version can be brought back.
-  Nothing is overwritten.
+  the reason instead of being damaged. Every change is kept as a new version, with
+  who made it and what it did, and nothing is overwritten. The app shows the latest
+  version. Seeing the earlier ones and bringing one back is possible through the api
+  for now, not yet in the app.
 - **A file you uploaded is yours until you say otherwise.** A persona edits it
   only once you grant it `file_edit_uploads` in its tools. Without that it says so
-  plainly and changes nothing.
+  plainly and changes nothing. Only you give that permission: a persona drafted,
+  refined or recommended for by the app never comes with it.
+- **A persona reads a long file in parts.** Looking into a big spreadsheet or document
+  before a change takes a small part of it first, so one changed cell does not cost a
+  whole workbook of reading.
 - **Two edits of the same file never silently overwrite each other.** An edit names
   the version it was made from. If the file has changed since, the edit is refused
   with the current version, so the persona reads it again and redoes its change.
@@ -518,17 +523,11 @@ Per-spec entries are added by the close-out phase of each spec.
   once more before a later yes counts. A plain "no" or "stop" still means just that. The
   note is also there in the last answer of a turn that used up its tool calls or corrected a refused
   tool, which had lost the person's name too, and in every step and closing summary of a longer run.
-- **Attaching a PDF, Word document or spreadsheet to a chat now works in the hosted app.** The
-  libraries that read them were installed for the tests but never in the hosted
-  app, so every such upload failed, and the message you saw was
-  `error: [object Object]`. They now ship with the api (the new
-  `persona-core[documents]` extra, which also covers scanned PDFs), and when an
-  upload is refused the message says why.
 - **A document can no longer slow down or crash the app.** Every uploaded file is read
-  in a separate process with its own limits: 1 GiB of memory, 30 seconds of CPU, and
-  it is stopped after 60 seconds. A file that hits a limit is refused with a clear
-  message and the next upload is unaffected. A document yields at most four million
-  characters of text, and a scanned PDF at most four page images.
+  in a separate process with its own limits: 1 GiB of memory, 60 seconds of CPU, and
+  it is stopped after 90 seconds. A file that hits a limit is refused with a clear
+  message and your next upload is read as usual. A document can have about 150,000
+  words, at most two million characters.
 - **Long documents are indexed in the background.** Uploading a long document used to
   hold the request while the whole document was made searchable, which could take
   minutes and most of the server. The upload now returns at once, the document shows
@@ -543,15 +542,17 @@ Per-spec entries are added by the close-out phase of each spec.
   to be indexed at once. Still to be verified on the hosted servers: whether the
   quarter-core cap is low enough for their shared processors.
 - **Your persona now says when it cannot use all of a document:** still being
-  indexed, only partly indexed, could not be indexed, only partly read, or a scanned
-  document whose pages it cannot see.
+  indexed, only partly indexed, could not be indexed, only partly read, or a scan that
+  an earlier version stored, whose pages it cannot see.
 - **One person's uploads cannot hold up everyone else's.** People take turns when
-  documents queue to be read. An upload waits at most 15 seconds for its turn before
-  you are asked to try again shortly. Each person has one upload being read at a
-  time, two arriving at once, and 3 minutes of reading time in any 10 minutes; after
-  a file that hit a limit, that person waits a minute and then goes behind everyone
-  else for ten minutes. Uploads past these limits, or past the request rate limit,
-  are refused before the file is received.
+  documents queue to be read. Each person has one upload being read at a time and two
+  arriving at once. The next ones wait for their turn, up to a minute, before you are
+  asked to try again shortly. Each person has 3 minutes of reading time in any 10
+  minutes. After a file that hit a limit, that person goes behind everyone else for ten
+  minutes, and a second such file in that time means a wait of a minute. An upload past
+  the request rate limit is refused before the file is received.
+- **A slow connection can upload a large file.** An upload may take up to ten minutes to
+  arrive. It is stopped only when nothing of it arrives for 30 seconds.
 - **A file too large gets one clear answer.** An image, a document or a file attached to
   a task that is over the 20 MB limit is refused with "The file is too large: the upload
   limit is 20 MB." For API clients this is now always 413 `upload_too_large` (an image

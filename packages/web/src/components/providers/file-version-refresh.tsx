@@ -5,9 +5,12 @@
  * channel (a file got a new version, by the user or the persona, edit or rollback)
  * fires the existing Files-panel refetch, {@link notifyConversationFilesChanged}.
  *
+ * `resync` fires it too: the channel lost events, and a new version may be one of them.
+ *
  * Refetch only: the event's ids are not read here, nothing is trusted from it, and no
- * version bytes are cached on the client (Review B). FV1's open editor will consume
- * the ids. Mounted once inside {@link MeEventsProvider}.
+ * version bytes are cached on the client (Review B). The open Files preview reads the ids
+ * to ask whether its file changed (`use-followed-file.ts`). Mounted once inside
+ * {@link MeEventsProvider}.
  */
 
 import { useMeEvent } from "@/components/providers/me-events-provider";
@@ -20,5 +23,6 @@ export function onFileVersion(): void {
 
 export function FileVersionRefresh() {
   useMeEvent("file.version", onFileVersion);
+  useMeEvent("resync", onFileVersion);
   return null;
 }

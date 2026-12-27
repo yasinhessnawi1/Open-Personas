@@ -30,7 +30,9 @@ artifacts / uploads / images.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -44,9 +46,9 @@ from persona.tools._sandbox import (
     make_dirs_nofollow,
     open_nofollow,
     read_nofollow_bytes,
+    replace_file_nofollow,
     require_path_segment,
     resolve_sandbox_path,
-    write_nofollow_bytes,
 )
 
 from persona_api.workspace_paths import require_relative_path
@@ -86,6 +88,10 @@ class StorageObject:
     size: int
 
 
+#: An atomic put's file before it takes its name. A crash can leave one behind: no list
+#: shows it, and it goes with its folder.
+_UNFINISHED = re.compile(r"\.put-[0-9a-f]{32}\.tmp")
+
 #: Windows opens files in text mode without it; 0 on POSIX.
 _O_BINARY: int = getattr(os, "O_BINARY", 0)
 
@@ -116,6 +122,11 @@ class FileStorage(Protocol):
 
     def put(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
         """Store ``data`` at ``key``; return ``key`` as the ref."""
+        ...
+
+    def put_atomic(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+        """As :meth:`put`, but a reader, a crash or a full disk finds either all of ``data``
+        at ``key`` or what was there before. For bytes that nothing else can restore."""
         ...
 
     def get(self, key: str) -> bytes:
@@ -184,8 +195,36 @@ class LocalFileStorage:
         _ = content_type  # POSIX FS carries type via the extension; unused here.
         resolved = self._resolve(key)
         make_dirs_nofollow(resolved.parent, root=self._root)
-        write_nofollow_bytes(resolved, data, root=self._root)
+        self._write(resolved, data, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY)
         return key
+
+    def put_atomic(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+        _ = content_type
+        resolved = self._resolve(key)
+        make_dirs_nofollow(resolved.parent, root=self._root)
+        unfinished = resolved.with_name(f".put-{uuid.uuid4().hex}.tmp")
+        try:
+            self._write(
+                unfinished, data, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, sync=True
+            )
+            replace_file_nofollow(unfinished, resolved, root=self._root)
+        except BaseException:
+            delete_regular_file_nofollow(unfinished, root=self._root)
+            raise
+        return key
+
+    def _write(self, path: Path, data: bytes, flags: int, *, sync: bool = False) -> None:
+        """Write all of ``data`` through the no-follow opener: one write may take only a
+        part of it, on a nearly full disk for one."""
+        fd = open_nofollow(path, flags, root=self._root)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+            if sync:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def put_if_absent(self, key: str, data: bytes, *, content_type: str | None = None) -> bool:
         """Create ``key`` with ``data`` only when nothing is there (``O_EXCL``, never
@@ -194,17 +233,9 @@ class LocalFileStorage:
         resolved = self._resolve(key)
         make_dirs_nofollow(resolved.parent, root=self._root)
         try:
-            fd = open_nofollow(
-                resolved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, root=self._root
-            )
+            self._write(resolved, data, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY)
         except FileExistsError:
             return False
-        try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view) :]
-        finally:
-            os.close(fd)
         return True
 
     def get(self, key: str) -> bytes:
@@ -227,6 +258,8 @@ class LocalFileStorage:
         base = self._resolve(prefix)
         stem = prefix.rstrip("/")
         for path, size in iter_regular_files_nofollow(base):
+            if _UNFINISHED.fullmatch(path.name):
+                continue
             # Key = ``{prefix}/{path-relative-to-base}`` — computed against ``base``
             # (the resolved prefix dir) so the store-root symlink canonicalisation
             # (/tmp → /private/tmp) never breaks ``relative_to``.
@@ -303,6 +336,9 @@ class S3FileStorage:
         ctype = content_type or media_type_for(key)
         self._client.put_object(Bucket=self._bucket, Key=key, Body=data, ContentType=ctype)
         return key
+
+    def put_atomic(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+        return self.put(key, data, content_type=content_type)  # an object is put whole
 
     def put_if_absent(self, key: str, data: bytes, *, content_type: str | None = None) -> bool:
         """Create ``key`` only when no object is there: a conditional put

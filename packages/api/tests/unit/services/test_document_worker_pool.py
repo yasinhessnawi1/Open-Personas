@@ -27,6 +27,7 @@ from persona.documents.errors import (
 from persona_api.document_worker import pool as pool_module
 from persona_api.document_worker.pool import (
     WORKER_ENV_ALLOWLIST,
+    WORKER_ENV_FIXED,
     DocumentParseBudgetError,
     DocumentParseCooldownError,
     DocumentParserBusyError,
@@ -133,11 +134,10 @@ class TestAHostileFileKillsOnlyItsWorker:
                 "limit": "deadline",
             }
             assert pool.worker_pids == ()
-            # The next upload works; the hostile file's owner is cooling down (F2).
-            parsed = await _parse(pool, memo, owner="u2")
-            assert parsed.full_text == "The lease runs for twelve months."
-            with pytest.raises(DocumentParseCooldownError):
-                await _parse(pool, memo, owner="u1")
+            # The next upload works, also for the owner of the file that was refused.
+            for owner in ("u2", "u1"):
+                parsed = await _parse(pool, memo, owner=owner)
+                assert parsed.full_text == "The lease runs for twelve months."
         finally:
             await pool.aclose()
 
@@ -375,6 +375,9 @@ class TestOneOwnerCannotHoldTheWorker:
             with pytest.raises(DocumentTooLongError):
                 await _parse(pool, bomb, owner="u1")
             assert pool.admission.is_suspect("u1")
+            assert (await _parse(pool, memo, owner="u1")).full_text  # one bad file bars nothing
+            with pytest.raises(DocumentTooLongError):
+                await _parse(pool, bomb, owner="u1")
             with pytest.raises(DocumentParseCooldownError):
                 await _parse(pool, memo, owner="u1", purpose="reparse")
         finally:
@@ -548,8 +551,14 @@ class TestOnlyPlainDataCrosses:
             "PERSONA_DOC_SPREADSHEET_ROW_CAP",
             "PERSONA_DOC_PDF_NO_TEXT_LAYER_THRESHOLD",
         }
-        assert passed.keys() <= WORKER_ENV_ALLOWLIST
+        assert passed.keys() <= WORKER_ENV_ALLOWLIST | WORKER_ENV_FIXED.keys()
         assert {"PATH", "LANG"} <= passed.keys()
+
+    def test_a_worker_reads_a_workbook_with_one_math_thread(self) -> None:
+        """openpyxl loads numpy, whose math library takes address space for each thread, one
+        per processor, inside the worker's memory limit. The api's own setting never crosses."""
+        for environ in ({}, {"OPENBLAS_NUM_THREADS": "24"}):
+            assert worker_environment(environ)["OPENBLAS_NUM_THREADS"] == "1"
 
     @pytest.mark.asyncio
     async def test_the_worker_is_a_fresh_interpreter_with_only_the_allowlist(
@@ -575,7 +584,8 @@ class TestOnlyPlainDataCrosses:
             assert launch["argv"][:4] == [sys.executable, "-P", "-m", pool_module.WORKER_MODULE]
             assert "DATABASE_URL" not in launch["env"]
             assert "ANTHROPIC_API_KEY" not in launch["env"]
-            assert set(launch["env"]) <= WORKER_ENV_ALLOWLIST
+            assert set(launch["env"]) <= WORKER_ENV_ALLOWLIST | WORKER_ENV_FIXED.keys()
+            assert launch["env"]["OPENBLAS_NUM_THREADS"] == "1"
 
     def test_the_worker_imports_no_provider_sdk(self) -> None:
         probe = (

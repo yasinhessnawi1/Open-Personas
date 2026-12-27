@@ -73,7 +73,6 @@ def test_files_has_every_column_and_constraint_the_ddl_fixed() -> None:
         "files_origin_check": "origin IN ('produced', 'uploaded')",
         "files_kind_check": "kind IN ('txt','md','csv','json','xlsx','docx','pptx','pdf','other')",
         "files_head_version_check": "head_version >= 1",
-        "files_document_ref_check": "document_ref IS NULL OR conversation_id IS NOT NULL",
     }
     keys = {fk.constraint.name: fk for fk in files.foreign_keys}
     assert keys["fk_files_persona_owner"].ondelete == "CASCADE"
@@ -230,8 +229,6 @@ def test_the_community_create_path_round_trips_a_file_and_its_versions(
         ({"origin": "found"}, "files_origin_check"),
         ({"kind": "exe"}, "files_kind_check"),
         ({"head_version": 0}, "files_head_version_check"),
-        ({"document_ref": "d1"}, "files_document_ref_check"),  # produced, no conversation
-        ({"document_ref": "d1", "origin": "uploaded"}, "files_document_ref_check"),
         ({"persona_id": "nobody"}, "FOREIGN KEY"),
         ({"conversation_id": "nowhere"}, "FOREIGN KEY"),
     ],

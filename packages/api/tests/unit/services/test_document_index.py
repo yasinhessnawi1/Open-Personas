@@ -834,6 +834,19 @@ class TestThePayloadIds:
         )
         assert payload.cursor_doc_ref == doc_ref
 
+    @pytest.mark.parametrize(
+        "filename",
+        ["_notes.docx", "__init__.py", "-minutes-.txt", "...pdf", "årsplan.xlsx", "v1..2.md"]
+        + ["_" + "a" * 115 + ".txt"],
+    )
+    def test_every_ref_an_upload_makes_is_accepted(self, filename: str) -> None:
+        doc_ref = document_service._make_doc_ref(filename)
+        document_index.check_index_ids(
+            persona_id="astrid", conversation_id="conv1", doc_ref=doc_ref
+        )
+        payload = DocumentIndexJobPayload(cursor_conversation_id="conv1", cursor_doc_ref=doc_ref)
+        assert payload.cursor_doc_ref == doc_ref
+
     def test_a_persona_id_with_a_separator_is_refused(self) -> None:
         with pytest.raises(ValueError, match="persona id"):
             document_index.check_index_ids(persona_id="p/x", conversation_id="c", doc_ref="d")
@@ -1255,6 +1268,40 @@ class TestTheLocalQueue:
             queue._backlog.add(OWNER, persona_id=PERSONA, conversation_id=CONV, doc_ref=f"d{n}")
         with pytest.raises(DocumentIndexBacklogFullError):
             queue.admit(OWNER)
+
+    def test_a_document_named_with_an_underscore_first_is_indexed(
+        self, storage: LocalFileStorage, backend: _Backend, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _retrieval_doc(storage, monkeypatch, "_notes.txt")
+
+        async def _go() -> None:
+            queue = LocalDocumentIndexQueue(_deps(storage, backend))
+            queue.start()
+            await queue.pick_up(
+                owner_id=OWNER, persona_id=PERSONA, conversation_id=CONV, refs=_listed(storage)
+            )
+            await queue.join()
+            await queue.aclose()
+
+        asyncio.run(_go())
+        assert [r.index_state for r in _listed(storage)] == ["ready"]
+
+    def test_a_document_the_index_refuses_does_not_stop_the_others(
+        self, storage: LocalFileStorage, backend: _Backend, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        good = _retrieval_doc(storage, monkeypatch, "good.txt")
+        refused = good.model_copy(update={"doc_ref": ".hidden-1a2b3c4d"})
+        monkeypatch.setattr(
+            document_service, "document_original_key", lambda ref, **_: f"docs/{ref.doc_ref}.txt"
+        )
+        queue = LocalDocumentIndexQueue(_deps(storage, backend))
+        asyncio.run(
+            queue.pick_up(
+                owner_id=OWNER, persona_id=PERSONA, conversation_id=CONV, refs=[refused, good]
+            )
+        )
+        assert queue._backlog.count(OWNER) == 1
+        assert queue._backlog.has(OWNER, conversation_id=CONV, doc_ref=good.doc_ref)
 
     def test_the_local_pick_up_respects_the_cap(
         self, storage: LocalFileStorage, backend: _Backend, monkeypatch: pytest.MonkeyPatch
