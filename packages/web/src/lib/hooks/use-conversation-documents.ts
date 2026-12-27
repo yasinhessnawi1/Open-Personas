@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/auth";
+import { useMeEvent } from "@/components/providers/me-events-provider";
 import { ApiError, createApiClient, unwrap } from "@/lib/api/client";
 import type { DocumentRef } from "@/lib/upload";
 
@@ -45,7 +46,18 @@ export function useConversationDocuments(
     [getToken],
   );
 
+  // Only the newest request's answer counts, and `since` is what was added and removed
+  // here after it was sent, which that answer may not know of yet.
+  const newest = useRef(0);
+  const since = useRef({
+    added: [] as DocumentRef[],
+    removed: new Set<string>(),
+  });
+
   const refresh = useCallback(async () => {
+    newest.current += 1;
+    const asked = newest.current;
+    since.current = { added: [], removed: new Set() };
     setLoading(true);
     setError(null);
     try {
@@ -56,8 +68,14 @@ export function useConversationDocuments(
           params: { path: { conversation_id: conversationId } },
         }),
       );
-      setDocuments(refs);
+      if (asked !== newest.current) return;
+      const { added, removed } = since.current;
+      setDocuments([
+        ...refs.filter((d) => !removed.has(d.doc_ref)),
+        ...added.filter((a) => !refs.some((d) => d.doc_ref === a.doc_ref)),
+      ]);
     } catch (e) {
+      if (asked !== newest.current) return;
       // Surface ApiError so the panel can show retry; otherwise log and
       // leave the list empty (avoid breaking the chat surface on transient
       // network errors).
@@ -67,9 +85,15 @@ export function useConversationDocuments(
           : new Error(e instanceof ApiError ? e.message : String(e)),
       );
     } finally {
-      setLoading(false);
+      if (asked === newest.current) setLoading(false);
     }
   }, [conversationId, token]);
+
+  // Another conversation starts empty, not with the documents of the one before.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: on conversation switch only
+  useEffect(() => {
+    setDocuments((prev) => (prev.length === 0 ? prev : []));
+  }, [conversationId]);
 
   // Fetch on mount + on conversationId change (the sole dep, per
   // D-F3-X-cap-attached-state-on-conversation-switch).
@@ -77,13 +101,30 @@ export function useConversationDocuments(
     void refresh();
   }, [refresh]);
 
+  // D-FV0-31: the background document index publishes `sidebar.changed`
+  // (reason=document.indexed) when a document's index finishes, so a chip that
+  // read "Indexing…" updates without reopening the conversation.
+  useMeEvent("sidebar.changed", () => void refresh());
+  // An edited document keeps its place here, and its text is indexed again.
+  useMeEvent("file.version", () => void refresh());
+  // The channel lost events, and one of those may be among them.
+  useMeEvent("resync", () => void refresh());
+
   const addOptimistic = useCallback((ref: DocumentRef) => {
+    since.current = {
+      added: [...since.current.added, ref],
+      removed: since.current.removed,
+    };
     setDocuments((prev) =>
       prev.some((d) => d.doc_ref === ref.doc_ref) ? prev : [...prev, ref],
     );
   }, []);
 
   const removeOptimistic = useCallback((docRef: string) => {
+    since.current = {
+      added: since.current.added.filter((d) => d.doc_ref !== docRef),
+      removed: new Set([...since.current.removed, docRef]),
+    };
     setDocuments((prev) => prev.filter((d) => d.doc_ref !== docRef));
   }, []);
 

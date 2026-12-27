@@ -967,7 +967,7 @@ async def author_persona(
     events = authoring_service.stream_authoring_draft(
         backend,
         body.description,
-        [name for name, _ in catalog_service.list_tools()],
+        catalog_service.authoring_tool_names(),
         [name for name, _ in catalog_service.list_skills()],
         sampling=_authoring_sampling(request),
     )
@@ -1012,7 +1012,7 @@ async def refine_persona(
         body.current_yaml,
         body.question,
         body.answer,
-        [name for name, _ in catalog_service.list_tools()],
+        catalog_service.authoring_tool_names(),
         [name for name, _ in catalog_service.list_skills()],
         sampling=_authoring_sampling(request),
     )

@@ -34,7 +34,8 @@ __all__ = [
 ]
 
 
-ToolAuditAction = Literal["write", "connect", "disconnect", "execute", "server_unavailable"]
+ToolAuditAction = Literal["write", "connect", "disconnect", "execute", "server_unavailable", "edit"]
+# ``edit`` added by Spec FV0 T15 (D-FV0-20): one per committed ``file_edit``.
 # ``execute`` added per D-12-8 (spec 12 code-execution audit). The decision
 # specified additive extension at T03; the Literal was missed at the time
 # and the call sites at ``persona/sandbox/tool.py:329,369`` already pass

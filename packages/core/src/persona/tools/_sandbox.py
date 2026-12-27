@@ -62,8 +62,10 @@ __all__ = [
     "iter_regular_files_nofollow",
     "make_dirs_nofollow",
     "open_nofollow",
+    "protected_write_refusal",
     "read_file_under_root",
     "read_nofollow_bytes",
+    "replace_file_nofollow",
     "require_path_segment",
     "resolve_request_sandbox_root",
     "resolve_sandbox_path",
@@ -225,7 +227,9 @@ def write_nofollow_bytes(
         final_component_only=final_component_only,
     )
     try:
-        os.write(fd, data)
+        left = memoryview(data)
+        while left:  # the system may take less than it was given
+            left = left[os.write(fd, left) :]
     finally:
         os.close(fd)
 
@@ -312,6 +316,25 @@ def delete_regular_file_nofollow(
         return False
     path.unlink()
     return True
+
+
+def replace_file_nofollow(source: Path, target: Path, *, root: Path) -> None:
+    """Put ``source`` in the place of ``target`` in one step (both in the same folder).
+
+    A rename replaces a link at ``target``; it never follows one. What is left is a folder
+    above it: on Windows every component below ``root`` is checked for a link right before
+    the rename, and on POSIX the folders carry the guarantee of :func:`open_nofollow`, which
+    is about the final component. That check and the rename are two steps on Windows.
+
+    Raises:
+        OSError: a link refused, or any other filesystem error.
+        ValueError: the two are not in the same folder.
+    """
+    if source.parent != target.parent:
+        msg = "a file is only replaced by one from its own folder"
+        raise ValueError(msg)
+    make_dirs_nofollow(target.parent, root=root)
+    os.replace(source, target)  # noqa: PTH105 - the module works with os calls throughout
 
 
 def iter_regular_files_nofollow(base: Path) -> Iterator[tuple[Path, int]]:
@@ -685,3 +708,30 @@ def _preview(s: str, *, max_len: int = 120) -> str:
     if len(cleaned) <= max_len:
         return cleaned
     return cleaned[:max_len] + "...<truncated>"
+
+
+def protected_write_refusal(root: Path, resolved: Path) -> str | None:
+    """The refusal a persona's byte writer gives for ``resolved``, a path
+    :func:`resolve_sandbox_path` returned under ``root``, or ``None`` when it may write
+    there (Spec FV0 D-FV0-17, Review B B-H1).
+
+    The path is judged as the resolver will really write it: relative to the resolved
+    root, so no spelling of the request (``./``, ``x/../``) changes the answer. A file's
+    versions, a conversation document, content-addressed bytes and sidecars change only
+    through ``file_edit`` (:func:`persona.files.paths.protected_path_reason`).
+    """
+    from persona.files.paths import (  # noqa: PLC0415 - tools stay importable without files
+        PROTECTED_PATH_SENTENCE,
+        NonCanonicalRefError,
+        protected_path_reason,
+    )
+
+    relative = resolved.relative_to(root.resolve(strict=False)).as_posix()
+    try:
+        if protected_path_reason(relative) is None:
+            return None
+    except NonCanonicalRefError:
+        # A name no ref may use (a percent-encoded dot or slash): it could never be
+        # served, listed or deleted by its ref, so it is not written either.
+        return "SandboxViolationError: that file name is not in its plain form."
+    return f"FileEditRequired: {PROTECTED_PATH_SENTENCE}"

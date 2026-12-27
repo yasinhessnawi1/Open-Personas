@@ -17,9 +17,9 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
-from weakref import WeakValueDictionary
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -59,6 +59,8 @@ from persona_api.db.community_managed import (
     run_migrations,
 )
 from persona_api.db.engine import create_db_engine
+from persona_api.document_worker.admission import DocumentAdmission
+from persona_api.document_worker.pool import ProcessDocumentParser
 from persona_api.editions import (
     build_credits_policy,
     build_owner_resolver,
@@ -92,6 +94,7 @@ from persona_api.routes import (
     connectors,
     conversations,
     documents,
+    files,
     health,
     imagegen,
     initiative_hold,
@@ -117,12 +120,18 @@ from persona_api.services import erasure_start, persona_service
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.crisis_help import CrisisHelp
+from persona_api.services.document_index import DocumentIndexer
 from persona_api.services.erasure_ledger import ErasureLedger
 from persona_api.services.flag_report import log_effective_flags
 from persona_api.services.free_model_usage import FreeModelDailyCounter
 from persona_api.services.hologram_design_service import InlineDesigns
 from persona_api.services.model_tiers import build_free_tier_registry
+from persona_api.services.notifications_service import file_version_publisher
 from persona_api.services.origination_delivery import ChannelDeliverers
+from persona_api.services.persona_file_gateway import (
+    PersonaFileGateway,
+    build_persona_file_gateway,
+)
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
 from persona_api.services.verb_service_composition import build_conversational_verb_services
@@ -136,6 +145,10 @@ if TYPE_CHECKING:
     from persona.stores.backend import Backend
     from persona_runtime.crisis_encoder import CrisisEncoder
     from sqlalchemy import Engine
+
+    from persona_api.services.document_index import (
+        LocalDocumentIndexQueue as _LocalDocumentIndexQueue,
+    )
 
 __all__ = ["create_app"]
 
@@ -187,6 +200,15 @@ def _compose_image_backend(
             reason=str(exc),
         )
         return None
+
+
+def _file_gateway_for(
+    state: object, owner_id: str, persona_id: str, conversation_id: str | None
+) -> PersonaFileGateway | None:
+    """The persona's file gateway over this app's state (Spec FV0 T15)."""
+    return build_persona_file_gateway(
+        state, owner_id=owner_id, persona_id=persona_id, conversation_id=conversation_id
+    )
 
 
 def _e2b_api_key_present() -> bool:
@@ -456,6 +478,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # committed notification pings the bell (notification.created) — both live.
     event_channel = UserEventChannel()
     app.state.event_channel = event_channel
+    # Spec FV0 T14 (D-FV0-21): every committed file version becomes one ``file.version``
+    # event on this channel, through the edit service's ``on_version`` hook.
+    app.state.on_file_version = file_version_publisher(event_channel)
     live_sessions = ChannelLiveSessions(event_channel)
 
     # Spec K2 (T8d): thread the durable ``job_queue`` so a completed agentic run
@@ -791,6 +816,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # Fly configured + ack). The factory resolves a persona's assigned
                 # image-runtime servers through it to per-tenant /mcp URLs (acceptance #4).
                 mcp_runtime=mcp_runtime,
+                # Spec FV0 T15 (D-FV0-26): the persona's file tools, over this app's file edit
+                # service (its ``file.version`` publisher included) and worker pool, read from
+                # ``app.state`` at dispatch so the pool composed later in the lifespan is the
+                # one used.
+                file_gateway_builder=partial(_file_gateway_for, app.state),
                 # R9-353: a chat door that hands work to the worker first asks whether a live
                 # worker runs it (a failed check lets it queue; on SQLite none ever runs).
                 check_worker_presence=True,
@@ -967,6 +997,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # file_extract_queue_ready gate). workspace_root is always set.
                 sandbox_pool=sandbox_pool,
                 workspace_root=app.state.workspace_root,
+                # D-FV0-31: the background document index, on the app's one indexer
+                # thread; the parse port re-reads an older generated file's text.
+                document_indexer=app.state.document_indexer,
+                document_parser=app.state.document_parser,
                 # R9-284: the persona_erase tenant's engine (see app.state.platform_engine).
                 platform_engine=app.state.platform_engine,
             )
@@ -983,6 +1017,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             in_process_worker = None
     app.state.in_process_worker = in_process_worker
+    # D-FV0-31: who indexes retrieval documents. The jobs system when this process's
+    # worker carries ``document_ingest`` (enqueue implies handler), else an in-process
+    # queue on the same indexer thread (a community boot without the worker). None when
+    # no document store exists at all: nothing could hold the chunks.
+    document_index_queue = _build_document_index_scheduler(app, in_process_worker)
     # R9-344: voice enqueues delegated_turn jobs from its own process and cannot see this
     # worker. When a voice service is configured explicitly and no worker here carries the
     # handler (worker off, keyless boot, no tier registry, non-Postgres engine), those jobs
@@ -1258,12 +1297,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             closers["agentic runs"] = run_registry.aclose()  # S08-2
         if chat_turn_registry is not None:
             closers["chat turns"] = chat_turn_registry.aclose()  # D-P1-restart-sweep
+        # D-FV0-31: the in-process index queue (its documents resume on the next turn that
+        # sees them).
+        if document_index_queue is not None:
+            closers["document index queue"] = document_index_queue.aclose()
         await deadline.run(closers, reserve_s=_shutdown.FINAL_RESERVE_S)
         # R9-313 round 3 (N1): the connectors' HTTP client backs the channel deliverers the
         # worker's jobs send through, so it closes only once the drain above has returned.
         if embedded_connectors is not None:
             await deadline.run(
                 {"connector http client": embedded_connectors.close_http()},
+                reserve_s=_shutdown.FINAL_RESERVE_S,
+            )
+        # D-FV0-31: after the drain above, whose jobs and turns use both: the indexer thread
+        # is told to stop, and the document parse workers are killed (none run until the
+        # first upload).
+        app.state.document_indexer.close()
+        document_parser = getattr(app.state, "document_parser", None)
+        if isinstance(document_parser, ProcessDocumentParser):
+            await deadline.run(
+                {"document parse workers": document_parser.aclose()},
                 reserve_s=_shutdown.FINAL_RESERVE_S,
             )
         # Phase 3: the reserve. The sandbox pool first: an E2B sandbox not destroyed keeps
@@ -1298,7 +1351,8 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     """
     # R9-258 (D-ORCH-11-18-g): first, before anything is built. This process holds
     # every api secret in its env and shares its uid and PID namespace with the
-    # built-in MCP children; non-dumpable, its /proc/<pid>/environ is closed to them.
+    # built-in MCP children and the document parse workers (F5, second document review);
+    # non-dumpable, its memory and /proc/<pid>/environ are closed to them.
     make_non_dumpable()
     config = config or APIConfig()
 
@@ -1343,8 +1397,21 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # the lifespan hasn't run (tests hitting the app without TestClient's lifespan).
     # The lifespan re-affirms it from ``app.state.workspace_root`` (same value).
     app.state.file_storage = build_file_storage(config, Path(config.workspace_root))
-    app.state.document_slots = asyncio.Semaphore(uploads.MAX_DOCUMENTS_AT_A_TIME)
-    app.state.document_locks = WeakValueDictionary[str, asyncio.Lock]()
+    # D-FV0-31: the one port every untrusted document parse goes through (upload and the
+    # whole-inject re-parse alike): a pool of limited, killable worker processes. Workers
+    # start on first use, so building the app starts no process.
+    # F2 (second review): per-owner admission (upload leases, the worker-time budget,
+    # the cooldown) is one injected service, shared by the pool and the upload route.
+    app.state.document_admission = DocumentAdmission()
+    app.state.document_parser = ProcessDocumentParser(admission=app.state.document_admission)
+    # D-FV0-31: the one thread every document-index slice runs on (niced, one core), and the
+    # scheduler the lifespan picks. Until the lifespan runs there is no scheduler, and an
+    # upload stays ``pending`` until a turn picks it up.
+    app.state.document_indexer = DocumentIndexer()
+    # Fourth review finding 5: the embedder's first encode happens on a normal-priority
+    # thread, so its helper threads are not created at the indexer's niceness.
+    app.state.document_indexer.warm_up_with(lambda: _warm_embedder(app))
+    app.state.document_index_scheduler = None
 
     # Spec R7 (R7-D-4/6): the per-user concurrency caps ride the same edition seam —
     # ``cloud`` enforces the configured caps, ``community`` no-ops (0 = unlimited; the
@@ -1397,6 +1464,70 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     return app
 
 
+def _warm_embedder(app: FastAPI) -> None:
+    """One encode with the app's embedder, if it has one (the indexer's warm-up)."""
+    embedder = getattr(app.state, "embedder", None)
+    if embedder is not None:
+        embedder.encode(["warm up"])
+
+
+def _build_document_index_scheduler(
+    app: FastAPI, in_process_worker: object | None
+) -> _LocalDocumentIndexQueue | None:
+    """Pick the document index's scheduler (D-FV0-31); return the local queue to close.
+
+    The jobs system when the in-process worker carries ``document_ingest``; else, when a
+    document store exists, an in-process queue on the same indexer thread, started here.
+    """
+    from persona.stores.document_store import DocumentStore  # noqa: PLC0415
+
+    from persona_api.services.document_index import (  # noqa: PLC0415
+        DOCUMENT_INDEX_JOB_TYPE,
+        DocumentIndexDeps,
+        InMemoryIndexQuota,
+        JobDocumentIndexScheduler,
+        install_statement_bound,
+    )
+    from persona_api.services.document_index import (  # noqa: PLC0415
+        LocalDocumentIndexQueue as _LocalQueue,
+    )
+
+    job_types: frozenset[str] = getattr(in_process_worker, "job_types", frozenset())
+    if DOCUMENT_INDEX_JOB_TYPE in job_types and app.state.job_queue is not None:
+        app.state.document_index_scheduler = JobDocumentIndexScheduler(
+            app.state.job_queue, app.state.file_storage
+        )
+        return None
+    memory_backend = getattr(app.state, "memory_backend", None)
+    if memory_backend is None:
+        app.state.document_index_scheduler = None
+        return None
+    from persona_api.services.notifications_service import (  # noqa: PLC0415
+        publish_sidebar_changed,
+    )
+
+    event_channel = getattr(app.state, "event_channel", None)
+    install_statement_bound(getattr(memory_backend, "_engine", None))
+
+    def _indexed(owner_id: str) -> None:
+        publish_sidebar_changed(event_channel, owner_id=owner_id, reason="document.indexed")
+
+    queue = _LocalQueue(
+        DocumentIndexDeps(
+            file_storage=app.state.file_storage,
+            document_store=lambda: DocumentStore(backend=memory_backend),
+            indexer=app.state.document_indexer,
+            quota=InMemoryIndexQuota(),
+            parser=app.state.document_parser,
+            on_finished=_indexed,
+        )
+    )
+    queue.start()
+    app.state.document_index_scheduler = queue
+    _LOG.info("document index runs from the in-process queue (no jobs worker carries it)")
+    return queue
+
+
 def _build_rate_limiter(config: APIConfig, rls_engine: Engine | None) -> RateLimiter:
     """The §6 limiter, with the limits that only this app needs."""
     return build_rate_limiter(
@@ -1425,6 +1556,7 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(uploads.router)
     app.include_router(imagegen.router)
     app.include_router(artifacts.router)
+    app.include_router(files.router)  # Spec FV0 T13: files, versions, edits, rollback
     app.include_router(mcp_servers.router)  # spec 30: bring-your-own MCP
     app.include_router(memory.router)  # spec K5: the knowledge-graph UI ("Memory")
     app.include_router(connectors.router)  # spec C6: connector management front-door

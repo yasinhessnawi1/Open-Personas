@@ -25,6 +25,11 @@ from persona.schema.persona import Persona, PersonaIdentity
 from persona.schema.tools import ToolCall, ToolResult
 from persona.tasks import Contract, LegBox, SpendKind, Task, bind_leg_spend_reporter
 from persona.tasks.leg_spend import reset_leg_spend_reporter
+from persona_api.db.community import (
+    create_community_schema,
+    ensure_owner,
+    make_community_engine,
+)
 from persona_api.sandbox import SandboxRequestContext, get_sandbox_request_context
 from persona_api.sandbox.pool import SandboxPool
 from persona_api.services import task_attachment_service
@@ -33,6 +38,7 @@ from persona_api.storage import LocalFileStorage
 from persona_api.tasks.leg_runner import RuntimeFactoryLegRunnerBuilder
 from persona_runtime.agentic.run import CancelToken, RunStatus
 from persona_runtime.tier import TierConfig, TierRegistry
+from sqlalchemy import text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "runtime" / "tests"))
 from _fakes import FakeStore, ScriptedBackend  # type: ignore[import-not-found]  # noqa: E402
@@ -307,11 +313,26 @@ async def test_a_picture_made_in_a_step_is_saved_and_still_not_billed(
         image_backend=_Images(),
         credits_policy=wallet,
     )
+    # The picture is recorded as a file of the persona (Spec FV0), so there is a database.
+    engine = factory._engine = make_community_engine(tmp_path / "step.db")  # noqa: SLF001
+    create_community_schema(engine)
+    ensure_owner(engine, owner_id=_OWNER, email="step@example.test")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO personas (id, owner_id, yaml, schema_version, create_complete) "
+                "VALUES (:p, :o, '', '1.0', 1)"
+            ),
+            {"p": _PERSONA, "o": _OWNER},
+        )
 
     [result] = await _run_step(factory)
 
     assert result.is_error is False, result.content
     [saved] = result.artifacts
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT origin, kind FROM files")).all() == [("produced", "other")]
+    engine.dispose()
     folder = tmp_path / "workspace" / _OWNER / _PERSONA
     assert (folder / saved.workspace_path).read_bytes() == b"\x89PNG"
     assert wallet.mock_calls == []

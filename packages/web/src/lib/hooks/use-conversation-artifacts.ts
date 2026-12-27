@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import { createApiClient } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
@@ -55,7 +55,13 @@ export function useConversationArtifacts(
     [getToken],
   );
 
+  // Only the newest request's answer counts: two edits in a row ask twice, and a slow
+  // first answer must not put the older list back.
+  const newest = useRef(0);
+
   const refresh = useCallback(async () => {
+    newest.current += 1;
+    const asked = newest.current;
     setLoading(true);
     setError(null);
     try {
@@ -76,11 +82,12 @@ export function useConversationArtifacts(
           },
         },
       );
-      setItems(artifactsRes.data?.items ?? []);
+      if (asked === newest.current) setItems(artifactsRes.data?.items ?? []);
     } catch (e) {
+      if (asked !== newest.current) return;
       setError(e instanceof Error ? e : new Error(String(e)));
     } finally {
-      setLoading(false);
+      if (asked === newest.current) setLoading(false);
     }
   }, [personaId, conversationId, token]);
 

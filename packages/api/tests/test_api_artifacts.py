@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _document_upload import upload
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.stores.document_store import DocumentStore
 from persona_api.app import create_app
@@ -68,15 +70,11 @@ def client(
     async def _verify(token: str) -> AuthenticatedUser:
         return AuthenticatedUser(id=token, email=None)
 
-    from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
-
     app.state.verify_token = _verify
     app.state.rls_engine = None
     app.state.workspace_root = workspace_root
     app.state.file_storage = LocalFileStorage(workspace_root)  # R5-D-4: list/delete read this
-    app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=10_000, per_endpoint={}
-    )
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=10_000)
 
     def _fake_get_persona(*, rls_engine: Any, persona_id: str) -> dict[str, Any]:  # noqa: ANN401, ARG001
         if persona_id == _PID:
@@ -487,7 +485,7 @@ def test_a_document_attached_in_a_chat_is_listed_once(
     client: TestClient, workspace_root: Path
 ) -> None:
     """Its text and its details are stored beside it, and are no files of the person."""
-    ref = document_service.upload(
+    ref = upload(
         file_storage=LocalFileStorage(workspace_root),
         owner_id="u1",
         persona_id=_PID,
@@ -515,7 +513,7 @@ def test_deleting_an_attached_document_removes_everything_made_from_it(
     client.app.state.build_document_store = lambda: store  # type: ignore[attr-defined]
 
     def attach(name: str) -> document_service.DocumentRef:
-        return document_service.upload(
+        return upload(
             file_storage=LocalFileStorage(workspace_root),
             owner_id="u1",
             persona_id=_PID,
@@ -537,7 +535,8 @@ def test_deleting_an_attached_document_removes_everything_made_from_it(
     assert {c.doc_ref for c in store.get_all("c1")} == {kept.doc_ref}
     assert not copy.exists()
     left = sorted(p.name for p in (persona_root / "conversations/c1/documents").iterdir())
-    assert left == [f"{kept.doc_ref}.txt{suffix}" for suffix in ("", ".f5.json", ".meta.json")]
+    suffixes = ("", ".f5.json", ".index.json", ".meta.json", ".text.json")
+    assert left == [f"{kept.doc_ref}.txt{suffix}" for suffix in suffixes]
 
 
 @pytest.fixture
@@ -553,9 +552,7 @@ def attach(client: TestClient, workspace_root: Path) -> Callable[[str], str]:
     }
 
     def _attach(name: str) -> str:
-        document = document_service.upload(
-            **scope, file_bytes=b"private", filename=name, document_store=store
-        )
+        document = upload(**scope, file_bytes=b"private", filename=name, document_store=store)
         _stage_documents_for_file_read(
             workspace_root=workspace_root,
             owner_id="u1",
@@ -652,3 +649,94 @@ def test_walks_nested_subdirectories(client: TestClient, persona_root: Path) -> 
     refs = {item["ref"] for item in body["items"]}
     assert "charts/abc.png" in refs
     assert "intermediate/data.parquet" in refs
+
+
+# -- F3 (second review): documents are deleted only through the document delete ------
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "conversations/conv_1/documents/lease-1a2b3c4d.pdf",
+        "conversations/conv_1/documents/lease-1a2b3c4d.pdf.text.json",
+        "./conversations/conv_1/documents/lease-1a2b3c4d.pdf",
+        "conversations/conv_1/other/../documents/lease-1a2b3c4d.pdf",
+    ],
+)
+def test_an_attached_document_cannot_be_deleted_as_an_artifact(
+    client: TestClient, persona_root: Path, ref: str
+) -> None:
+    stored = _seed(persona_root, "conversations/conv_1/documents/lease-1a2b3c4d.pdf")
+    resp = client.delete(f"/v1/personas/{_PID}/artifacts/{ref}", headers=_auth())
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["error"] == "document_managed"
+    assert stored.is_file()
+
+
+def test_another_spelling_of_an_attached_document_is_refused_as_not_plain(
+    client: TestClient, persona_root: Path
+) -> None:
+    """Review B, B-H3: a ref with an empty segment is refused before anything is looked
+    up, instead of being folded into the plain spelling."""
+    stored = _seed(persona_root, "conversations/conv_1/documents/lease-1a2b3c4d.pdf")
+    resp = client.delete(
+        f"/v1/personas/{_PID}/artifacts/conversations//conv_1//documents/lease-1a2b3c4d.pdf",
+        headers=_auth(),
+    )
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["error"] == "non_canonical_ref"
+    assert stored.is_file()
+
+
+def test_other_conversation_artifacts_can_still_be_deleted(
+    client: TestClient, persona_root: Path
+) -> None:
+    """Valid input passes: only the documents directory is held back."""
+    chart = _seed(persona_root, "conversations/conv_1/charts/c.png")
+    resp = client.delete(
+        f"/v1/personas/{_PID}/artifacts/conversations/conv_1/charts/c.png", headers=_auth()
+    )
+    assert resp.status_code == 204
+    assert not chart.is_file()
+
+
+@pytest.mark.parametrize(
+    ("ref", "expected"),
+    [
+        ("conversations/c/documents/x.pdf", True),
+        ("conversations\\c\\documents\\x.pdf", True),
+        ("/conversations/c/documents", True),
+        ("conversations/c/documents-old/x.pdf", False),
+        ("conversations/documents/x.pdf", False),
+        ("uploads/conversations/c/documents/x.pdf", False),
+        ("conversations/c/documents/../charts/x.png", False),
+        # Third review, finding 16: a case-insensitive filesystem (community installs on
+        # macOS or Windows) opens these as the documents directory too.
+        ("Conversations/c/documents/x", True),
+        ("conversations/c/Documents/x.pdf", True),
+        ("CONVERSATIONS/c/DOCUMENTS/x.pdf", True),
+        ("conver\u017fations/c/documents/x.pdf", True),
+        ("Conversations/c/Documents-old/x.pdf", False),
+    ],
+)
+def test_the_documents_directory_is_recognised_however_it_is_spelled(
+    ref: str, expected: bool
+) -> None:
+    from persona_api.routes.artifacts import is_document_workspace_ref  # noqa: PLC0415
+
+    assert is_document_workspace_ref(ref) is expected
+
+
+def test_a_users_own_index_or_text_json_is_listed_and_document_sidecars_are_not(
+    client: TestClient, persona_root: Path
+) -> None:
+    """Fourth security review finding 8: the sidecar suffixes are scoped to documents."""
+    _seed(persona_root, "outputs/search.index.json", b"{}")
+    _seed(persona_root, "outputs/report.text.json", b"{}")
+    _seed(persona_root, "conversations/conv_1/documents/lease-1a2b3c4d.pdf.index.json", b"{}")
+    _seed(persona_root, "conversations/conv_1/documents/lease-1a2b3c4d.pdf.text.json", b"{}")
+    resp = client.get(f"/v1/personas/{_PID}/artifacts", headers=_auth())
+    refs = {item["ref"] for item in resp.json()["items"]}
+    assert {"outputs/search.index.json", "outputs/report.text.json"} <= refs
+    hidden = [r for r in refs if "documents/" in r and r.endswith((".index.json", ".text.json"))]
+    assert hidden == []

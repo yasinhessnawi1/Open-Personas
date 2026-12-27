@@ -91,10 +91,13 @@ conversation.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
+import tempfile
 import uuid
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from persona.documents.ingest import IngestStrategy
@@ -103,33 +106,37 @@ from persona.jobs import MEDIUM_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from persona.sandbox.errors import SandboxError
 from persona.sandbox.result import NetworkPolicy, ResourceLimits
+from persona.schema.documents import DocumentSection
 from persona.skills import count_tokens
 from persona.tools._sandbox import (
+    read_nofollow_bytes,
     require_path_segment,
     resolve_sandbox_path,
-    write_file_under_root,
 )
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from persona_api.db.models import conversations, messages
 from persona_api.services.artifact_metadata import (
+    DOCUMENT_TEXT_SIDECAR_SUFFIX,
     SPEC_14_SIDECAR_SUFFIX,
     WorkspaceArtifactMetadata,
     utcnow,
-    write_artifact_sidecar,
 )
+from persona_api.services.artifact_storage import write_sidecar
 from persona_api.services.background_billing import bill_background_infra, bill_background_llm
 from persona_api.services.document_service import (
     DOCUMENT_DIR_NAME,
     DocumentRef,
     conversation_documents_prefix,
+    text_sidecar_bytes,
 )
+from persona_api.services.file_registry import FileRegistrar
 from persona_api.services.llm_usage_collector import collect_llm_usage
+from persona_api.storage import LocalFileStorage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
-    from pathlib import Path
 
     from persona.audit import AuditLogger
     from persona.backends import ChatBackend
@@ -143,6 +150,7 @@ if TYPE_CHECKING:
     from persona_api.jobs.queue import JobQueue, JobRecord
     from persona_api.realtime.channel import UserEventChannel
     from persona_api.sandbox.pool import SandboxPool
+    from persona_api.storage import FileStorage
 
 __all__ = [
     "FILE_EXTRACT_JOB_TYPE",
@@ -700,9 +708,25 @@ class SandboxFileRenderer:
     capability).
     """
 
-    def __init__(self, *, pool: SandboxPool, workspace_root: Path) -> None:
+    def __init__(
+        self,
+        *,
+        pool: SandboxPool,
+        workspace_root: Path,
+        file_storage: FileStorage | None = None,
+        rls_engine: Engine | None = None,
+    ) -> None:
         self._pool = pool
         self._workspace_root = workspace_root
+        #: Spec FV0 T9a (ruling U3, D-FV0-18): every write goes through the storage
+        #: backend; without one, the local backend over the workspace root (the same
+        #: no-follow writes this path made itself before).
+        self._storage: FileStorage = (
+            file_storage if file_storage is not None else LocalFileStorage(workspace_root)
+        )
+        #: Spec FV0 T9a (ruling U3): the rendered document is registered as a file,
+        #: ``origin='produced'``, ``source='system'``, linked by its doc ref.
+        self._rls_engine = rls_engine
 
     async def render(
         self,
@@ -775,18 +799,19 @@ class SandboxFileRenderer:
                     },
                 )
 
-            # Spec WIN T1.5: the destination is resolved like any workspace path and
-            # written through the no-follow helpers under the workspace root.
-            workspace_path = (
-                f"{conversation_documents_prefix(owner_id, persona_id, conversation_id)}"
-                f"/{require_path_segment(persisted_name, what='file name')}"
-            )
-            target = resolve_sandbox_path(self._workspace_root, workspace_path)
+            # Spec FV0 T9a (ruling U3, D-FV0-18): the produced bytes are copied out to a
+            # private scratch directory, then every write goes through the storage
+            # backend (the original, its text, the file registration, then the
+            # `.meta.json` that lists it, then the F5 sidecar: the upload's order).
             try:
                 assert handle is not None  # noqa: S101 — set by the acquire() above, never reset
-                await self._pool.sandbox.copy_produced_file_to(
-                    handle.session_id, produced.path, target, root=self._workspace_root
-                )
+                with tempfile.TemporaryDirectory(prefix="persona-extract-") as scratch:
+                    scratch_root = Path(scratch)
+                    target = resolve_sandbox_path(scratch_root, persisted_name)
+                    await self._pool.sandbox.copy_produced_file_to(
+                        handle.session_id, produced.path, target, root=scratch_root
+                    )
+                    data = await asyncio.to_thread(read_nofollow_bytes, target, root=scratch_root)
             except SandboxError as exc:
                 raise FileExtractionError(
                     "file_extract failed to copy the produced file out of the sandbox",
@@ -801,11 +826,15 @@ class SandboxFileRenderer:
             # The DocumentRef `.meta.json` sidecar — the exact shape
             # `document_service.list_for_conversation` (and therefore
             # `GET /v1/conversations/{id}/documents`) reads. `strategy=RETRIEVAL`
-            # with no chunks written: honest-inert (the SAME "not yet ingested for
-            # recall" shape a RETRIEVAL doc has before its first query) rather than
-            # WHOLE_INJECT, which would auto-inject this generated file's full text
-            # into every later turn's prompt — a real behavior change nobody asked
-            # for here; wiring real ingestion is a follow-up, not this fix.
+            # rather than WHOLE_INJECT, which would auto-inject this generated file's
+            # full text into every later turn's prompt. D-FV0-31: like an uploaded
+            # retrieval document, it is stored with its text and ``pending``, and the
+            # handler schedules the document index, which makes it searchable. (Until
+            # then it was a retrieval document nothing ever indexed.)
+            workspace_path = (
+                f"{conversation_documents_prefix(owner_id, persona_id, conversation_id)}"
+                f"/{require_path_segment(persisted_name, what='file name')}"
+            )
             doc = DocumentRef(
                 doc_ref=doc_ref,
                 filename=persisted_name,
@@ -814,41 +843,90 @@ class SandboxFileRenderer:
                 workspace_path=workspace_path,
                 strategy=IngestStrategy.RETRIEVAL,
                 token_count=count_tokens(content.body_markdown),
-                size_bytes=produced.size_bytes,
+                size_bytes=len(data),
+                text_stored=True,
+                index_state="pending",
+                chunks_indexed=0,
             )
-            write_file_under_root(
-                target.with_name(target.name + SPEC_14_SIDECAR_SUFFIX),
-                doc.to_sidecar(),
-                root=self._workspace_root,
-            )
-
-            # The F5 `.f5.json` sidecar — UNCHANGED contract, new location; this is
-            # what GET /v1/personas/{id}/artifacts (the chat Files viewer's actual
-            # data source, useConversationArtifacts) reads. original_name carries
-            # the human-readable title (with extension) rather than the on-disk
-            # slug, so the panel shows "Board Game Night Plan.pdf", not the ref.
-            write_artifact_sidecar(
-                target,
-                root=self._workspace_root,
-                meta=WorkspaceArtifactMetadata(
-                    source="generated",
-                    type=_SIDECAR_TYPE_BY_FORMAT[format],  # type: ignore[arg-type]
-                    producing_spec=_PRODUCING_SPEC_BY_FORMAT[format],  # type: ignore[arg-type]
-                    conversation_id=conversation_id,
-                    created_at=utcnow(),
-                    original_name=f"{content.title}{_EXT_BY_FORMAT[format]}",
-                ),
+            display_name = f"{content.title}{_EXT_BY_FORMAT[format]}"
+            await asyncio.to_thread(
+                self._store,
+                key=workspace_path,
+                data=data,
+                body_markdown=content.body_markdown,
+                doc=doc,
+                format=format,
+                display_name=display_name,
+                owner_id=owner_id,
+                persona_id=persona_id,
+                conversation_id=conversation_id,
             )
 
             return RenderedFile(
                 workspace_path=f"conversations/{conversation_id}/{DOCUMENT_DIR_NAME}/{persisted_name}",
                 media_type=_MEDIA_TYPE_BY_FORMAT[format],
-                size_bytes=produced.size_bytes,
+                size_bytes=len(data),
                 format=format,
             )
         finally:
             if handle is not None:
                 await self._pool.release(handle)
+
+    def _store(  # noqa: PLR0913 - one rendered document's writes
+        self,
+        *,
+        key: str,
+        data: bytes,
+        body_markdown: str,
+        doc: DocumentRef,
+        format: str,  # noqa: A002
+        display_name: str,
+        owner_id: str,
+        persona_id: str,
+        conversation_id: str,
+    ) -> None:
+        """Persist a rendered document through the storage backend, register it, then
+        list it: the original, its text (what the index reads), the file (version 1 under
+        ``files/``, linked by doc ref), the `.meta.json`, the F5 sidecar."""
+        self._storage.put(key, data, content_type=_MEDIA_TYPE_BY_FORMAT[format])
+        self._storage.put(
+            key + DOCUMENT_TEXT_SIDECAR_SUFFIX,
+            text_sidecar_bytes((DocumentSection(text=body_markdown),)),
+            content_type="application/json",
+        )
+        if self._rls_engine is not None:
+            FileRegistrar(
+                rls_engine=self._rls_engine,
+                file_storage=self._storage,
+                owner_id=owner_id,
+                persona_id=persona_id,
+            ).register_new(
+                data,
+                name=display_name,
+                origin="produced",
+                source="system",
+                actor="file_extract",
+                media_type=_MEDIA_TYPE_BY_FORMAT[format],
+                conversation_id=conversation_id,
+                document_ref=doc.doc_ref,
+            )
+        self._storage.put(key + SPEC_14_SIDECAR_SUFFIX, doc.to_sidecar())
+        # The F5 `.f5.json` sidecar, its contract unchanged; this is what
+        # GET /v1/personas/{id}/artifacts (the chat Files viewer's actual data source,
+        # useConversationArtifacts) reads. original_name carries the human-readable title
+        # (with extension) rather than the on-disk slug.
+        write_sidecar(
+            self._storage,
+            key,
+            WorkspaceArtifactMetadata(
+                source="generated",
+                type=_SIDECAR_TYPE_BY_FORMAT[format],  # type: ignore[arg-type]
+                producing_spec=_PRODUCING_SPEC_BY_FORMAT[format],  # type: ignore[arg-type]
+                conversation_id=conversation_id,
+                created_at=utcnow(),
+                original_name=display_name,
+            ),
+        )
 
 
 # ----- the handler ------------------------------------------------------------
@@ -869,9 +947,14 @@ class FileExtractHandler:
         rls_engine: Engine | None = None,
         cost_source: CostSource | None = None,
         floor: int = 1,
+        schedule_index: Callable[[str, str, str, str], None] | None = None,
     ) -> None:
         self._extract = extractor
         self._renderer = renderer
+        #: D-FV0-31: schedules the document index for the file this job generates, called
+        #: as ``(owner_id, persona_id, conversation_id, doc_ref)``. ``None`` leaves the
+        #: file ``pending`` until a turn or a document listing picks it up.
+        self._schedule_index = schedule_index
         self._repo = repository
         self._episodic_query = episodic_query
         self._event_channel = event_channel
@@ -978,6 +1061,16 @@ class FileExtractHandler:
             kind="sandbox",
             detail={"surface": "file_extract", "format": rendered.format},
         )
+        if self._schedule_index is not None:
+            # The generated file is a retrieval document: index it like an upload. Its
+            # stored name is ``{doc_ref}{ext}`` and a generated doc ref holds no dot.
+            await asyncio.to_thread(
+                self._schedule_index,
+                context.owner_id,
+                data.persona_id,
+                payload.conversation_id,
+                PurePosixPath(rendered.workspace_path).stem,
+            )
         # Spec M3 (T5): the render is a real sandbox execution and it was charged to
         # nobody. The tool's own per-execution deduct
         # (``runtime_tool._on_execute_success``) cannot reach it: the renderer drives
@@ -1030,6 +1123,7 @@ def register_file_extract_handler(
     rls_engine: Engine | None = None,
     cost_source: CostSource | None = None,
     floor: int = 1,
+    schedule_index: Callable[[str, str, str, str], None] | None = None,
 ) -> None:
     """Register the file-extract tenant (R9-025b; the title-refresh registration shape).
 
@@ -1053,6 +1147,7 @@ def register_file_extract_handler(
                 rls_engine=rls_engine,
                 cost_source=cost_source,
                 floor=floor,
+                schedule_index=schedule_index,
             ),
             idempotency_key=file_extract_idempotency_key,
             retry=RetryPolicy(),

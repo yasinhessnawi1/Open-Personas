@@ -68,6 +68,7 @@ import type {
   RoutingSummary,
 } from "@/lib/sse-types";
 import type { TurnIntoFileFormat } from "@/lib/turn-into-file";
+import type { DocumentRef } from "@/lib/upload";
 import { cn } from "@/lib/utils";
 import { AuthedImage } from "./authed-image";
 import { BudgetIndicator } from "./budget-indicator";
@@ -257,6 +258,11 @@ interface MessageElementProps {
    * the D-F2-7 once-per-turn avatar rule.
    */
   prevMessage?: MessageElementView;
+  /**
+   * The conversation's documents by `doc_ref`: how far the index of each is now, for the
+   * chips of the message's own documents.
+   */
+  listedDocuments?: ReadonlyMap<string, DocumentRef>;
   className?: string;
   /**
    * Spec 30 (D-30-2): answer an in-chat proactive question. `isAccept` is true
@@ -305,6 +311,7 @@ export function MessageElement({
   message,
   persona,
   prevMessage,
+  listedDocuments,
   className,
   onRespondToProactive,
   onRetryMessage,
@@ -319,6 +326,7 @@ export function MessageElement({
       <UserMessage
         message={message}
         persona={persona}
+        listedDocuments={listedDocuments}
         className={className}
         onEditMessage={onEditMessage}
         editDisabled={editDisabled}
@@ -347,6 +355,7 @@ export function MessageElement({
 function UserMessage({
   message,
   persona,
+  listedDocuments,
   className,
   onEditMessage,
   editDisabled,
@@ -355,6 +364,7 @@ function UserMessage({
 }: {
   message: MessageElementView;
   persona: AvatarPersona;
+  listedDocuments?: ReadonlyMap<string, DocumentRef>;
   className?: string;
   onEditMessage?: (userMessageId: string, newContent: string) => void;
   editDisabled?: boolean;
@@ -487,6 +497,10 @@ function UserMessage({
                       format={d.format}
                       sizeBytes={d.size_bytes}
                       pagesWithoutText={d.pages_without_text}
+                      indexState={listedDocuments?.get(d.doc_ref)?.index_state}
+                      textPartial={
+                        listedDocuments?.get(d.doc_ref)?.text_partial
+                      }
                     />
                   ))}
                 </div>

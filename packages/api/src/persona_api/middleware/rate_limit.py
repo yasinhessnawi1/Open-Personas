@@ -267,8 +267,15 @@ def enforce_rate_limit(request: Request, user_id: str, endpoint_key: str) -> Rat
     For a route that has to look at the request first: a person in crisis is answered over
     the message limit too (R9-403). Every other route uses :func:`rate_limit`.
     """
-    limiter: RateLimiter = request.app.state.rate_limiter
-    decision = limiter.check(user_id, endpoint_key)
+    decision: RateLimitDecision | None = getattr(request.state, "rate_limit_decision", None)
+    if decision is None or getattr(request.state, "rate_limit_counted", None) != (
+        user_id,
+        endpoint_key,
+    ):
+        # Not counted yet. A route that must refuse before reading its body (the upload
+        # route) counts the request earlier and leaves the decision here.
+        limiter: RateLimiter = request.app.state.rate_limiter
+        decision = limiter.check(user_id, endpoint_key)
     # A route that returns its OWN StreamingResponse copies the headers on from here.
     request.state.rate_limit_decision = decision
     return decision

@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 from persona_api.realtime.events import (
     ChannelEvent,
+    FileVersionEvent,
     MessageDeliveredEvent,
     NotificationCreatedEvent,
     ReadyControl,
@@ -153,7 +154,7 @@ def test_resync_control_shape_and_reason_enum() -> None:
         ResyncControl(epoch="abc", latest_seq=1, reason="not_a_reason")  # type: ignore[arg-type]
 
 
-def test_channel_event_union_covers_exactly_the_four_data_types() -> None:
+def test_channel_event_union_covers_exactly_the_five_data_types() -> None:
     # The union is the closed catalogue; control events are deliberately NOT in it.
     members = set(ChannelEvent.__args__)  # type: ignore[attr-defined]
     assert members == {
@@ -161,4 +162,22 @@ def test_channel_event_union_covers_exactly_the_four_data_types() -> None:
         MessageDeliveredEvent,
         TaskUpdatedEvent,
         SidebarChangedEvent,
+        FileVersionEvent,
     }
+
+
+def test_file_version_is_frozen_data_only_and_versioned() -> None:
+    """Spec FV0 T14 (D-FV0-21): the ids only, frozen, no other field."""
+    event = FileVersionEvent(file_id="f1", version=2, persona_id="p1", conversation_id=None)
+    assert event.model_dump() == {
+        "v": 1,
+        "type": "file.version",
+        "file_id": "f1",
+        "version": 2,
+        "persona_id": "p1",
+        "conversation_id": None,
+    }
+    with pytest.raises(ValidationError):
+        event.version = 3  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        FileVersionEvent(file_id="f1", version=2, persona_id="p1", sha="x")  # type: ignore[call-arg]

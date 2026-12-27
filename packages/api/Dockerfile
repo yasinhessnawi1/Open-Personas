@@ -63,7 +63,7 @@ RUN install -d -m 0755 /opt/tiktoken \
 # and tiktoken builds cl100k_base from the baked file. Any import-time download fails the
 # build here instead of a deploy.
 RUN --network=none TIKTOKEN_CACHE_DIR=/opt/tiktoken PYTHONDONTWRITEBYTECODE=1 /opt/venv/bin/python packages/api/offline_import_check.py
-# A PDF, a Word and an Excel file are read, each in a process of its own, as an upload is.
+# A PDF, a Word and an Excel file are read, in a process of their own, as an upload is.
 # This writes bytecode on purpose: the app cannot (its uid does not own the venv), and
 # without it that process spends most of its time compiling the libraries it loads.
 RUN --network=none /opt/venv/bin/python packages/api/document_reader_check.py

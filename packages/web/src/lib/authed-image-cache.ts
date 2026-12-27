@@ -27,6 +27,9 @@
  * request are shared with every other mount that wants the same ref, and the
  * whole point is that the bytes outlive the component that asked for them.
  *
+ * Only for refs named after their bytes (`isContentAddressedRef`): an entry is never
+ * checked again, so a file that can change under the same ref must not be put here.
+ *
  * Safety: entries are keyed by persona id plus workspace ref. A persona id is
  * only ever visible to its owner (cross-tenant reads 404 under RLS), so a
  * cached entry can only ever be re-read by the same owner in the same tab.

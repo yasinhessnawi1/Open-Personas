@@ -844,6 +844,27 @@ on this database as it is. An api from before 077 cannot read a waiting request 
 picture again, and does not give back the credits held for pictures that were being made. Go back
 when none is being made, or return to the newer api, which gives those credits back by itself.
 
+**With file versions:** an api from before migration 080 runs on this database as it is. It knows
+no versions: its Files list shows every saved version as a file of its own, and a document that was
+still waiting for the index stays unsearchable. The stored copy of an edited document is its
+newest version.
+If you mean to return to the newer api soon, leave the database alone, and the versions are there
+again when it is back.
+
+To stay on the older api, take the new tables out first. **The version history is lost by that, for
+good:** who changed a file, when, what the change did, and which version is the newest. The saved
+files themselves stay. Take a backup and stop the api first, while `:current` is still an image that
+has 080:
+
+```bash
+# on the host, as deploy, in /opt/open-persona/repo/deploy/server
+bin/backup.sh
+bin/compose.sh stop api
+bin/compose.sh run --rm -w /app/packages/api migrate alembic downgrade 077_connector_received_emails
+```
+
+Then start the older api.
+
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
 `facts.txt`, so `restore.sh` checks the schema shape against that night's own facts.

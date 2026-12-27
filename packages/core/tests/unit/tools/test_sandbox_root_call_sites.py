@@ -28,6 +28,7 @@ ROOTED_HELPERS = frozenset(
         "delete_regular_file_nofollow",
         "read_file_under_root",
         "write_file_under_root",
+        "replace_file_nofollow",
         "copy_produced_file_to",
         "write_artifact_sidecar",
         "read_artifact_sidecar",

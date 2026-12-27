@@ -29,7 +29,7 @@ def engine() -> Engine:
 
 def _deps(engine: Engine) -> AccountEraseDeps:
     return AccountEraseDeps(
-        persona=SimpleNamespace(engine=engine),  # type: ignore[arg-type]
+        persona=SimpleNamespace(engine=engine, file_storage=None, workspace_root=None),  # type: ignore[arg-type]
         stripe=None,
         clerk=None,
         retention=timedelta(days=1),

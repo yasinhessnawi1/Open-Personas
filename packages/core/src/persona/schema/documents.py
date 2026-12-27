@@ -184,6 +184,10 @@ class DocumentChunk(BaseModel):
         distance: Set by ``DocumentStore.query`` on retrieved chunks; never
             populated by writers.
         created_at: UTC creation timestamp. Naive datetimes are rejected.
+        file_version: The version of the document's file the chunk was cut from
+            (Spec FV0 T11), once the document has been edited; ``None`` for a document
+            at its first version. Carried as stringified
+            ``PersonaChunk.metadata["file_version"]``, so retrieval can filter on it.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -198,6 +202,7 @@ class DocumentChunk(BaseModel):
     sheet: str | None = None
     distance: float | None = None
     created_at: datetime
+    file_version: int | None = Field(default=None, ge=1)
 
     @field_validator("created_at", mode="after")
     @classmethod
@@ -243,6 +248,8 @@ class DocumentChunk(BaseModel):
             metadata["section"] = self.section
         if self.sheet is not None:
             metadata["sheet"] = self.sheet
+        if self.file_version is not None:
+            metadata["file_version"] = str(self.file_version)
         return PersonaChunk(
             id=self.id,
             text=self.text,
@@ -282,6 +289,7 @@ class DocumentChunk(BaseModel):
                 raise ValueError(msg)
         page_str = chunk.metadata.get("page")
         page = int(page_str) if page_str is not None else None
+        version_str = chunk.metadata.get("file_version")
         return cls(
             id=chunk.id,
             text=chunk.text,
@@ -293,4 +301,5 @@ class DocumentChunk(BaseModel):
             sheet=chunk.metadata.get("sheet"),
             distance=chunk.distance,
             created_at=chunk.created_at,
+            file_version=int(version_str) if version_str is not None else None,
         )
