@@ -699,6 +699,10 @@ def test_the_worker_tells_a_task_before_its_step(
         config=APIConfig(),
     )
 
-    tell = registry.get(TASK_LEG_JOB_TYPE).handler._tell_unrecorded_approvals  # type: ignore[attr-defined]  # noqa: SLF001
+    handler = registry.get(TASK_LEG_JOB_TYPE).handler
+    tell = handler._tell_unrecorded_approvals  # type: ignore[attr-defined]  # noqa: SLF001
     assert isinstance(tell.__self__, UnrecordedApprovals)
     assert tell.__self__._checkpoints.token_budget == 777  # noqa: SLF001
+    # R9-419: and it can see the question a step left open before it died.
+    open_approval = handler._open_approval  # type: ignore[attr-defined]  # noqa: SLF001
+    assert open_approval.__func__ is ApprovalStore.get_pending_for_task

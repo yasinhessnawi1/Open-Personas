@@ -214,8 +214,8 @@ async def test_the_obstacle_a_park_recorded_reaches_the_next_legs_window(
 ) -> None:
     """R9-163, driven through the real chain rather than a hand-built checkpoint.
 
-    Leg 0 works and continues. Leg 1 hits the A3 approval gate, so it executes nothing and
-    writes no checkpoint of its own, and the park records WHAT it is waiting for. The leg
+    Leg 0 works and continues. Leg 1 hits the A3 approval gate, and its own checkpoint
+    records WHAT it is waiting for (R9-419). The leg
     after the approval must be TOLD that: before this the continuity window read a leg's
     outcome off ``blocked_on``, nothing ever wrote one, and every leg in every window was
     summarised as "worked" — including the ones that had got nowhere.
@@ -249,7 +249,7 @@ async def test_the_obstacle_a_park_recorded_reaches_the_next_legs_window(
         )
 
     await deliver(None)  # leg 0 → checkpoint 0
-    await deliver(0)  # leg 1 gates → the park records the obstacle as checkpoint 1
+    await deliver(0)  # leg 1 gates → it records the obstacle as checkpoint 1
     assert tasks.get("user_a", "t1").state == TaskState.WAITING
 
     tasks.resume("user_a", "t1", now=_NOW)
@@ -270,7 +270,7 @@ class _GatingThenWorkingRunner(_ScriptedRunner):
     """A scripted runner where a ``None`` entry means "this leg hits the A3 gate".
 
     The gate is a control-flow signal raised by the policy-gated toolbox and propagated
-    through the unmodified loop, so a runner that raises it is the honest stand-in for a leg
+    through the loop, so a runner that raises it is the honest stand-in for a leg
     whose action needed permission it did not have.
     """
 
@@ -280,7 +280,6 @@ class _GatingThenWorkingRunner(_ScriptedRunner):
         if self._script[self.calls] is None:
             self.calls += 1
             self.reconstructions.append(task)
-            # A gated leg raises BEFORE any step usage, which is why its spend is empty.
             raise GatedActionProposedError(
                 "gated action awaiting approval",
                 context={

@@ -12,6 +12,8 @@ token's shape (push protection and secret scanners would rightly object to one).
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from persona.logging import looks_like_secret, redact_secrets
 
@@ -110,3 +112,78 @@ def test_text_that_only_resembles_a_credential_is_left_alone(text: str) -> None:
 @pytest.mark.parametrize("slug", NOT_SECRETS)
 def test_a_real_model_slug_is_not_a_secret(slug: str) -> None:
     assert not looks_like_secret(slug)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Result: {"password": "hunter2"}',
+        "{'password': 'hunter2'}",
+        '{\\"password\\": \\"hunter2\\"}',
+        '"password" = "hunter2"',
+        '"password": "a hunter2 with spaces"',
+        "`password`: `hunter2`",
+        "client_secret=hunter2",
+        "Authorization: Basic hunter2",
+        '{"Authorization": "Basic hunter2"}',
+        "authorization=Token hunter2 was rejected",
+        "Authorization: Acme abc.hunter2/xyz",
+        'Authorization: Digest username="a", response="hunter2", nc=1',
+        "Authorization: AWS4-HMAC-SHA256 Credential=hunter2/eu, Signature=hunter2",
+        "pass\u200dword: hun\u200dter2",
+        "pass\u200bword: hunter2",
+    ],
+)
+def test_a_labelled_value_is_masked_however_it_is_quoted(text: str) -> None:
+    masked = redact_secrets(text)
+
+    assert "hunter2" not in masked.replace("\u200d", "")
+    assert "Basic" not in masked
+    assert "<redacted>" in masked
+
+
+def test_an_invisible_character_inside_a_key_does_not_hide_it() -> None:
+    for invisible in "\u00ad\u200b\u200c\u200d\u2060\ufeff":
+        hidden = f"sk-proj-abcd{invisible}efghijklmnop"
+        assert redact_secrets(f"provider said: {hidden} was rejected") == _MASKED
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the password policy was updated: see page 4",
+        'he said "the secret is patience", and left',
+        "Authorization is needed: ask the bank",
+        "a token of thanks, a basic plan and 512 tokens: all fine",
+        '{"user": "a", "city": "Oslo"}',
+        "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",  # Persian needs its joiner
+        "\U0001f469\u200d\U0001f4bb",  # and so does a joined emoji
+    ],
+)
+def test_ordinary_text_stays_as_it_is(text: str) -> None:
+    assert redact_secrets(text) == text
+
+
+def test_what_stands_beside_a_labelled_value_stays_readable() -> None:
+    said = redact_secrets('Result: {"password": "hunter2", "city": "Oslo"}; next: call the bank')
+
+    assert said == 'Result: {<redacted>, "city": "Oslo"}; next: call the bank'
+
+
+@pytest.mark.parametrize(
+    "piece",
+    ["password", 'password"', "password ", "authorization: a", "authorization: digest a=", " ",
+     "\u200d", '"', "a=b", "-", "\\", "token:", "authorization: x "],
+)  # fmt: skip
+def test_masking_a_long_text_takes_no_longer_than_its_length(piece: str) -> None:
+    def seconds(size: int) -> float:
+        text = "authorization: digest " + piece * (size // len(piece))
+        best = 9.0
+        for _ in range(3):
+            start = time.perf_counter()
+            redact_secrets(text)
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    # Eight times the text: about 8 times as long when linear, 64 when quadratic.
+    assert seconds(160_000) < max(seconds(20_000), 0.002) * 30

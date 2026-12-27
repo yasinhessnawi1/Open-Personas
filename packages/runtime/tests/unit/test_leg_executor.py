@@ -14,7 +14,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
-from persona.errors import GatedActionProposedError
+from persona.errors import CheckpointTooLargeError, GatedActionProposedError
+from persona.schema.tools import ToolCall, ToolResult
 from persona.tasks import (
     AutoRetry,
     Contract,
@@ -30,7 +31,7 @@ from persona.tasks import (
     micros_from_cents,
 )
 from persona_runtime.agentic.events import RunEvent
-from persona_runtime.agentic.run import CancelToken, Run, RunStatus
+from persona_runtime.agentic.run import CancelToken, Run, RunGatedError, RunStatus
 from persona_runtime.agentic.step import Step, StepType
 from persona_runtime.legs import (
     BasicCheckpointWriter,
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
 _NOW = datetime(2026, 6, 25, 9, 0, tzinfo=UTC)
 _TRIGGER = UserReply(reply="yes, Tuesday works")
+_FIRED = ScheduledFire(schedule_id="s", fire_time=_NOW)
 
 
 class _FakeClock:
@@ -132,6 +134,16 @@ class _RecordingSink:
         for kind, micros in spend.items():
             advanced = advanced.record_spend(kind, micros, now=now)
         return advanced
+
+    def append_applied(
+        self,
+        task: Task,
+        checkpoint: TaskCheckpoint,
+        *,
+        spend: Mapping[SpendKind, int],
+        now: datetime,
+    ) -> tuple[Task, bool]:
+        return self.append(task, checkpoint, spend=spend, now=now), True
 
 
 def _task() -> Task:
@@ -423,24 +435,153 @@ async def test_checkpoint_written_with_metered_spend() -> None:
     assert outcome.task.ledger.model_micros == 75
 
 
-# --- A3 gate → WAITING_APPROVAL (no append, no execution) --------------------
+# --- A3 gate → WAITING_APPROVAL: the work before it is kept and counted (R9-419) ------------
+
+
+class _WorkedThenGatedRunner:
+    """The loop's signal for a gate on the second step: the first one is done and reported."""
+
+    async def run(self, task: str, **_: object) -> Run:
+        step = Step(
+            type=StepType.TOOL_CALL,
+            tool_calls=[ToolCall(name="web_search", args={"query": "fares"}, call_id="c")],
+            results=[ToolResult(tool_name="web_search", call_id="c", content="Bergen from 499")],
+            tokens=100,
+        )
+        run = Run(
+            persona_id="persona_a",
+            task=task,
+            status=RunStatus.CANCELLED,
+            steps=[step, Step(type=StepType.TOOL_CALL, tokens=100)],
+            started_at=_NOW,
+            finished_at=_NOW,
+        )
+        gate = GatedActionProposedError("gated", context={"proposal_id": "p1", "tool": "book"})
+        raise RunGatedError(gate, run)
+
+
+class _RefusingSink(_RecordingSink):
+    """A store that refuses the first ``times`` writes."""
+
+    def __init__(self, times: int) -> None:
+        super().__init__()
+        self._left = times
+
+    def append(
+        self,
+        task: Task,
+        checkpoint: TaskCheckpoint,
+        *,
+        spend: Mapping[SpendKind, int],
+        now: datetime,
+    ) -> Task:
+        if self._left:
+            self._left -= 1
+            raise CheckpointTooLargeError("too large")
+        return super().append(task, checkpoint, spend=spend, now=now)
 
 
 @pytest.mark.asyncio
-async def test_gate_yields_waiting_approval_and_does_not_append() -> None:
-    clock = _FakeClock()
+async def test_a_leg_that_stops_for_approval_keeps_its_work_and_accrues_its_spend() -> None:
     sink = _RecordingSink()
-    outcome = await _executor(_GatingRunner("prop_abc"), sink, clock).run_leg(
-        task=_task(), trigger=_TRIGGER, now=_NOW
+    outcome = await _executor(_WorkedThenGatedRunner(), sink, _FakeClock()).run_leg(
+        task=_task(), trigger=_FIRED, now=_NOW
     )
+
     assert outcome.disposition is LegDisposition.WAITING_APPROVAL
-    assert outcome.proposal_id == "prop_abc"  # the durable referent to resume against
-    # The leg made no checkpoint progress and ledgered nothing — the proposal is the value.
-    assert outcome.checkpoint is None
+    assert outcome.proposal_id == "p1"  # the durable referent to resume against
     assert outcome.run is None
-    assert outcome.spend == {}
-    assert sink.calls == []  # the sink was never touched (no append, no double-write)
-    assert outcome.task.head_checkpoint_seq is None  # task unadvanced
+    ((written, spend),) = sink.calls
+    assert written == outcome.checkpoint
+    assert written.leg_id == "t1:blocked:0"
+    assert "Bergen from 499" in written.progress_conclusions[-1]
+    assert written.blocked_on == outcome.blocked_on == "Waiting for your approval: book"
+    assert spend == outcome.spend == {SpendKind.MODEL: 50}  # two steps at a quarter cent
+    assert outcome.task.head_checkpoint_seq == 0
+    assert outcome.task.ledger.model_micros == 50
+
+
+@pytest.mark.asyncio
+async def test_a_gate_whose_runner_names_no_steps_is_recorded_too() -> None:
+    sink = _RecordingSink()
+    outcome = await _executor(_GatingRunner("prop_abc"), sink, _FakeClock()).run_leg(
+        task=_task(), trigger=_FIRED, now=_NOW
+    )
+
+    assert outcome.proposal_id == "prop_abc"
+    assert outcome.checkpoint is not None
+    assert outcome.checkpoint.progress_conclusions == ()
+    assert len(sink.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_notes_the_store_refuses_are_replaced_by_the_plain_obstacle_with_the_spend() -> None:
+    sink = _RefusingSink(1)
+    outcome = await _executor(_WorkedThenGatedRunner(), sink, _FakeClock()).run_leg(
+        task=_task(), trigger=_FIRED, now=_NOW
+    )
+
+    ((written, spend),) = sink.calls
+    assert written.progress_conclusions == ()
+    assert written.blocked_on == "Waiting for your approval: book"
+    assert spend == {SpendKind.MODEL: 50}
+    assert outcome.checkpoint == written
+
+
+class _TakenSink(_RecordingSink):
+    """Another write took this leg's place in the notes while it ran."""
+
+    def append_applied(
+        self,
+        task: Task,
+        checkpoint: TaskCheckpoint,  # noqa: ARG002
+        *,
+        spend: Mapping[SpendKind, int],  # noqa: ARG002
+        now: datetime,
+    ) -> tuple[Task, bool]:
+        self.tries = getattr(self, "tries", 0) + 1
+        return task.advance_checkpoint(0, now=now), False
+
+
+@pytest.mark.asyncio
+async def test_a_leg_whose_place_was_taken_says_that_nothing_of_it_was_kept() -> None:
+    sink = _TakenSink()
+    outcome = await _executor(_WorkedThenGatedRunner(), sink, _FakeClock()).run_leg(
+        task=_task(), trigger=_FIRED, now=_NOW
+    )
+
+    assert (outcome.disposition, outcome.proposal_id) == (LegDisposition.WAITING_APPROVAL, "p1")
+    assert outcome.checkpoint is None
+    assert outcome.task.head_checkpoint_seq == 0  # the task as it is now
+    assert sink.tries == 1
+
+
+@pytest.mark.asyncio
+async def test_a_price_that_cannot_be_read_costs_neither_the_question_nor_the_work() -> None:
+    def _broken(_run: Run) -> dict[SpendKind, int]:
+        raise ValueError("no price")
+
+    sink = _RecordingSink()
+    outcome = await LegExecutor(
+        runner=_WorkedThenGatedRunner(), writer=BasicCheckpointWriter(), sink=sink, meter=_broken
+    ).run_leg(task=_task(), trigger=_FIRED, now=_NOW)
+
+    assert (outcome.disposition, outcome.proposal_id) == (LegDisposition.WAITING_APPROVAL, "p1")
+    ((written, spend),) = sink.calls
+    assert "Bergen from 499" in written.progress_conclusions[-1]
+    assert spend == {}
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_refuses_everything_does_not_cost_the_proposal() -> None:
+    outcome = await _executor(_WorkedThenGatedRunner(), _RefusingSink(2), _FakeClock()).run_leg(
+        task=_task(), trigger=_FIRED, now=_NOW
+    )
+
+    assert outcome.disposition is LegDisposition.WAITING_APPROVAL
+    assert outcome.proposal_id == "p1"
+    assert outcome.checkpoint is None  # so nothing was committed, and nothing is charged
+    assert outcome.task.head_checkpoint_seq is None
 
 
 # --- R9-163: the leg LEARNS the obstacle; the park records it ----------------

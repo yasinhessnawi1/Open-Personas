@@ -694,9 +694,7 @@ async def test_a_leg_that_stopped_on_a_question_bills_the_owner(
 ) -> None:
     """Spec W1 (D-W1-34): a park that DID work is billed like any committed leg.
 
-    The two parks are not alike, and the difference is what this pins. The approval gate
-    ends the leg with no run and no checkpoint: it executed nothing, so it owes nothing. A
-    leg that stopped on a question ran real steps, spent real model credits and appended
+    A leg that stopped on a question ran real steps, spent real model credits and appended
     their checkpoint, so the cost is owed exactly as for a leg that continued. Dropping
     ``WAITING_USER`` from the billed set gives the owner free model calls whenever a persona
     asks something.
@@ -717,27 +715,42 @@ async def test_a_leg_that_stopped_on_a_question_bills_the_owner(
     assert TaskStore(app_engine).get("user_a", "t1").head_checkpoint_seq == 0
 
 
+class _GatedBillableRunner(_GatedRunner):
+    """Three cents of model work, and then an action that needs the person's approval."""
+
+    async def run(self, task, *, on_event, cancel_token: CancelToken, on_step_usage=None) -> Run:
+        assert on_step_usage is not None
+        await on_step_usage(
+            StepUsage(
+                step=0,
+                provider="openrouter",
+                model="openai/gpt-5.4-image-2",
+                prompt_tokens=100,
+                completion_tokens=1000,
+                cost_usd=0.03,
+            )
+        )
+        return await super().run(task, on_event=on_event, cancel_token=cancel_token)
+
+
 @pytest.mark.asyncio
-async def test_the_approval_park_still_bills_nothing(
+async def test_a_leg_that_stopped_for_approval_bills_the_owner_once(
     migrated_engine: Engine, app_engine: Engine
 ) -> None:
-    """The contrast that makes the rule a rule: A3's gate ends the leg with no run and no
-    checkpoint, having executed nothing, so there is nothing to bill."""
-
-    class _GatedBillableRunner(_GatedRunner):
-        """The gate, through the billing handler (which hands every runner the usage hook)."""
-
-        async def run(
-            self, task, *, on_event, cancel_token: CancelToken, on_step_usage=None
-        ) -> Run:
-            return await super().run(task, on_event=on_event, cancel_token=cancel_token)
-
+    """R9-419: the work before the stop is charged at its real cost, a re-delivery nothing."""
     _seed_active_task(migrated_engine)
     handler = _billing_handler(app_engine, migrated_engine, _GatedBillableRunner())
-    await handler.handle(
-        TaskLegPayload(task_id="t1", predecessor_seq=None, trigger=_TRIGGER), _FakeContext("user_a")
-    )
-    assert _task_leg_ledger(migrated_engine, "user_a") == []
+    payload = TaskLegPayload(task_id="t1", predecessor_seq=None, trigger=_TRIGGER)
+
+    await handler.handle(payload, _FakeContext("user_a"))
+    await handler.handle(payload, _FakeContext("user_a"))
+
+    ((delta, reason, _, billing_key),) = _task_leg_ledger(migrated_engine, "user_a")
+    assert (delta, billing_key) == (-3, "t1:leg:0")
+    assert reason == "task_leg_background:actual_openrouter"
+    task = TaskStore(app_engine).get("user_a", "t1")
+    assert task.head_checkpoint_seq == 0
+    assert task.ledger.model_micros == 300  # counted once toward the task's budget too
 
 
 def test_default_writer_is_the_compacting_distiller() -> None:

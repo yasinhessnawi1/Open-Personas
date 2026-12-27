@@ -27,7 +27,7 @@ from persona.skills import SkillInjector
 from persona.tools import Toolbox
 from persona.tools.protocol import tool
 from persona_runtime.agentic.loop import AgenticLoop
-from persona_runtime.agentic.run import RunStatus
+from persona_runtime.agentic.run import RunGatedError, RunStatus
 from persona_runtime.agentic.step import MemoryRecallNote, StepType
 from persona_runtime.errors import TierNotConfiguredError
 from persona_runtime.prompt import PromptBuilder
@@ -36,7 +36,7 @@ from persona_runtime.tier import TierConfig, TierRegistry
 
 if TYPE_CHECKING:
     from persona_runtime.agentic.events import RunEvent
-    from persona_runtime.agentic.run import Run
+    from persona_runtime.agentic.run import Run, StepUsage
 
 _DUMMY_CFG = BackendConfig(provider="anthropic", model="m", api_key=None)  # type: ignore[arg-type]
 
@@ -273,7 +273,7 @@ async def test_a_store_that_cannot_be_read_is_recorded_like_any_other_failure() 
 
 
 @pytest.mark.asyncio
-async def test_the_approval_gate_still_travels_untouched() -> None:
+async def test_the_approval_gate_is_raised_and_not_recorded_as_an_error() -> None:
     """A gated action means a person to wait for, not a run that failed.
 
     The leg executor catches this to park the task; recording it as an ERROR step would
@@ -286,5 +286,58 @@ async def test_the_approval_gate_still_travels_untouched() -> None:
     )
     loop = _make_loop(script, toolbox=_RaisingToolbox([_web_search], exc=gated))
 
-    with pytest.raises(GatedActionProposedError):
+    with pytest.raises(GatedActionProposedError) as raised:
         await _run(loop)
+    assert raised.value.context == gated.context
+
+
+class _GatesTheEmail(Toolbox):
+    """Searches run; the email waits for a person."""
+
+    async def dispatch(self, call: ToolCall, **kwargs: Any) -> ToolResult:  # noqa: ANN401
+        if call.name == "send_email":
+            raise GatedActionProposedError("approval required", context={"proposal_id": "p1"})
+        return await super().dispatch(call, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_gate_carries_the_steps_and_the_calls_that_were_finished() -> None:
+    """R9-419: with them the next leg does not repeat the work."""
+    both = [
+        ToolCall(name="web_search", args={"query": "interest"}, call_id="c2"),
+        ToolCall(name="send_email", args={"to": "x"}, call_id="c3"),
+        ToolCall(name="web_search", args={"query": "later"}, call_id="c4"),
+    ]
+    loop = _make_loop(
+        [_search("husleieloven", "c1"), _resp("now the letter"), _resp(tool_calls=both)],
+        toolbox=_GatesTheEmail([_web_search], allow_list=None),
+    )
+    usages: list[StepUsage] = []
+
+    async def _meter(usage: StepUsage) -> None:
+        usages.append(usage)
+
+    with pytest.raises(RunGatedError) as raised:
+        await loop.run("find the deposit rules", on_step_usage=_meter)
+
+    done = raised.value.run
+    assert [step.type for step in done.steps] == [
+        StepType.TOOL_CALL,
+        StepType.REASONING,
+        StepType.TOOL_CALL,
+    ]
+    assert [call.call_id for step in done.steps for call in step.tool_calls] == ["c1", "c2"]
+    assert done.steps[-1].results[0].content == "nothing about interest"
+    assert len(usages) == 3  # the stopped step's own model call was paid for too
+
+
+@pytest.mark.asyncio
+async def test_a_gate_on_the_first_call_carries_a_step_without_calls() -> None:
+    first = ToolCall(name="send_email", args={"to": "x"}, call_id="c1")
+    loop = _make_loop([_resp(tool_calls=[first])], toolbox=_GatesTheEmail([_web_search]))
+
+    with pytest.raises(RunGatedError) as raised:
+        await _run(loop)
+
+    (step,) = raised.value.run.steps
+    assert (step.tool_calls, step.results, step.tokens) == ([], [], 15)

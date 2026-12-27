@@ -22,11 +22,12 @@ from typing import Literal
 from uuid import uuid4
 
 from persona.backends.types import BackendAttempt  # noqa: TC002 (Pydantic needs it at runtime)
+from persona.errors import GatedActionProposedError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from persona_runtime.agentic.step import Step  # noqa: TC001 — Pydantic needs runtime ref
 
-__all__ = ["CancelToken", "Run", "RunStatus", "StepUsage", "UsageCall"]
+__all__ = ["CancelToken", "Run", "RunGatedError", "RunStatus", "StepUsage", "UsageCall"]
 
 #: Which of a run's model calls a :class:`StepUsage` reports (R9-299). ``step`` is the
 #: step's own call; ``compaction`` is the step-history summary the loop makes when the
@@ -126,6 +127,19 @@ class Run(BaseModel):
             msg = "naive datetime not allowed on Run timestamps; use datetime.now(UTC)"
             raise ValueError(msg)
         return value.astimezone(UTC) if value is not None else None
+
+
+class RunGatedError(GatedActionProposedError):
+    """The approval gate's signal, with the work the run finished before it (R9-419).
+
+    It is the same signal to everything that catches :class:`GatedActionProposedError`: same
+    message, same context. ``run`` holds the steps that were done, and of the step that was
+    stopped the calls that had answered. The action that waits for the person is not in it.
+    """
+
+    def __init__(self, gate: GatedActionProposedError, run: Run) -> None:
+        super().__init__(gate.message, context=gate.context)
+        self.run = run
 
 
 class StepUsage(BaseModel):

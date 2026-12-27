@@ -15,8 +15,8 @@ intercepts ``dispatch``:
   raise, so the ``waiting(on_user)`` the executor produces always has something to resume
   against.
 
-The exception propagates through the **unmodified** loop (whose ``_dispatch`` catches only
-``ToolNotAllowedError`` / ``ToolExecutionError``) to the A2 ``LegExecutor``, which maps it to a
+The exception propagates through the loop (which adds the steps that were finished and raises
+it again as a subclass, R9-419) to the A2 ``LegExecutor``, which maps it to a
 ``WAITING_APPROVAL`` disposition. The error carries ``activity_status="awaiting_approval"`` so
 P2's outer ``ObservedToolbox`` (if wrapped around this one) can emit an awaiting-approval
 activity end before re-raising (the merge-back composition: P2 outermost, A3 inner).
