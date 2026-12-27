@@ -7,9 +7,17 @@
  * `apps.catalog.<id>.{label,description}` — so adding an id without a label
  * (or a Python-side catalog addition mirrored here) fails LOUDLY, not silently.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import messages from "@/i18n/messages/en.json";
-import { BUILTIN_APP_IDS, humanizeAppId, presentApp } from "./app-labels";
+import {
+  BUILTIN_APP_IDS,
+  BUILTIN_TOOL_IDS,
+  chooseableTools,
+  FOLLOWING_TOOL_IDS,
+  humanizeAppId,
+  presentApp,
+} from "./app-labels";
 
 const catalog = (
   messages as {
@@ -44,6 +52,30 @@ describe("apps label map (R4 T5)", () => {
   });
 });
 
+describe("the tools of GET /v1/tools (TOOL_CATALOG)", () => {
+  // The api's own list, read from its source: a tool added there without a label here
+  // shows a raw name and no word on what it does.
+  const source = readFileSync("../core/src/persona/tools/catalog.py", "utf8");
+  const served = [
+    ...source.matchAll(/ToolCatalogEntry\(\s*name="([a-z_]+)"/g),
+  ].map((m) => m[1]);
+
+  it("are each labelled, or named as following another choice", () => {
+    expect(served.length).toBeGreaterThan(10);
+    expect([...BUILTIN_TOOL_IDS, ...FOLLOWING_TOOL_IDS].sort()).toEqual(
+      [...served].sort(),
+    );
+  });
+
+  it("are offered without those that follow another choice", () => {
+    const offered = chooseableTools(served);
+    expect(offered).toContain("file_write");
+    expect(offered).toContain("file_edit_uploads");
+    for (const id of ["file_inspect", "file_render", "file_edit"])
+      expect(offered).not.toContain(id);
+  });
+});
+
 describe("presentApp (R4 T5)", () => {
   // A translator scoped to the `apps` namespace, backed by the real en.json.
   const t = Object.assign(
@@ -71,6 +103,14 @@ describe("presentApp (R4 T5)", () => {
     const app = presentApp("datetime", t);
     expect(app.label).toBe("Date & time");
     expect(app.description).toBe("Checks today's date and the current time.");
+  });
+
+  it("says what the permission to edit uploaded files allows", () => {
+    const app = presentApp("file_edit_uploads", t);
+    expect(app.label).toBe("Edit files you uploaded");
+    expect(app.description).toContain("change files you uploaded");
+    // On its own it does nothing: the edit tool follows "Save a file".
+    expect(app.description).toContain(presentApp("file_write", t).label);
   });
 
   it("labels an MCP id from the catalog display_name", () => {

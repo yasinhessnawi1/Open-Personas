@@ -66,6 +66,10 @@ _TABLES = (
     "notifications",
     "initiative_notices",
     "tool_audit_events",
+    # Spec FV0.
+    "files",
+    "file_versions",
+    "document_index_backlog",
 )
 
 
@@ -242,8 +246,11 @@ def test_the_erasure_completes_with_counts_and_is_audited_without_content(seeded
         "schedules": 0,
         "jobs": 0,
         "synthesis_markers": 0,
+        "objects": 0,
+        "folder": 0,
         "tool_log": 0,
         "tool_audit_events": 0,
+        "document_index_backlog": 0,
     }
     assert done.counts["files"]["objects"] >= 1
     assert done.counts["files"]["tool_log"] == 1
@@ -339,6 +346,29 @@ def test_a_write_that_lands_after_the_memory_step_is_caught(
     assert done is not None
     assert done.counts["late_writes"]["episodic"] == 1
     assert _memory_left(seeded, PERSONA) == {}
+
+
+def test_a_file_stored_after_the_files_step_is_removed_too(
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def late_store(step: Callable[..., dict[str, int]]) -> Callable[..., dict[str, int]]:
+        def wrapped(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
+            counts = step(deps, erasure)
+            seeded.storage.put(f"{OWNER}/{PERSONA}/uploads/late.txt", b"late")
+            return counts
+
+        return wrapped
+
+    steps = dict(erasure_service.STEPS)
+    steps["files"] = late_store(steps["files"])
+    monkeypatch.setattr(erasure_service, "STEPS", tuple(steps.items()))
+
+    erase_persona(_deps(seeded), _claim(seeded))
+
+    done = ErasureLedger(seeded.engine).get(SubjectKind.PERSONA, PERSONA)
+    assert done is not None
+    assert done.counts["late_writes"]["objects"] == 1
+    assert _everything_of(seeded, OWNER, PERSONA) == {}
 
 
 def test_a_tool_audit_written_after_the_files_and_rows_steps_is_caught(

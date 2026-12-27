@@ -60,6 +60,7 @@ from persona_api.services.erasure_service import (
     capture_persona,
     erase_persona,
 )
+from persona_api.storage import LocalFileStorage
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection, Engine
@@ -505,13 +506,25 @@ def _step_row(deps: AccountEraseDeps, erasure: Erasure) -> dict[str, int]:
     return {"users": int(users or 0), "retained": retained}
 
 
+def _remove_stored(deps: AccountEraseDeps, erasure: Erasure) -> dict[str, int]:
+    """Everything left in the owner's folder, in storage and on the local disk. The personas'
+    own erasures emptied it; what is there was stored after them."""
+    storage, root = deps.persona.file_storage, deps.persona.workspace_root
+    objects = storage.delete_account_folder(erasure.owner_id) if storage is not None else 0
+    if root is not None:  # writers that bypass storage; the same folder on a local storage
+        objects += LocalFileStorage(root).delete_account_folder(erasure.owner_id)
+    return {"objects": objects}
+
+
 def _step_late_writes(deps: AccountEraseDeps, erasure: Erasure) -> dict[str, int]:
     # The stripe step again, after the row is gone (review M4): a Checkout that completed or a
-    # subscription that appeared while the erasure ran is expired or cancelled now.
+    # subscription that appeared while the erasure ran is expired or cancelled now. The files
+    # come after the row: with it gone, nothing can record another.
     return {
         **_step_fence(deps, erasure),
         **_step_audit(deps, erasure),
         **_step_row(deps, erasure),
+        **_remove_stored(deps, erasure),
         **_step_stripe(deps, erasure),
     }
 

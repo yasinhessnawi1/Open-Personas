@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict
 
 __all__ = [
     "ChannelEvent",
+    "FileVersionEvent",
     "MessageDeliveredEvent",
     "NotificationCreatedEvent",
     "ReadyControl",
@@ -104,9 +105,30 @@ class SidebarChangedEvent(_Event):
     reason: str
 
 
+class FileVersionEvent(_Event):
+    """A file has a new version, committed (Spec FV0, D-FV0-21): one event per version,
+    for an edit or a rollback, by the user or the persona.
+
+    Data-only: the web's FV0 consumer uses only the type and refetches the Files panel
+    (``notifyConversationFilesChanged``); it never trusts a byte or a hash from the event,
+    and keeps no cache of version bytes (Review B). The ids are carried for FV1's open
+    editor.
+    """
+
+    type: Literal["file.version"] = "file.version"
+    file_id: str
+    version: int
+    persona_id: str
+    conversation_id: str | None = None
+
+
 #: The closed v1 data catalogue. Control events are deliberately excluded.
 ChannelEvent = (
-    NotificationCreatedEvent | MessageDeliveredEvent | TaskUpdatedEvent | SidebarChangedEvent
+    NotificationCreatedEvent
+    | MessageDeliveredEvent
+    | TaskUpdatedEvent
+    | SidebarChangedEvent
+    | FileVersionEvent
 )
 
 

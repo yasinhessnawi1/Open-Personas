@@ -267,6 +267,15 @@ def seeded_engine(migrated_engine: Engine) -> Engine:
             text("INSERT INTO users (id, email) VALUES (:i, :e) ON CONFLICT DO NOTHING"),
             {"i": _USER, "e": f"{_USER}@x.test"},
         )
+        # This month's credits are there already, as after the route's own check: the hold would
+        # renew the free month otherwise and overwrite the balance these tests start from.
+        conn.execute(
+            text(
+                "INSERT INTO credits (user_id, balance, allowance_period) "
+                "VALUES (:i, 100000, to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM'))"
+            ),
+            {"i": _USER},
+        )
     return migrated_engine
 
 

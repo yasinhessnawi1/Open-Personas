@@ -27,7 +27,7 @@ The numbers 078 to 081 are in other pull requests. Whichever merges second chang
 ``down_revision`` to the head it finds.
 
 Revision ID: 082_purchase_withdrawals
-Revises: 077_connector_received_emails
+Revises: 081_credit_hold_source
 Create Date: 2026-12-27
 """
 
@@ -37,7 +37,7 @@ from alembic import op
 from persona_api.db.models import purchase_withdrawals
 
 revision = "082_purchase_withdrawals"
-down_revision = "077_connector_received_emails"
+down_revision = "081_credit_hold_source"
 branch_labels = None
 depends_on = None
 

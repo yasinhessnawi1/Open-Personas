@@ -1212,6 +1212,10 @@
         "picture_too_large": "{filename} has too many pixels. Save a smaller copy, and attach that.",
         "not_installed": "This server can't read {filename}, because the software for that format isn't installed on it. Save the text as txt, md or csv, and attach that.",
         "busy": "{filename} was not read, because other documents are being read right now. Attach it again in a minute.",
+        "waiting_for_index": "{filename} was not added, because several of your documents are still being indexed. Attach it again when they are ready.",
+        "too_slow": "The connection was too slow to upload {filename} in time. Attach a smaller file, or try again on a faster connection.",
+        "wait_after_slow_file": "{filename} was not read, because one of your files took too long to read just now. Attach it again in {minutes, plural, one {# minute} other {# minutes}}.",
+        "wait_after_many_files": "{filename} was not read, because the files you attached in the last few minutes took a lot of time to read. Attach it again in {minutes, plural, one {# minute} other {# minutes}}.",
         "connection_lost": "The connection was lost before {filename} was uploaded. Check your connection, then try again.",
         "failed": "{filename} couldn't be uploaded. Try again in a minute."
       },
@@ -1225,7 +1229,13 @@
         "panelTitle": "Documents in this conversation",
         "panelEmpty": "No documents attached yet",
         "pagesWithoutText": "Pages with little or no text: {pages}",
-        "removeConfirmation": "Remove {filename}?"
+        "removeConfirmation": "Remove {filename}?",
+        "state": {
+          "indexing": "Indexing…",
+          "partial": "Partly indexed",
+          "failed": "Couldn't index",
+          "partlyRead": "Partly read"
+        }
       }
     },
     "output": {
@@ -1594,7 +1604,11 @@
       },
       "file_write": {
         "label": "Save a file",
-        "description": "Writes results out to a file you can keep."
+        "description": "Writes results out to a file you can keep, and changes that file when you ask."
+      },
+      "file_edit_uploads": {
+        "label": "Edit files you uploaded",
+        "description": "Lets this persona change files you uploaded, not only read them. It works only together with \"Save a file\". Each change is saved as a new version, and your original is kept."
       },
       "code_execution": {
         "label": "Run code",

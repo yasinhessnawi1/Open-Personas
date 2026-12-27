@@ -47,8 +47,8 @@ from persona.documents.chunker import (
     DEFAULT_OVERLAP_TOKENS,
     chunk_document,
 )
-from persona.documents.errors import CorruptDocumentError, DocumentTooLongError
-from persona.skills import count_tokens
+from persona.documents.errors import DocumentTooLongError
+from persona.skills._tokens import count_tokens_capped
 
 if TYPE_CHECKING:
     from persona.documents.parsers import ParseResult
@@ -59,9 +59,11 @@ __all__ = [
     "INJECT_THRESHOLD_ENV_VAR",
     "INJECT_THRESHOLD_MAX",
     "INJECT_THRESHOLD_MIN",
+    "MAX_DOCUMENT_CHUNKS",
     "MAX_DOCUMENT_TOKENS",
     "IngestResult",
     "IngestStrategy",
+    "decide_strategy",
     "ingest_document",
     "resolve_inject_threshold",
 ]
@@ -84,8 +86,14 @@ INJECT_THRESHOLD_MIN: int = 100
 INJECT_THRESHOLD_MAX: int = 32_000
 
 #: The longest document that is ingested, about 150,000 words. Embedding is the slowest part
-#: of an upload and grows with this number, so it bounds the work of one file.
+#: of using a document and grows with this number, so it bounds the work of one file.
 MAX_DOCUMENT_TOKENS: int = 200_000
+
+#: The most chunks one document writes to the store (D-FV0-31). The index of a chunk has four
+#: digits. :data:`MAX_DOCUMENT_TOKENS` and the parsers' limit on sections keep every document
+#: that is accepted well under it, so nothing accepted is cut; past it the rest would not be
+#: indexed, and the document says so (``partial``).
+MAX_DOCUMENT_CHUNKS: int = 10_000
 
 
 class IngestStrategy(StrEnum):
@@ -127,6 +135,9 @@ class IngestResult(BaseModel):
     #: When ``strategy == RETRIEVAL``, the number of chunks written. ``0``
     #: otherwise.
     chunk_count: int = Field(default=0, ge=0)
+    #: ``True`` when the document had more text than :data:`MAX_DOCUMENT_CHUNKS`
+    #: chunks hold, so only the first chunks were written.
+    chunks_truncated: bool = False
 
 
 def resolve_inject_threshold() -> int:
@@ -187,49 +198,12 @@ def ingest_document(
 
     Raises:
         DocumentTooLongError: More than :data:`MAX_DOCUMENT_TOKENS`. Nothing is written.
-        CorruptDocumentError: The tokenizer cannot read the text. Nothing is written.
     """
-    full_text = parse_result.full_text
-    try:
-        token_count = count_tokens(full_text) if full_text else 0
-    except ValueError as exc:
-        # It gives up on a run of about a million spaces.
-        raise CorruptDocumentError(
-            "the text cannot be split into tokens",
-            context={"format": document_format, "reason": "unreadable", "filename": title},
-        ) from exc
-    if token_count > MAX_DOCUMENT_TOKENS:
-        raise DocumentTooLongError(
-            "This document holds more text than can be read at once: at most about "
-            f"{MAX_DOCUMENT_TOKENS * 3 // 4:,} words. Split it into smaller files and upload "
-            "each one.",
-            context={"reason": "text"},
-        )
+    decided = decide_strategy(parse_result, doc_ref=doc_ref, threshold_tokens=threshold_tokens)
+    if decided.strategy != IngestStrategy.RETRIEVAL:
+        return decided
 
-    if token_count == 0:
-        # No usable text — the parsers raise CorruptDocumentError before
-        # reaching here, but guard the boundary. Treat as whole-inject
-        # with empty text so T13 surfaces the situation cleanly.
-        return IngestResult(
-            strategy=IngestStrategy.WHOLE_INJECT,
-            doc_ref=doc_ref,
-            token_count=0,
-            full_text="",
-        )
-
-    effective_threshold = (
-        threshold_tokens if threshold_tokens is not None else resolve_inject_threshold()
-    )
-
-    if token_count <= effective_threshold:
-        return IngestResult(
-            strategy=IngestStrategy.WHOLE_INJECT,
-            doc_ref=doc_ref,
-            token_count=token_count,
-            full_text=full_text,
-        )
-
-    # Retrieval path — chunk + write to DocumentStore.
+    # Retrieval path: chunk + write to DocumentStore.
     chunks = chunk_document(
         sections=list(parse_result.sections),
         conversation_id=conversation_id,
@@ -238,12 +212,54 @@ def ingest_document(
         title=title,
         chunk_size_tokens=chunk_size_tokens,
         overlap_tokens=overlap_tokens,
+        max_chunks=MAX_DOCUMENT_CHUNKS + 1,
     )
+    truncated = len(chunks) > MAX_DOCUMENT_CHUNKS
+    chunks = chunks[:MAX_DOCUMENT_CHUNKS]
     document_store.write(conversation_id, chunks)
+
+    return decided.model_copy(update={"chunk_count": len(chunks), "chunks_truncated": truncated})
+
+
+def decide_strategy(
+    parse_result: ParseResult,
+    *,
+    doc_ref: str,
+    threshold_tokens: int | None = None,
+) -> IngestResult:
+    """Decide how a parsed document is used, without chunking or storing anything.
+
+    The upload path calls this (D-FV0-31): a document that is too long for the prompt is
+    indexed later, by a background job, never inside the request.
+
+    Raises:
+        DocumentTooLongError: More than :data:`MAX_DOCUMENT_TOKENS`.
+    """
+    full_text = parse_result.full_text
+    # Counted no further than the limit: past it the document is refused, whatever it holds.
+    token_count = count_tokens_capped(full_text, MAX_DOCUMENT_TOKENS) if full_text else 0
+    if token_count > MAX_DOCUMENT_TOKENS:
+        raise DocumentTooLongError(
+            "This document holds more text than can be read at once: at most about "
+            f"{MAX_DOCUMENT_TOKENS * 3 // 4:,} words. Split it into smaller files and upload "
+            "each one.",
+            context={"reason": "text"},
+        )
+
+    effective_threshold = (
+        threshold_tokens if threshold_tokens is not None else resolve_inject_threshold()
+    )
+    if token_count <= effective_threshold:
+        # Also a document without usable text: the parsers refuse one before this.
+        return IngestResult(
+            strategy=IngestStrategy.WHOLE_INJECT,
+            doc_ref=doc_ref,
+            token_count=token_count,
+            full_text=full_text,
+        )
 
     return IngestResult(
         strategy=IngestStrategy.RETRIEVAL,
         doc_ref=doc_ref,
         token_count=token_count,
-        chunk_count=len(chunks),
     )

@@ -141,6 +141,37 @@ def test_is_any_sidecar_recognises_both_suffixes(tmp_path: Path) -> None:
     assert is_any_sidecar(bytes_path) is False
 
 
+_DOCS = Path("u1/astrid/conversations/conv_1/documents")
+
+
+def test_the_extracted_text_and_index_sidecars_are_sidecars_beside_documents() -> None:
+    """D-FV0-31: a document's stored text and index progress never show in the Files list."""
+    assert is_any_sidecar(_DOCS / "lease-1a2b3c4d.pdf.text.json") is True
+    assert is_any_sidecar(_DOCS / "lease-1a2b3c4d.pdf.index.json") is True
+    # An uploaded JSON document is a file, not a sidecar.
+    assert is_any_sidecar(_DOCS / "notes-1a2b3c4d.json") is False
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "u1/astrid/outputs/search.index.json",
+        "u1/astrid/outputs/report.text.json",
+        "u1/astrid/conversations/conv_1/outputs/search.index.json",
+        "u1/astrid/documents/search.index.json",
+        "search.index.json",
+    ],
+)
+def test_the_same_suffixes_elsewhere_are_files(key: str) -> None:
+    """Fourth security review finding 8: a user's own ``*.index.json`` is listed again."""
+    assert is_any_sidecar(Path(key)) is False
+
+
+def test_the_f5_and_meta_sidecars_are_sidecars_anywhere() -> None:
+    assert is_any_sidecar(Path("u1/astrid/outputs/chart.png.f5.json")) is True
+    assert is_any_sidecar(Path("u1/astrid/outputs/x.meta.json")) is True
+
+
 # -- write + read round-trip -------------------------------------------------
 
 
@@ -184,8 +215,9 @@ def test_read_returns_none_when_sidecar_missing(tmp_path: Path) -> None:
     assert read_artifact_sidecar(bytes_path, root=tmp_path) is None
 
 
-def test_write_is_idempotent_overwrite(tmp_path: Path) -> None:
-    """Re-writing the same path overwrites the sidecar (last-writer-wins)."""
+def test_a_sidecar_is_written_once_and_never_rewritten(tmp_path: Path) -> None:
+    """Review B third pass, D-1: a second write to the same path keeps the first sidecar
+    (it was last-writer-wins)."""
     bytes_path = tmp_path / "uploads" / "abc.png"
     bytes_path.parent.mkdir(parents=True)
     bytes_path.write_bytes(b"FAKE PNG")
@@ -193,11 +225,11 @@ def test_write_is_idempotent_overwrite(tmp_path: Path) -> None:
     meta_v1 = _make_meta(original_name="version1.png")
     meta_v2 = _make_meta(original_name="version2.png")
 
-    write_artifact_sidecar(bytes_path, meta_v1, root=tmp_path)
+    assert write_artifact_sidecar(bytes_path, meta_v1, root=tmp_path)
     assert read_artifact_sidecar(bytes_path, root=tmp_path) == meta_v1
 
-    write_artifact_sidecar(bytes_path, meta_v2, root=tmp_path)
-    assert read_artifact_sidecar(bytes_path, root=tmp_path) == meta_v2
+    assert not write_artifact_sidecar(bytes_path, meta_v2, root=tmp_path)
+    assert read_artifact_sidecar(bytes_path, root=tmp_path) == meta_v1
 
 
 def test_read_raises_validation_error_on_malformed_sidecar(tmp_path: Path) -> None:

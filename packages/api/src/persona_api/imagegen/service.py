@@ -7,7 +7,7 @@ preceding tasks delivered:
 * **Concurrency cap** (T14 :func:`persona_api.imagegen.concurrency.acquire_user_concurrency`)
   — Postgres advisory transactional lock keyed by ``hash(user_id)``;
   multi-worker-correct from day one (D-15-X-concurrency-cap).
-* **Pre-deduct credits** (T13 :func:`persona_api.services.credits_service.deduct`)
+* **Pre-deduct credits** (:func:`persona.credits.deduct_idempotent`)
   — credits acquired BEFORE the provider call so a parallel-fire
   denial-of-wallet attacker cannot burn N generations before the first
   deduction lands (D-15-X-pre-deduct-credits).
@@ -23,7 +23,8 @@ preceding tasks delivered:
   produces so the existing ``GET /v1/personas/:id/uploads/:ref`` route
   serves generated images provenance-blindly (D-15-X-workspace-coordination).
 * **Refund-on-failure** (T13 :func:`persona_api.services.credits_service.refund`)
-  — reverse-deduct ledger entry on backend or post-gen moderation failure;
+  gives the hold back to where it was taken from (R9-487), with a reverse-deduct
+  ledger entry, on backend or post-gen moderation failure;
   pattern (a) per D-15-X-credit-flow-semantics (no Alembic migration
   required; ``credit_transactions.delta`` is ``Integer, nullable=False``
   with no ``CheckConstraint`` so positive deltas are physically allowed).
@@ -61,9 +62,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import uuid
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from persona.billing import BillingConfig
 from persona.errors import CreditsExhaustedError, DailySpendCapExceededError
@@ -97,6 +100,7 @@ if TYPE_CHECKING:
     from persona_api.editions import CreditsPolicy
     from persona_api.jobs.handlers.avatar import AvatarResult
     from persona_api.services.avatar_billing import AvatarPayment
+    from persona_api.services.file_registry import FileRegistrar
     from persona_api.storage import FileStorage
 
 __all__ = [
@@ -119,6 +123,9 @@ _AVATAR_OPTIONS: ImageGenOptions = ImageGenOptions(size="1024x1024", count=1, qu
 
 
 _LOG = get_logger("imagegen.service")
+
+#: What a hold's key becomes when it is trued up or given back, so only one of them counts.
+_CLOSE: Final = ":close"
 
 
 #: Fallback per-image CEILING pre-deducted before the provider call (Spec M3,
@@ -173,6 +180,7 @@ async def generate(
     ceiling_per_image: int = _DEFAULT_IMAGE_CEILING_CREDITS,
     floor: int = _DEFAULT_IMAGE_FLOOR_CREDITS,
     concurrency_slots: int = 1,
+    registrar: FileRegistrar | None = None,
 ) -> GenerationResult:
     """Run one full image-generation flow: cap → ceiling-deduct → backend → persist → true-up.
 
@@ -293,6 +301,8 @@ async def generate(
     # object holding a server-side transaction; nothing about ``await``
     # closes it). On either branch the ``with`` exits, releasing the
     # lock — commit on success, rollback on exception.
+    # The hold has a key so that what is not used goes back to where it came from (R9-487).
+    hold_key = f"image_gen:{uuid.uuid4().hex}:pre"
     deduct_succeeded = False
     try:
         with (
@@ -312,16 +322,17 @@ async def generate(
             # Pre-deduct credits inside the same transaction. The
             # deduct opens its own ``rls_engine.begin()`` internally;
             # that nested transaction commits immediately because
-            # ``credits_service.deduct`` uses a fresh connection from
+            # the ledger's own ``deduct_idempotent`` uses a fresh connection from
             # the pool so the deduct lands in its own transaction. The
             # TWO transactions share the same engine + the same RLS
             # scope; if the backend call later raises, we manually
             # refund (the deduct's transaction already committed).
-            credits_policy.deduct(
+            credits_policy.deduct_idempotent(
                 rls_engine=rls_engine,
                 user_id=user_id,
                 amount=ceiling_total,
                 reason="image_gen_pre",
+                billing_key=hold_key,
             )
             deduct_succeeded = True
 
@@ -352,13 +363,19 @@ async def generate(
                 user_id=user_id,
                 amount=ceiling_total,
                 reason="image_gen_refund:backend_failure",
+                hold_key=hold_key,
+                billing_key=f"{hold_key}{_CLOSE}",
             )
         raise
 
     # Phase 2: persist bytes to the workspace (D-13-4 layout), before the charge:
     # the person pays for the images they can open.
     stored_images, failure = _store_images(
-        result.images, file_storage=file_storage, owner_id=user_id, persona_id=persona_id
+        result.images,
+        file_storage=file_storage,
+        owner_id=user_id,
+        persona_id=persona_id,
+        registrar=registrar,
     )
 
     # Spec M3 (T3a): true-up the ceiling pre-deduct to the REAL provider cost now
@@ -371,6 +388,7 @@ async def generate(
         user_id,
         result=result,
         saved=len(stored_images),
+        hold_key=hold_key,
         ceiling=ceiling_total,
         floor=floor,
         cost_source=cost_source,
@@ -399,6 +417,7 @@ def _true_up_image_charge(
     *,
     result: GenerationResult,
     saved: int,
+    hold_key: str,
     ceiling: int,
     floor: int,
     cost_source: CostSource | None,
@@ -465,6 +484,8 @@ def _true_up_image_charge(
             user_id=user_id,
             amount=-delta,
             reason=f"image_gen_trueup:{basis}",
+            hold_key=hold_key,
+            billing_key=f"{hold_key}{_CLOSE}",
             cost_cents=cost_cents,
             cost_basis=basis,
         )
@@ -480,7 +501,12 @@ def _true_up_image_charge(
 
 
 def _store_images(
-    images: list[GeneratedImage], *, file_storage: FileStorage, owner_id: str, persona_id: str
+    images: list[GeneratedImage],
+    *,
+    file_storage: FileStorage,
+    owner_id: str,
+    persona_id: str,
+    registrar: FileRegistrar | None = None,
 ) -> tuple[list[GeneratedImage], Exception | None]:
     """Save each image on its own: one that cannot be saved does not take the others away.
 
@@ -497,7 +523,7 @@ def _store_images(
                 persona_id=persona_id,
                 image_bytes=img.image_bytes,
                 media_type=img.media_type,
-                conversation_id=None,  # Spec 15 generate doesn't thread conv_id at v0.1
+                registrar=registrar,
             )
         except Exception as exc:  # noqa: BLE001 (any storage fault leaves this image out)
             failure = exc
@@ -520,21 +546,20 @@ def _persist_bytes(
     image_bytes: bytes,
     media_type: ImageMediaType,
     conversation_id: str | None = None,
+    registrar: FileRegistrar | None = None,
 ) -> str:
     """Write image bytes to the persona workspace; return the workspace-relative path.
 
     Layout per D-13-4 (reused unchanged via D-15-X-workspace-coordination):
     ``{sandbox_root}/uploads/{blake2b(bytes)}{ext}``. The blake2b digest
     is content-addressed so two generations producing the same bytes
-    collapse to one file (idempotent — same property the upload path
-    relies on). Write goes through ``resolve_sandbox_path`` (the Spec 03
-    sandbox resolver) plus ``O_NOFOLLOW`` to close the TOCTOU window
-    between resolution and open.
+    collapse to one file (idempotent: the upload path relies on it too).
 
     Args:
         sandbox_root: ``{workspace_root}/{user_id}/{persona_id}``.
         image_bytes: Raw decoded image bytes from the backend.
         media_type: IANA media type of the bytes (drives extension).
+        registrar: Records the image as a file, and stores its bytes; an avatar has none.
 
     Returns:
         Workspace-relative path (``uploads/<blake2b><ext>``) suitable for
@@ -544,34 +569,49 @@ def _persist_bytes(
     ref = hashlib.blake2b(image_bytes, digest_size=16).hexdigest()
     relative = f"{_UPLOAD_DIR_NAME}/{ref}{ext}"
 
-    # R5-D-4: write through the FileStorage backend (LocalFileStorage keeps the
-    # exact resolve_sandbox_path + O_NOFOLLOW byte-identical write; S3 uploads the
-    # object). The content-addressed key stays idempotent-overwrite (never O_EXCL).
     key = artifact_key(owner_id, persona_id, relative)
-    file_storage.put(key, image_bytes, content_type=media_type)
 
     # F5 T05 — D-F5-X-artifact-metadata-convention: write the sidecar so the
     # F5 artifact-list endpoint can filter generated images. Best-effort —
     # failure logs but does not abort the generation (the bytes are the
     # primary deliverable; metadata is enrichment).
     from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
-    from persona_api.services.artifact_storage import write_sidecar
+    from persona_api.services.artifact_storage import put_once, write_sidecar
 
-    # Sidecar routes through the SAME backend as a sibling object (R5-D-4), so
-    # listing works on S3. ``write_sidecar`` is best-effort (suppresses failures).
-    write_sidecar(
-        file_storage,
-        key,
-        WorkspaceArtifactMetadata(
-            source="generated",
-            type="image",
-            producing_spec="15",
-            conversation_id=conversation_id,
-            created_at=utcnow(),
-            original_name=None,
-        ),
+    metadata = WorkspaceArtifactMetadata(
+        source="generated",
+        type="image",
+        producing_spec="15",
+        conversation_id=conversation_id,
+        created_at=utcnow(),
+        original_name=None,
     )
 
+    def _sidecar() -> None:
+        # Through the SAME backend as a sibling object (R5-D-4), so listing works on S3.
+        # ``write_sidecar`` is best-effort (suppresses failures).
+        write_sidecar(file_storage, key, metadata)
+
+    # R5-D-4: through the storage backend. The path may be a file's version already (the
+    # same picture uploaded or made before), so the bytes are never written over.
+    if registrar is None:
+        put_once(file_storage, key, image_bytes, content_type=media_type)
+        _sidecar()
+    else:
+        # Spec FV0 T9a, ruling U1 (P16): a user-asked generation is a produced file of kind
+        # ``other``, the user its actor, no conversation; version 1 is its content-addressed
+        # path. The registration stores the bytes. An avatar never registers (U2).
+        registrar.register_at(
+            relative,
+            image_bytes,
+            name=PurePosixPath(relative).name,
+            origin="produced",
+            source="user",
+            actor=owner_id,
+            media_type=media_type,
+            kind_other=True,
+            then=_sidecar,
+        )
     return relative
 
 

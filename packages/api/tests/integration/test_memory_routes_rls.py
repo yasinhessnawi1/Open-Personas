@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.graph.errors import GraphNodeNotFoundError
 from persona.graph.models import ConceptNode, NodeKind, NodeProvenance
@@ -23,7 +24,6 @@ from persona.schema.chunks import WriteSource
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -127,9 +127,7 @@ def client() -> TestClient:
     app.state.verify_token = _verify
     app.state.rls_engine = None
     app.state.graph_store = _OwnerScopedStore()
-    app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
-    )
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
     return TestClient(app)
 
 
@@ -226,9 +224,7 @@ def test_window_reports_unavailable_when_no_store() -> None:
     app.state.verify_token = _verify
     app.state.rls_engine = None
     app.state.graph_store = None
-    app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
-    )
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
     resp = TestClient(app).get("/v1/memory/graph", headers=_auth("u_a"))
     assert resp.status_code == 200
     body = resp.json()

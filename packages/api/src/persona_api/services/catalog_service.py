@@ -23,6 +23,7 @@ from persona.schema.skills import SkillSpec
 from persona.skills import BUILTIN_ROOT, SkillScanner
 from persona.skills.skill_mirror import load_skill_mirror, resolve_skill_mirror_read_path
 from persona.tools import TOOL_CATALOG
+from persona.tools._factory import SELF_KNOWLEDGE_TOOLS, admitted_by_rule
 from persona.tools.mcp.catalog import BUILTIN_MCP_CATALOG, MCPServerCatalogEntry
 from persona.tools.mcp.mirror import load_mirror_catalog
 from persona.tools.mcp.naming import server_grant_name
@@ -31,7 +32,11 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from persona.tools.catalog import ToolCatalogEntry
+
 __all__ = [
+    "authoring_tool_names",
+    "authoring_tools",
     "available_mcp_server_names",
     "is_listable",
     "list_skills",
@@ -61,6 +66,28 @@ def list_tools() -> list[tuple[str, str]]:
     currency_convert / text_summarize) — without a second hand-maintained list.
     """
     return [(entry.name, entry.description) for entry in TOOL_CATALOG]
+
+
+def authoring_tools() -> list[ToolCatalogEntry]:
+    """The tools a model may choose for a persona it drafts, refines or recommends for.
+
+    Not every catalog entry is the model's to choose. A permission (``capability``, such as
+    ``file_edit_uploads``) is the person's to give, so no model is offered it. The tools
+    whose admission does not follow the allow-list are left out too: naming ``file_inspect``
+    or ``file_render`` changes nothing, and ``file_edit`` comes with ``file_write``.
+    """
+    return [
+        entry
+        for entry in TOOL_CATALOG
+        if not entry.capability
+        and entry.name not in SELF_KNOWLEDGE_TOOLS
+        and admitted_by_rule(entry.name, ()) is None
+    ]
+
+
+def authoring_tool_names() -> list[str]:
+    """The names of :func:`authoring_tools`, as the authoring prompts take them."""
+    return [entry.name for entry in authoring_tools()]
 
 
 def list_skills() -> list[tuple[str, str]]:

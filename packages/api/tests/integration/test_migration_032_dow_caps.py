@@ -134,7 +134,7 @@ def test_032_idempotent_on_deployed_db(clean_db: str) -> None:
 
 def test_day_spend_shape_pk_and_nonneg_check(clean_db: str) -> None:
     """PK ``(user_id, utc_day)`` (one row per user per UTC day) + ``spent >= 0``
-    CHECK (the durable floor — refunds reverse the balance, never the day counter)."""
+    CHECK (the durable floor, also for a refund that takes its hold off the day)."""
     from sqlalchemy.exc import IntegrityError
 
     cfg = _alembic_config(clean_db)

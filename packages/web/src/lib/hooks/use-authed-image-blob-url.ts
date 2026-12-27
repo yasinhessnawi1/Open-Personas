@@ -7,6 +7,10 @@ import {
   loadCachedImage,
   peekCachedImage,
 } from "@/lib/authed-image-cache";
+import {
+  isContentAddressedRef,
+  workspaceFetchCache,
+} from "@/lib/workspace-ref";
 
 const API = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
@@ -31,6 +35,10 @@ const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
  *       happens on cache eviction, never on unmount, because the URL is
  *       shared. That also means the fetch is no longer aborted on unmount:
  *       letting it finish is what fills the cache for the next mount.
+ *       All of this is for a ref named after its bytes. A ref whose bytes can
+ *       change (an attached document keeps its ref when it is edited) is
+ *       fetched by every mount, past the browser cache too, and its object
+ *       URL belongs to that mount: a remount shows the file as it is now.
  *   (b) 404 gives a null `src` and a null `error` so the `<AuthedImage>`
  *       consumer renders a "image unavailable" placeholder, and nothing is
  *       cached, so an avatar that is still being generated is picked up by
@@ -47,8 +55,8 @@ export interface AuthedImageBlobUrlState {
 }
 
 /** Cached refs start resolved; everything else starts in the loading state. */
-function initialState(key: string): AuthedImageBlobUrlState {
-  const cached = peekCachedImage(key);
+function initialState(key: string, ref: string): AuthedImageBlobUrlState {
+  const cached = isContentAddressedRef(ref) ? peekCachedImage(key) : null;
   return cached === null
     ? { src: null, loading: true, error: null }
     : { src: cached, loading: false, error: null };
@@ -64,20 +72,29 @@ export function useAuthedImageBlobUrl(
   // dropped during render (React's documented adjust-state-on-prop-change
   // pattern) so a cached new ref paints immediately and an uncached one never
   // shows the previous persona's portrait for a frame.
-  const [held, setHeld] = useState(() => ({ key, state: initialState(key) }));
-  if (held.key !== key) setHeld({ key, state: initialState(key) });
-  const state = held.key === key ? held.state : initialState(key);
+  const [held, setHeld] = useState(() => ({
+    key,
+    state: initialState(key, workspacePath),
+  }));
+  if (held.key !== key)
+    setHeld({ key, state: initialState(key, workspacePath) });
+  const state =
+    held.key === key ? held.state : initialState(key, workspacePath);
 
   useEffect(() => {
     let cancelled = false;
+    let ownUrl: string | null = null;
 
-    loadCachedImage(key, async () => {
+    const fetchBytes = async (): Promise<Blob | null> => {
       const token = await getToken(
         TEMPLATE ? { template: TEMPLATE } : undefined,
       );
       const res = await fetch(
         `${API}/v1/personas/${encodeURIComponent(personaId)}/uploads/${workspacePath}`,
-        { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+        {
+          cache: workspaceFetchCache(workspacePath),
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        },
       );
       if (res.status === 404) {
         // Existence-disclosure-safe per D-08-1; consumer renders placeholder.
@@ -85,7 +102,18 @@ export function useAuthedImageBlobUrl(
       }
       if (!res.ok) throw new Error(`image fetch ${res.status}`);
       return await res.blob();
-    })
+    };
+    const loadOwn = async (): Promise<string | null> => {
+      const blob = await fetchBytes();
+      if (blob === null || cancelled) return null;
+      ownUrl = URL.createObjectURL(blob);
+      return ownUrl;
+    };
+
+    const loaded = isContentAddressedRef(workspacePath)
+      ? loadCachedImage(key, fetchBytes)
+      : loadOwn();
+    loaded
       .then((src) => {
         if (cancelled) return;
         setHeld({ key, state: { src, loading: false, error: null } });
@@ -104,6 +132,7 @@ export function useAuthedImageBlobUrl(
 
     return () => {
       cancelled = true;
+      if (ownUrl !== null) URL.revokeObjectURL(ownUrl);
     };
   }, [key, personaId, workspacePath, getToken]);
 

@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 _API_DIR = Path(__file__).resolve().parents[2]
-_PRED = "077_connector_received_emails"
+_PRED = "081_credit_hold_source"
 _HEAD = "082_purchase_withdrawals"
 _TABLE = "purchase_withdrawals"
 _FAST = {"connect_timeout": 5, "options": "-c lock_timeout=5000 -c statement_timeout=30000"}

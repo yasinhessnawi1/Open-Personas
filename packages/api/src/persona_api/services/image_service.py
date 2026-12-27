@@ -65,6 +65,7 @@ from persona_api.services.artifact_storage import artifact_key
 from persona_api.services.picture_parts import only_the_picture
 
 if TYPE_CHECKING:
+    from persona_api.services.file_registry import FileRegistrar
     from persona_api.storage import FileStorage
 
 # Defence-in-depth: Pillow's own decompression-bomb guard. The pre-decode
@@ -146,6 +147,7 @@ def upload(
     declared_media_type: str,
     conversation_id: str | None = None,
     original_name: str | None = None,
+    registrar: FileRegistrar | None = None,
 ) -> ImageRef:
     """Validate + store an uploaded image; return its :class:`ImageRef`.
 
@@ -239,11 +241,51 @@ def upload(
     ref = hashlib.blake2b(file_bytes, digest_size=16).hexdigest()
     relative = f"{_UPLOAD_DIR_NAME}/{ref}{ext}"
 
-    # R5-D-4: write through the FileStorage backend (LocalFileStorage keeps the
-    # exact resolve_sandbox_path + O_NOFOLLOW byte-identical write; S3 uploads the
-    # object). Content-addressed key stays idempotent-overwrite.
     key = artifact_key(owner_id, persona_id, relative)
-    file_storage.put(key, file_bytes, content_type=declared_media_type)
+
+    # F5 T04 — D-F5-X-artifact-metadata-convention: write a sidecar so the
+    # F5 artifact-list endpoint can filter/sort this upload. Best-effort
+    # (failures log but do not abort the upload) — sidecar absence falls back
+    # to metadata=null on the artifact-list view, not a broken upload.
+    from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
+    from persona_api.services.artifact_storage import put_once, write_sidecar
+
+    metadata = WorkspaceArtifactMetadata(
+        source="upload",
+        type="image",
+        producing_spec="13",
+        conversation_id=conversation_id,
+        created_at=utcnow(),
+        original_name=original_name,
+    )
+
+    def _sidecar() -> None:
+        # R5-D-4: through the same backend as a sibling object. Write-once (Review B
+        # third pass, D-1); a failure never fails the upload (the bytes are the upload).
+        if not write_sidecar(file_storage, key, metadata):
+            _log.info("F5 sidecar already there; kept", workspace_path=relative)
+
+    # R5-D-4: through the storage backend (the no-follow write locally, an object on S3).
+    # The path may be a file's version already, so the bytes are never written over.
+    if registrar is None:
+        put_once(file_storage, key, file_bytes, content_type=declared_media_type)
+        _sidecar()
+    else:
+        # Spec FV0 T9a (D-FV0-02): an uploaded image is a file of kind ``other``, listed
+        # and never edited; version 1 is its content-addressed path, nothing is copied.
+        # The registration stores the bytes, once it cannot be refused, and the sidecar.
+        registrar.register_at(
+            relative,
+            file_bytes,
+            name=original_name or PurePosixPath(relative).name,
+            origin="uploaded",
+            source="user",
+            actor=owner_id,
+            media_type=declared_media_type,
+            conversation_id=registrar.home(conversation_id),
+            kind_other=True,
+            then=_sidecar,
+        )
 
     _log.info(
         "image upload accepted",
@@ -255,34 +297,6 @@ def upload(
         height=height,
         workspace_path=relative,
     )
-
-    # F5 T04 — D-F5-X-artifact-metadata-convention: write a sidecar so the
-    # F5 artifact-list endpoint can filter/sort this upload. Best-effort
-    # (failures log but do not abort the upload) — sidecar absence falls back
-    # to metadata=null on the artifact-list view, not a broken upload.
-    from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
-    from persona_api.services.artifact_storage import write_sidecar
-
-    try:
-        # R5-D-4: sidecar routes through the SAME backend as a sibling object.
-        write_sidecar(
-            file_storage,
-            key,
-            WorkspaceArtifactMetadata(
-                source="upload",
-                type="image",
-                producing_spec="13",
-                conversation_id=conversation_id,
-                created_at=utcnow(),
-                original_name=original_name,
-            ),
-        )
-    except Exception as exc:  # noqa: BLE001 — sidecar failure non-fatal
-        _log.warning(
-            "F5 sidecar write failed (upload still succeeded)",
-            workspace_path=relative,
-            error=str(exc),
-        )
 
     return ImageRef(
         workspace_path=relative,

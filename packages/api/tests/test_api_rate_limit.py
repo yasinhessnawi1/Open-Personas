@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from _rate_limit import FROZEN_AT, frozen
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from persona_api.auth import AuthenticatedUser, get_current_user
@@ -274,3 +275,14 @@ def test_route_refuses_exactly_the_fourth_request_on_a_held_clock() -> None:
     assert refused.headers["X-RateLimit-Remaining"] == "0"
     assert refused.headers["X-RateLimit-Reset"] == str(_T0_RESET)
     assert refused.headers["Retry-After"] == "30"
+
+
+def test_freezing_an_apps_limiter_keeps_its_store_and_limits() -> None:
+    store = InMemoryRateLimitStore()
+    limiter = frozen(RateLimiter(store, default_limit=60, per_endpoint={"messages": 1}))
+    assert limiter.limit_for("messages") == 1
+    limiter.check("u", "messages")
+    with pytest.raises(RateLimitExceededError):
+        limiter.check("u", "messages")
+    window = FROZEN_AT.replace(second=0)
+    assert store.take("u", "messages", window, limit=9, left_ms=0) == 2  # the same store

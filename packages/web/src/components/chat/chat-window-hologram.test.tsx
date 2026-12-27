@@ -25,6 +25,7 @@ vi.mock("@/components/providers/notification-provider", () => ({
 }));
 vi.mock("@/lib/hooks/use-conversation-documents", () => ({
   useConversationDocuments: () => ({
+    documents: [],
     addOptimistic: vi.fn(),
     removeOptimistic: vi.fn(),
     refresh: vi.fn(),

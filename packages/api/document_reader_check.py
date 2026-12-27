@@ -14,13 +14,15 @@ It prints one line per file, and exits 1 when one was not read.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
 from persona.documents.errors import DocumentError
-from persona_api.document_reader import read_document
+from persona_api.document_worker.pool import DocumentParserUnavailableError, ProcessDocumentParser
 
 #: The word each file holds.
 WORD = "lantern"
@@ -104,18 +106,31 @@ def pdf() -> bytes:
     )
 
 
+async def read_all(files: dict[str, bytes]) -> int:
+    """Read each file as an upload is read, print a line for it, and count the failures."""
+    parser = ProcessDocumentParser(workers=1, spare_worker=False)
+    failed = 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="persona-check-") as folder:
+            for name, data in files.items():
+                path = Path(folder, name)
+                path.write_bytes(data)
+                try:
+                    result = await parser.parse(path, owner_id="check", purpose="upload")
+                    read = WORD in result.full_text
+                    print(f"{name}: {'read' if read else 'NOT READ'}")
+                except (DocumentError, DocumentParserUnavailableError) as exc:
+                    read = False
+                    print(f"{name}: NOT READ: {exc}")
+                failed += not read
+    finally:
+        await parser.aclose()
+    return failed
+
+
 def main() -> int:
     """Read one file of each kind and return the exit code."""
-    failed = 0
-    for name, data in {"a.pdf": pdf(), "a.docx": docx(), "a.xlsx": xlsx()}.items():
-        try:
-            read = WORD in read_document(data, extension=Path(name).suffix, filename=name).full_text
-            print(f"{name}: {'read' if read else 'NOT READ'}")
-        except DocumentError as exc:
-            read = False
-            print(f"{name}: NOT READ: {exc}")
-        failed += not read
-    return 1 if failed else 0
+    return 1 if asyncio.run(read_all({"a.pdf": pdf(), "a.docx": docx(), "a.xlsx": xlsx()})) else 0
 
 
 if __name__ == "__main__":

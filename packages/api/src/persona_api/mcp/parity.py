@@ -221,6 +221,12 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("POST", "/v1/personas/{persona_id}/imagegen", _CL5),
     Operation("GET", "/v1/personas/{persona_id}/artifacts", _CL5),
     Operation("DELETE", "/v1/personas/{persona_id}/artifacts/{ref}", _CL5),
+    Operation("GET", "/v1/personas/{persona_id}/files/resolve", _CL5),
+    Operation("GET", "/v1/personas/{persona_id}/files/{file_id}", _CL5),
+    Operation("GET", "/v1/personas/{persona_id}/files/{file_id}/versions", _CL5),
+    Operation("GET", "/v1/personas/{persona_id}/files/{file_id}/versions/{version}/content", _CL5),
+    Operation("POST", "/v1/personas/{persona_id}/files/{file_id}/edits", _CL5),
+    Operation("POST", "/v1/personas/{persona_id}/files/{file_id}/rollback", _CL5),
     Operation("GET", "/v1/mcp-servers", _CL6),
     # To add or change a server is CL6; to give it to a persona is CL3.
     # Its key is typed in our app, never given to a tool.
@@ -320,6 +326,11 @@ BUILTIN_TOOLS: tuple[BuiltinTool, ...] = (
     BuiltinTool("web_fetch", _CL2),
     BuiltinTool("file_read", _CL2),
     BuiltinTool("file_write", _CL2),
+    BuiltinTool("file_inspect", _CL2),
+    BuiltinTool("file_edit", _CL2),
+    BuiltinTool("file_render", _CL2),
+    # A permission to change files the person uploaded, not a tool to call.
+    BuiltinTool("file_edit_uploads", _CL3),
     BuiltinTool("code_execution", _CL2),
     BuiltinTool("calculator", _CL2),
     BuiltinTool("datetime", _CL2),

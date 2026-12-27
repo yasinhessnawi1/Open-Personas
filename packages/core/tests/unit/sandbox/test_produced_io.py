@@ -21,6 +21,7 @@ from persona.sandbox.errors import (
 )
 from persona.sandbox.local_docker import LocalDockerSandbox
 from persona.sandbox.result import ResourceLimits
+from persona.tools import _sandbox
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -140,3 +141,32 @@ def test_the_listing_never_enters_a_junction(layout: tuple[Path, Path, Path]) ->
     host_out, secret_dir, _ = layout
     _winapi.CreateJunction(str(secret_dir), str(host_out / "junc"))
     assert [name for name, _ in list_produced_files(host_out)] == ["chart.png"]
+
+
+@pytest.mark.usefixtures("layout")
+def test_a_folder_named_by_another_spelling_of_its_path_is_read(tmp_path: Path) -> None:
+    """A Windows temp folder can come with a short name (``RUNNER~1``); a link above the
+    folder stands in for it here, as another spelling of the same trusted folder."""
+    alias = tmp_path / "alias"
+    _symlink(tmp_path, alias, directory=True)
+    data = read_produced_file(alias / "out", "chart.png", session_id="s-1", cap_bytes=CAP)
+    assert data == b"\x89PNG"
+
+
+@pytest.mark.usefixtures("layout")
+def test_the_windows_opener_gets_a_path_below_the_folder_it_resolves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same, on every platform: the opener resolves ``root``, so the path must match."""
+    alias = tmp_path / "alias"
+    _symlink(tmp_path, alias, directory=True)
+    asked: list[bool] = []
+
+    def _open(path: Path, flags: int, *, root: Path) -> int:
+        asked.append(path.is_relative_to(root.resolve()))
+        return os.open(path, flags)
+
+    monkeypatch.setattr(_sandbox, "open_nofollow", _open)
+    monkeypatch.setattr(sys, "platform", "win32")
+    read_produced_file(alias / "out", "chart.png", session_id="s-1", cap_bytes=CAP)
+    assert asked == [True]

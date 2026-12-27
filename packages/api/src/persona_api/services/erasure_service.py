@@ -64,7 +64,11 @@ from persona_api.services.erasure_audit import (
 from persona_api.services.erasure_graph import erase_persona_graph
 from persona_api.services.erasure_ledger import ErasureLedger, ErasureState, SubjectKind
 from persona_api.services.erasure_lock import erasure_lock
-from persona_api.services.persona_service import delete_persona_row, remove_persona_folder
+from persona_api.services.persona_service import (
+    delete_index_backlog,
+    delete_persona_row,
+    remove_persona_folder,
+)
 from persona_api.services.shared_persona_service import end_sharing_of
 from persona_api.services.synthesis_marker_cleanup import delete_conversation_markers
 
@@ -395,8 +399,8 @@ def _delete_tool_audit_rows(conn: Connection, persona_id: str) -> int:
     )
 
 
-def _step_files(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
-    """Stored objects, the local folder for writers that bypass storage, and the tool log."""
+def _remove_stored(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
+    """Every object of the persona in storage, and its local folder."""
     owner, pid = erasure.owner_id, erasure.subject_id
     objects = deps.file_storage.delete_prefix(f"{owner}/{pid}") if deps.file_storage else 0
     folder = (
@@ -404,9 +408,14 @@ def _step_files(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
         if deps.workspace_root is not None
         else False
     )
+    return {"objects": objects, "folder": int(folder)}
+
+
+def _step_files(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
+    """Stored objects, the local folder for writers that bypass storage, and the tool log."""
+    owner, pid = erasure.owner_id, erasure.subject_id
     return {
-        "objects": objects,
-        "folder": int(folder),
+        **_remove_stored(deps, erasure),
         "tool_log": _remove_tool_log(deps.audit_root, pid),
         # R9-291 and review L2: the kept logs are ids and labels (ruling 5); the persona's
         # events lose their content keys (what a person asked, the names of their files) as
@@ -513,17 +522,22 @@ def _step_late_writes(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int
 
     The tool audit again, in both backends (R9-383): a tool that was running when the row went
     (an avatar generation) audits its outcome when it ends, possibly after the files step.
+    The files again too: a turn or an upload that was running can still have stored one.
     """
     pid = erasure.subject_id
     with deps.engine.begin() as conn:
         tool_audit_events = _delete_tool_audit_rows(conn, pid)
+        # An upload that was running when the row went can still queue its document (FV0).
+        waiting = delete_index_backlog(conn, owner_id=erasure.owner_id, persona_id=pid)
     return {
         **_step_memory(deps, erasure),
         **_step_graph(deps, erasure),
         **fence_persona(deps.engine, erasure),
         **_sweep_synthesis_markers(deps.engine, erasure),
+        **_remove_stored(deps, erasure),
         "tool_log": _remove_tool_log(deps.audit_root, pid),
         "tool_audit_events": tool_audit_events,
+        "document_index_backlog": waiting,
     }
 
 

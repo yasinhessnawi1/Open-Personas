@@ -133,8 +133,10 @@ class _Wallet:
         moved = self._move("capture_up_to_idempotent", -taken, kw)
         return (taken if moved else 0), self.balance
 
-    def grant_idempotent(self, **kw: Any) -> int:
-        self._move("grant_idempotent", kw["amount"], kw)
+    def refund(self, **kw: Any) -> int:
+        held = -self.rows[kw["hold_key"]]["delta"]  # a hold that was never taken is a bug here
+        assert kw["amount"] <= held
+        self._move("refund", kw["amount"], kw)
         return self.balance
 
     def keyed_entries(self, *, key_prefix: str, **_: Any) -> dict[str, int]:
@@ -512,13 +514,13 @@ def test_two_live_tries_of_one_job_charge_one_picture() -> None:
     assert wallet.charged == _ESTIMATE
 
 
-@pytest.mark.parametrize("broken", ["grant_idempotent", "capture_up_to_idempotent"])
+@pytest.mark.parametrize("broken", ["refund", "capture_up_to_idempotent"])
 @both_paths
 @pytest.mark.asyncio
 async def test_a_ledger_that_fails_at_the_end_does_not_cost_the_picture(
     draw: Any, broken: str, tmp_path: Path
 ) -> None:
-    cost = 0.02 if broken == "grant_idempotent" else 0.20
+    cost = 0.02 if broken == "refund" else 0.20
     wallet = _Wallet(broken=broken)
     assert await draw(wallet, _Provider(cost_usd=cost), tmp_path)
     assert wallet.charged == _ESTIMATE
@@ -568,11 +570,12 @@ def test_the_sweep_gives_back_an_old_open_hold_and_nothing_else() -> None:
     scopes: list[str | None] = []
 
     class _Scoped(_Wallet):
-        def grant_idempotent(self, **kw: Any) -> int:
+        def refund(self, **kw: Any) -> int:
             scopes.append(current_user_id.get())
-            return super().grant_idempotent(**kw)
+            return super().refund(**kw)
 
     wallet, clock = _Scoped(0), [now]
+    wallet.rows = {key: {"delta": delta} for _, key, delta, _, _ in rows}
     sweep = AvatarHoldSweep(
         platform_engine=engine,
         rls_engine=engine,
@@ -580,8 +583,9 @@ def test_the_sweep_gives_back_an_old_open_hold_and_nothing_else() -> None:
         clock=lambda: clock[0],
     )
     assert sweep() == 1
-    (row,) = wallet.rows.values()
-    assert (row["user_id"], row["billing_key"], row["delta"]) == ("u1", "avatar:a:hold:1:close", 6)
+    (key,) = wallet.rows.keys() - {key for _, key, _, _, _ in rows}
+    assert key == "avatar:a:hold:1:close"
+    assert (wallet.rows[key]["user_id"], wallet.rows[key]["delta"]) == ("u1", 6)
     assert scopes == ["u1"], "the credits went back outside the owner's own scope"
 
     clock[0] = now + timedelta(minutes=30)

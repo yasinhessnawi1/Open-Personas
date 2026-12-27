@@ -116,7 +116,12 @@ def test_unlimited_credits_policy_is_a_noop() -> None:
     assert policy.get_balance(rls_engine=eng, user_id="x") > 0  # type: ignore[arg-type]
     # deduct/refund never raise and never touch the DB
     assert policy.deduct(rls_engine=eng, user_id="x", amount=1000, reason="t") > 0  # type: ignore[arg-type]
-    assert policy.refund(rls_engine=eng, user_id="x", amount=1000, reason="t") > 0  # type: ignore[arg-type]
+    assert (
+        policy.refund(
+            rls_engine=eng, user_id="x", amount=1000, reason="t", hold_key="h", billing_key="b"
+        )
+        > 0
+    )  # type: ignore[arg-type]
     assert policy.list_usage(rls_engine=eng, user_id="x", limit=10, offset=0) == []  # type: ignore[arg-type]
     assert policy.list_turn_usage(rls_engine=eng, limit=10, offset=0) == []  # type: ignore[arg-type]
     # Nothing is metered, so nothing was spent and there is no amount to compare it with.

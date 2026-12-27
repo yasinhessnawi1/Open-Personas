@@ -35,6 +35,7 @@ _P = "/v1/personas/{persona_id}"
 _A = "/v1/autonomy/personas/{persona_id}"
 _YAML = "schema_version: '1.0'\nidentity: {name: Mine, role: r, background: b}\n"
 _FILE = {"file": ("a.png", b"\x89PNG\r\n\x1a\n", "image/png")}
+_FILE_ID = "0b8f0c3e-5a60-4c1e-9d0e-7a1f2b3c4d5e"
 _NOBODY = "persona_" + "9" * 32
 _SIGNED_IN = {"Authorization": f"Bearer {MEMBER}"}
 
@@ -51,6 +52,18 @@ _REFUSED: dict[tuple[str, str], dict[str, Any]] = {
     ("POST", f"{_P}/hologram"): {},
     ("GET", f"{_P}/artifacts"): {},
     ("DELETE", f"{_P}/artifacts/uploads/a.png"): {},
+    ("GET", f"{_P}/files/resolve"): {"params": {"ref": "uploads/a.png"}},
+    ("GET", f"{_P}/files/{_FILE_ID}"): {},
+    ("GET", f"{_P}/files/{_FILE_ID}/versions"): {},
+    ("GET", f"{_P}/files/{_FILE_ID}/versions/1/content"): {},
+    ("POST", f"{_P}/files/{_FILE_ID}/edits"): {
+        "json": {
+            "kind": "txt",
+            "base_version": 1,
+            "operations": [{"op": "append_text", "text": "x"}],
+        }
+    },
+    ("POST", f"{_P}/files/{_FILE_ID}/rollback"): {"json": {"base_version": 2, "to_version": 1}},
     ("POST", f"{_P}/uploads"): {"files": _FILE},
     ("GET", f"{_P}/uploads/a.png"): {},
     ("POST", f"{_P}/imagegen"): {"json": {"prompt": "a map"}},
@@ -138,6 +151,8 @@ def _template(path: str) -> str:
     return (
         path.replace("some_skill", "{skill_name}")
         .replace("some_server", "{server_id}")
+        .replace(_FILE_ID, "{file_id}")
+        .replace("versions/1/", "versions/{version}/")
         .replace("uploads/a.png", "{ref:path}" if "artifacts" in path else "uploads/{ref:path}")
     )
 

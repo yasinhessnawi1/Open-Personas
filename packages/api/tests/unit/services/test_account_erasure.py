@@ -17,9 +17,12 @@ from persona_api.db.models import erasures
 from persona_api.errors import ErasureRecordError
 from persona_api.services import account_erasure as ae
 from persona_api.services.erasure_ledger import ErasureLedger, ErasureState, SubjectKind
+from persona_api.storage import LocalFileStorage
 from sqlalchemy import create_engine
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from persona_api.services.erasure_ledger import Erasure
     from sqlalchemy import Engine
 
@@ -39,6 +42,7 @@ def _deps(engine: Engine, *, stripe: Any = None, clerk: Any = None) -> ae.Accoun
 
     persona = _Persona()
     persona.engine = engine  # type: ignore[attr-defined]
+    persona.file_storage = persona.workspace_root = None  # type: ignore[attr-defined]
     return ae.AccountEraseDeps(
         persona=persona,  # type: ignore[arg-type]
         stripe=stripe,
@@ -83,14 +87,32 @@ def test_nothing_that_needs_the_users_row_runs_after_it() -> None:
 
 def test_the_late_writes_fence_rekey_and_delete_again(monkeypatch: pytest.MonkeyPatch) -> None:
     ran: list[str] = []
-    for name in ("_step_fence", "_step_audit", "_step_row", "_step_stripe"):
+    for name in ("_step_fence", "_step_audit", "_step_row", "_remove_stored", "_step_stripe"):
         monkeypatch.setattr(ae, name, lambda *_a, n=name: ran.append(n) or {n.strip("_"): 0})
 
     ae._step_late_writes(None, None)  # type: ignore[arg-type]  # noqa: SLF001
 
-    assert ran == ["_step_fence", "_step_audit", "_step_row", "_step_stripe"], (
-        "the stripe step again, after the row is gone (review M4)"
+    assert ran == ["_step_fence", "_step_audit", "_step_row", "_remove_stored", "_step_stripe"], (
+        "the files and the stripe step again, after the row is gone (review M4)"
     )
+
+
+@pytest.mark.parametrize("bypasses_storage", [False, True])
+def test_the_late_writes_empty_the_owners_folder_and_no_other(
+    engine: Engine, tmp_path: Path, bypasses_storage: bool
+) -> None:
+    deps = _deps(engine)
+    storage = LocalFileStorage(tmp_path)
+    deps.persona.file_storage = None if bypasses_storage else storage  # type: ignore[misc]
+    deps.persona.workspace_root = tmp_path if bypasses_storage else None  # type: ignore[misc]
+    storage.put(f"{_OWNER}/persona_1/files/x/late.txt", b"late")
+    storage.put("user_other/persona_2/files/x/kept.txt", b"kept")
+
+    counts = ae._remove_stored(deps, _claim(engine))  # noqa: SLF001
+
+    assert counts == {"objects": 1}
+    assert not (tmp_path / _OWNER).exists()
+    assert storage.get("user_other/persona_2/files/x/kept.txt") == b"kept"
 
 
 # ---- the runner ------------------------------------------------------------------------
