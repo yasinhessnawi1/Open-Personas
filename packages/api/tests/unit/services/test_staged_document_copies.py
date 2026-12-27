@@ -13,6 +13,7 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from _document_upload import upload
 from persona.stores.document_store import DocumentStore
 from persona.tools.builtin.file_read import make_file_read_tool
 from persona_api.services import document_service
@@ -20,6 +21,7 @@ from persona_api.services.chat_service import (
     _resolve_turn_documents,
     _stage_documents_for_file_read,
 )
+from persona_api.services.document_parsing import ThreadDocumentParser
 from persona_api.storage import LocalFileStorage
 
 if TYPE_CHECKING:
@@ -54,7 +56,7 @@ def _scope(root: Path, conversation_id: str) -> dict[str, Any]:
 
 def _attach_and_take_a_turn(root: Path, conversation_id: str, filename: str, body: bytes) -> str:
     """Upload a document and stage it as a turn does. Returns its doc_ref."""
-    ref = document_service.upload(
+    ref = upload(
         **_scope(root, conversation_id), file_bytes=body, filename=filename, document_store=_STORE
     )
     _stage_documents_for_file_read(
@@ -68,9 +70,13 @@ def _attach_and_take_a_turn(root: Path, conversation_id: str, filename: str, bod
 
 async def _persona_reads(root: Path, conversation_id: str, filename: str) -> str | None:
     """What ``file_read`` returns at the folder the prompt names, or None on an error."""
-    folder = document_service.build_document_context(
-        **_scope(root, conversation_id), user_message="hi", document_store=None
-    ).files_folder
+    context = await document_service.build_document_context(
+        **_scope(root, conversation_id),
+        user_message="hi",
+        document_store=None,
+        parser=ThreadDocumentParser(),
+    )
+    folder = context.files_folder
     tool = make_file_read_tool(sandbox_root=root / _OWNER / _PERSONA)
     result = await tool.execute(path=f"{folder}/{filename}")
     return None if result.is_error else str(result.content)
@@ -169,7 +175,7 @@ def test_a_document_with_a_name_that_is_refused_can_still_be_removed(
 
 
 def test_removing_a_document_that_was_never_staged_is_fine(tmp_path: Path) -> None:
-    ref = document_service.upload(
+    ref = upload(
         **_scope(tmp_path, "conv_a"),
         file_bytes=b"x",
         filename="a.md",

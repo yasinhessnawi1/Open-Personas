@@ -60,6 +60,9 @@ def test_migration_upgrade_creates_everything(database_url: str) -> None:
         # Spec 30 (migration 009): bring-your-own MCP.
         "user_mcp_servers",
         "persona_mcp_assignments",
+        # Spec FV0 (migration 080): a persona's files and their versions.
+        "files",
+        "file_versions",
         "alembic_version",
     }.issubset(tables)
 
@@ -106,6 +109,9 @@ def test_migration_upgrade_creates_everything(database_url: str) -> None:
     # Tables scoped through an FK chain instead of a user column of their own — they carry no
     # owner_id, so the discovery above cannot see them, and they must still be covered.
     tenant_scoped |= {"messages", "turn_logs", "memory_chunks"}
+    # Named, not only discovered (D-FV0-30): the discovery would also find them by owner_id,
+    # but a rename of that column must not quietly drop them from the invariant.
+    tenant_scoped |= {"files", "file_versions"}
     must_have_rls = tenant_scoped - set(RLS_EXEMPT_TABLES)
 
     assert must_have_rls, "discovery found no tenant-scoped tables — the query is wrong"

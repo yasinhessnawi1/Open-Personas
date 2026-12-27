@@ -83,9 +83,10 @@ class TestLazyImportDiscipline:
         # is about the import GRAPH, not the test environment).
         # We test the static property: the parsers package's __init__ has
         # no top-level pypdf/openpyxl/docx import.
+        # No reload: this test reads the source text, and reloading the package left a
+        # second ParseResult class behind that later typed consumers rejected.
         import persona.documents.parsers  # noqa: PLC0415
 
-        importlib.reload(persona.documents.parsers)
         source = Path(persona.documents.parsers.__file__).read_text()
         # The __init__ never imports pypdf/openpyxl/docx at module level: this
         # guards the import graph.

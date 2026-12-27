@@ -22,7 +22,9 @@ import {
   CONVERSATION_FILES_CHANGED_EVENT,
   useConversationArtifacts,
 } from "@/lib/hooks/use-conversation-artifacts";
+import { useFollowedFile } from "@/lib/hooks/use-followed-file";
 import { cn } from "@/lib/utils";
+import { workspaceFetchCache } from "@/lib/workspace-ref";
 import { CHAT_STREAMING_EVENT } from "./chat-presence-orb";
 import { ArtifactView } from "./renderers";
 import {
@@ -137,7 +139,12 @@ export function ConversationFiles({
   const [openState, setOpenState] = useState(false);
   const open = openProp ?? openState;
   const setOpen = onOpenChange ?? setOpenState;
-  const [selectedRef, setSelectedRef] = useState<string | null>(null);
+  const { selected, select, revision } = useFollowedFile({
+    personaId,
+    conversationId,
+    items,
+    open,
+  });
   const [mode, setMode] = useState<Mode>("rendered");
 
   // Keep the registry in sync (the list / badge must not go stale):
@@ -187,14 +194,6 @@ export function ConversationFiles({
   const labels = useMemo(() => labelMap(items), [items]);
   const labelOf = (item: ArtifactItem) => labels.get(item.ref) ?? nameOf(item);
 
-  // Default the preview to the first file once the list lands / the panel opens.
-  useEffect(() => {
-    if (open && selectedRef === null && items.length > 0) {
-      setSelectedRef(items[0].ref);
-    }
-  }, [open, selectedRef, items]);
-
-  const selected = items.find((i) => i.ref === selectedRef) ?? null;
   const selectedKind = selected
     ? rendererKindFor(selected.media_type, nameOf(selected))
     : "plaintext";
@@ -208,7 +207,10 @@ export function ConversationFiles({
       );
       const res = await fetch(
         `${API}/v1/personas/${encodeURIComponent(personaId)}/uploads/${item.ref}`,
-        { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+        {
+          cache: workspaceFetchCache(item.ref),
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        },
       );
       if (!res.ok) throw new Error(`download ${res.status}`);
       const blob = await res.blob();
@@ -287,15 +289,15 @@ export function ConversationFiles({
                   <FileGroup
                     label={t("uploaded")}
                     items={uploads}
-                    selectedRef={selectedRef}
-                    onSelect={setSelectedRef}
+                    selectedRef={selected?.ref ?? null}
+                    onSelect={select}
                     labelOf={labelOf}
                   />
                   <FileGroup
                     label={t("generated", { name: personaName })}
                     items={generated}
-                    selectedRef={selectedRef}
-                    onSelect={setSelectedRef}
+                    selectedRef={selected?.ref ?? null}
+                    onSelect={select}
                     labelOf={labelOf}
                   />
                 </>
@@ -342,7 +344,7 @@ export function ConversationFiles({
                   </div>
                   <div className="min-h-0 flex-1 overflow-auto">
                     <ArtifactView
-                      key={`${selected.ref}:${mode}`}
+                      key={`${selected.ref}:${mode}:${revision}`}
                       kind={selectedKind}
                       mode={mode}
                       personaId={personaId}
@@ -376,7 +378,7 @@ function FileGroup({
   label: string;
   items: ArtifactItem[];
   selectedRef: string | null;
-  onSelect: (ref: string) => void;
+  onSelect: (item: ArtifactItem) => void;
   labelOf: (item: ArtifactItem) => string;
 }) {
   if (items.length === 0) return null;
@@ -396,7 +398,7 @@ function FileGroup({
             <li key={item.ref}>
               <button
                 type="button"
-                onClick={() => onSelect(item.ref)}
+                onClick={() => onSelect(item)}
                 className={cn(
                   "flex w-full items-center gap-2 px-4 py-1.5 text-left",
                   "hover:bg-muted/60",

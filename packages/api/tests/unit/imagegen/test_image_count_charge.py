@@ -87,13 +87,13 @@ class _FullDisk(LocalFileStorage):
         self._lost = lost
         self._images = 0
 
-    def put(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+    def put_atomic(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
         if content_type == "image/png":  # not the sidecar written next to it
             turn, self._images = self._images, self._images + 1
             if turn in self._lost:
                 msg = "no space left on device"
                 raise OSError(msg)
-        return super().put(key, data, content_type=content_type)
+        return super().put_atomic(key, data, content_type=content_type)
 
 
 class _Ledger:

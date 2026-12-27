@@ -170,6 +170,65 @@ describe("useComposerAttachments", () => {
     expect(att.detail).toContain("bad.png can't be read as a picture.");
   });
 
+  it("an image too large says so on its chip", async () => {
+    restore = installFakeXhr((xhr) => {
+      xhr.send = vi.fn(() => {
+        xhr.status = 413;
+        xhr.responseText = JSON.stringify({
+          detail: {
+            error: "upload_too_large",
+            detail: "for the log",
+            context: { reason: "oversize" },
+          },
+        });
+        queueMicrotask(() => xhr.onload?.());
+      });
+    });
+
+    const { result } = renderHook(
+      () => useComposerAttachments(defaultOptions()),
+      { wrapper },
+    );
+    act(() => {
+      result.current.attachImage(file("big.png", "image/png"));
+    });
+    await waitFor(() =>
+      expect(result.current.attachedImages[0].state).toBe("error"),
+    );
+    const att = result.current.attachedImages[0];
+    if (att.state !== "error") throw new Error("expected error state");
+    expect(att.detail).toContain("big.png is over the 20.0 MB upload limit");
+  });
+
+  it("a document too large says so in its toast", async () => {
+    restore = installFakeXhr((xhr) => {
+      xhr.send = () => {
+        xhr.status = 413;
+        xhr.responseText = JSON.stringify({
+          detail: {
+            error: "upload_too_large",
+            detail: "for the log",
+            context: { reason: "oversize" },
+          },
+        });
+        queueMicrotask(() => xhr.onload?.());
+      };
+    });
+
+    const { result } = renderHook(
+      () => useComposerAttachments(defaultOptions()),
+      { wrapper },
+    );
+    await act(async () => {
+      await result.current.uploadDocumentFile(
+        file("big.pdf", "application/pdf"),
+      );
+    });
+    expect(onDocumentError).toHaveBeenCalledWith(
+      expect.stringContaining("big.pdf is over the 20.0 MB upload limit"),
+    );
+  });
+
   it("removeImage drops the attachment from state", async () => {
     restore = installFakeXhr((xhr) => {
       xhr.send = () => {
@@ -344,6 +403,44 @@ describe("useComposerAttachments", () => {
     ];
     expect(title).toBe(sentence);
     expect(errorOpts?.id).toBe("toast-id-1");
+  });
+
+  it("uploadDocumentFile says what the real 503 body means, never [object Object] (D-FV0-09)", async () => {
+    // The exact body FastAPI sends for the upload route's HTTPException: the
+    // structured error sits one level down, under `detail`.
+    restore = installFakeXhr((xhr) => {
+      xhr.send = () => {
+        xhr.status = 503;
+        xhr.responseText = JSON.stringify({
+          detail: {
+            error: "missing_dependency",
+            detail: "pypdf is not installed",
+            context: {
+              format: "pdf",
+              install_hint: "pip install persona-core[documents]",
+            },
+          },
+        });
+        queueMicrotask(() => xhr.onload?.());
+      };
+    });
+
+    const { result } = renderHook(
+      () => useComposerAttachments(defaultOptions()),
+      { wrapper },
+    );
+    await act(async () => {
+      await result.current.uploadDocumentFile(file("r.pdf", "application/pdf"));
+    });
+
+    expect(onDocumentError).toHaveBeenCalledTimes(1);
+    expect(onDocumentError.mock.calls[0][0]).toContain(
+      "This server can't read r.pdf",
+    );
+    expect(toastFns.error).toHaveBeenCalledTimes(1);
+    const [title] = toastFns.error.mock.calls[0] as [string, unknown];
+    expect(title).toContain("This server can't read r.pdf");
+    expect(title).not.toContain("[object Object]");
   });
 
   it("retryImage re-runs the upload with the original file", async () => {

@@ -52,6 +52,7 @@ from persona_api.services import (
     forget_conversation_graph,
     memory_service,
     notifications_service,
+    turn_documents,
     worker_gate,
 )
 from persona_api.services.approval_reply import answer_approval
@@ -63,6 +64,8 @@ if TYPE_CHECKING:
 
     from persona_api.background.chat_turn_worker import ChatTurnHandle
     from persona_api.services.approval_reply import AnsweredApproval
+
+_log = get_logger("api.conversations")
 
 _log = get_logger("api.conversations")
 
@@ -269,7 +272,14 @@ async def delete_conversation(
     # persona_app only through their conversation, so after the row delete this removed
     # nothing; and a store failure there answered 500 for a conversation already gone. Now a
     # failure leaves the conversation in place and the delete can be retried.
+    # The documents waiting for the index leave its backlog too.
     file_storage = getattr(request.app.state, "file_storage", None)
+    # Spec FV0 T9b (the owner's option A): every document's file in the conversation,
+    # uploaded or made for it, goes BEFORE the row, with the bytes no other file
+    # references, so no document file is left without its conversation. A produced
+    # file without a doc ref keeps D-FV0-04: the row delete only clears its home. Also
+    # before the documents' objects (Spec FV0 T11): an edit landing meanwhile then finds
+    # its file gone after writing and removes what it wrote (the resurrection guard).
     build_document_store = getattr(request.app.state, "build_document_store", None)
     remove_documents = None
     if file_storage is not None and build_document_store is not None:
@@ -281,8 +291,18 @@ async def delete_conversation(
             conversation_id=conversation_id,
             document_store=build_document_store(),
             workspace_root=getattr(request.app.state, "workspace_root", None),
+            rls_engine=getattr(request.app.state, "rls_engine", None),
         )
-        remove_documents()
+        # In a thread, so other requests go on: it deletes files and stored text.
+        await asyncio.to_thread(remove_documents)
+    index_scheduler = getattr(request.app.state, "document_index_scheduler", None)
+    if index_scheduler is not None:
+        try:
+            await index_scheduler.forget_conversation(
+                owner_id=user.id, conversation_id=conversation_id
+            )
+        except Exception:  # noqa: BLE001 - a waiting document of a deleted conversation is skipped
+            _log.warning("could not drop the index backlog of {}", conversation_id)
 
     # R9-311: how the episodic forget is kept from being stranded by a failure. Durable when a
     # worker here runs the forget job; otherwise the forget runs before the row delete.
@@ -553,30 +573,12 @@ async def _send(
     # persona_id from the conversation (the workspace path is
     # persona-scoped); falls back to an empty context when nothing's
     # attached — text-only behaviour is byte-for-byte unchanged.
-    document_store_builder = getattr(request.app.state, "build_document_store", None)
-    document_context = None
-    try:
-        conversation_row = chat_service.get_conversation(
-            rls_engine=request.app.state.rls_engine,
-            conversation_id=conversation_id,
-        )
-        persona_id_for_docs = str(conversation_row["persona_id"])
-        # In a thread, so other requests go on: it embeds the message for the documents that
-        # are searched, and parses one that was stored before its text was.
-        document_context = await asyncio.to_thread(
-            document_service.build_document_context,
-            file_storage=request.app.state.file_storage,
-            owner_id=user.id,
-            persona_id=persona_id_for_docs,
-            conversation_id=conversation_id,
-            user_message=body.content,
-            document_store=(document_store_builder() if document_store_builder else None),
-        )
-    except Exception:  # noqa: BLE001 — document path is best-effort
-        # If document-context construction fails, log + continue with
-        # text-only behaviour. The persona just doesn't see the docs
-        # this turn; the chat flow stays usable rather than hard-erroring.
-        document_context = None
+    document_context = await turn_documents.turn_document_context(
+        request.app.state,
+        owner_id=user.id,
+        conversation_id=conversation_id,
+        user_message=body.content,
+    )
 
     # Spec P1 (D-P1-detached-execution): start the turn as a DETACHED background
     # task + stream its live tail. ``start_chat_turn`` persists the user message +

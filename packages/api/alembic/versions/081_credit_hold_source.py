@@ -15,7 +15,7 @@ Idempotent: on a fresh database ``001_initial`` already built both from the cano
 Downgrade drops both; holds that are open then go back to the monthly amount.
 
 Revision ID: 081_credit_hold_source
-Revises: 077_connector_received_emails
+Revises: 080_file_versions
 Create Date: 2026-12-27
 """
 
@@ -24,7 +24,7 @@ from __future__ import annotations
 from alembic import op
 
 revision = "081_credit_hold_source"
-down_revision = "077_connector_received_emails"
+down_revision = "080_file_versions"
 branch_labels = None
 depends_on = None
 

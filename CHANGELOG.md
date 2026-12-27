@@ -45,6 +45,36 @@ Per-spec entries are added by the close-out phase of each spec.
   The large avatar shows it down to the elbows; small ones keep the face. The body is one more
   download of about 0.5 MB for everyone on the page together. If it does not load, only the head is
   shown, and reduced motion gives a still figure.
+- **Your personas can change a file instead of writing a new one.** A spreadsheet,
+  a Word document, a slide deck, a pdf form, a csv, a json file, markdown or plain
+  text, whether the persona made it or you uploaded it, can now be read and edited
+  in place: a cell set, a paragraph reworded, a field filled, lines replaced. What
+  the edit does not touch is kept as it was, and a file that cannot be changed
+  safely (tracked changes, macros, a signature, a protected sheet) is refused with
+  the reason instead of being damaged. Every change is kept as a new version, with
+  who made it and what it did, and nothing is overwritten. The app shows the latest
+  version. Seeing the earlier ones and bringing one back is possible through the api
+  for now, not yet in the app.
+- **A file you uploaded is yours until you say otherwise.** A persona edits it
+  only once you grant it `file_edit_uploads` in its tools. Without that it says so
+  plainly and changes nothing. Only you give that permission: a persona drafted,
+  refined or recommended for by the app never comes with it.
+- **A persona reads a long file in parts.** Looking into a big spreadsheet or document
+  before a change takes a small part of it first, so one changed cell does not cost a
+  whole workbook of reading.
+- **Two edits of the same file never silently overwrite each other.** An edit names
+  the version it was made from. If the file has changed since, the edit is refused
+  with the current version, so the persona reads it again and redoes its change.
+- **The Files panel refreshes the moment a file changes,** whoever changed it, on
+  every tab you have open.
+- **Office files are checked before they are served.** A spreadsheet, Word
+  document or slide deck, and every saved version of one, is sent only after a
+  check of its package structure; a malformed one answers `unsafe_document` and no
+  bytes are sent (R9-149).
+- **New in the api: the files routes** (`/v1/personas/{id}/files/...`): resolve a
+  workspace ref, a file and its versions, a version's content, an edit (the kind's
+  operations, at most 8 MiB) and a rollback. The artifact delete takes an optional
+  `conversation_id`. No new setting.
 - **A persona has a 3D hologram, made from who it is.** A new persona gets its own figure, designed
   from its identity: a lighthouse for a lighthouse keeper, an owl for a night tutor. Make another at
   any time, or pick a person, a robot, an oak or a star. It is drawn live on your device in the
@@ -507,6 +537,52 @@ Per-spec entries are added by the close-out phase of each spec.
   once more before a later yes counts. A plain "no" or "stop" still means just that. The
   note is also there in the last answer of a turn that used up its tool calls or corrected a refused
   tool, which had lost the person's name too, and in every step and closing summary of a longer run.
+- **A document can no longer slow down or crash the app.** Every uploaded file is read
+  in a separate process with its own limits: 1 GiB of memory, 60 seconds of CPU, and
+  it is stopped after 90 seconds. A file that hits a limit is refused with a clear
+  message and your next upload is read as usual. A document can have about 150,000
+  words, at most two million characters.
+- **Long documents are indexed in the background.** Uploading a long document used to
+  hold the request while the whole document was made searchable, which could take
+  minutes and most of the server. The upload now returns at once, the document shows
+  "Indexing…" until it is searchable, and the indexing runs slowly at low priority,
+  using at most a quarter of one processor core on average, so chat stays responsive.
+  People take turns, and whoever has had the least indexed in the last hour goes next,
+  so one person's many documents, or many accounts, do not hold up a newcomer. If the
+  indexing gets stuck, it pauses instead of marking documents failed, and the health
+  check (`/healthz`) reports it. Up
+  to 1,000 passages of one document are made searchable ("Partly indexed" past that),
+  up to 2,000 passages per person per hour, and up to 20 documents per person can wait
+  to be indexed at once. Still to be verified on the hosted servers: whether the
+  quarter-core cap is low enough for their shared processors.
+- **Your persona now says when it cannot use all of a document:** still being
+  indexed, only partly indexed, could not be indexed, only partly read, or a scan that
+  an earlier version stored, whose pages it cannot see.
+- **One person's uploads cannot hold up everyone else's.** People take turns when
+  documents queue to be read. Each person has one upload being read at a time and two
+  arriving at once. The next ones wait for their turn, up to a minute, before you are
+  asked to try again shortly. Each person has 3 minutes of reading time in any 10
+  minutes. After a file that hit a limit, that person goes behind everyone else for ten
+  minutes, and a second such file in that time means a wait of a minute. An upload past
+  the request rate limit is refused before the file is received.
+- **A slow connection can upload a large file.** An upload may take up to ten minutes to
+  arrive. It is stopped only when nothing of it arrives for 30 seconds.
+- **A file too large gets one clear answer.** An image, a document or a file attached to
+  a task that is over the 20 MB limit is refused with "The file is too large: the upload
+  limit is 20 MB." For API clients this is now always 413 `upload_too_large` (an image
+  or task attachment over the limit was 422, a document 413 `document_too_large`).
+- **Text that contains a model's special token markers, or a very long run of spaces,
+  no longer fails the upload.**
+- **A document whose name contains a dot, or `.page-`, is no longer mixed up with
+  another document** or reported as unreadable on every turn.
+- **Hostile Office files are refused before anything unpacks them.** A Word or Excel
+  file is a zip archive, and a small one can claim to hold gigabytes. Every docx and
+  xlsx is now checked first: too many parts, parts that unpack to more than they
+  declare, or more than 256 MiB in total, and the file is refused without being
+  opened. Document uploads are also capped at 20 MiB, the same limit images already
+  had, and the server never reads more of a request than that.
+- **A spreadsheet with a malformed sheet is reported as unreadable** instead of
+  failing the upload with a server error.
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
 - **The web app's packages are up to date with their published security fixes.** Next.js moves to

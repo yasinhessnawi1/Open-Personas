@@ -53,7 +53,7 @@ dev = [
     # Spec 14 parser libraries, as in persona-core's `documents` extra: the
     # tests use them directly to build and inspect files.
     "pypdf>=7.4,<8",
-    "python-docx>=1.1,<2",
+    "python-docx>=1.2,<2",
     "openpyxl>=3.1,<4",
     # Spec 16 T11-T14 — host-side parsers for the §3.7 inspection asserts.
     # python-pptx mirrors the sandbox image manifest pin so the test side and
@@ -195,6 +195,12 @@ ignore_missing_imports = true
 # pgvector / jose / e2b approach rather than chase a partial stub.
 [[tool.mypy.overrides]]
 module = ["openpyxl.*"]
+ignore_missing_imports = true
+
+# lxml (pulled in by python-docx, persona-core [documents] extra) ships no type stubs;
+# the docx engine parses with it inside the document worker only (FV0 T5).
+[[tool.mypy.overrides]]
+module = ["lxml", "lxml.*"]
 ignore_missing_imports = true
 
 # boto3 / botocore (Spec R5 R5-D-4) — the OPTIONAL S3 storage backend. The

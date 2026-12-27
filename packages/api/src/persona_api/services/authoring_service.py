@@ -23,7 +23,7 @@ import yaml
 from persona.billing import CostBasis  # noqa: TC001 — Pydantic needs the field type at runtime
 from persona.schema.conversation import ConversationMessage
 from persona.schema.persona import Persona
-from persona.tools import TOOL_CATALOG, known_tool_names
+from persona.tools import TOOL_CATALOG
 from persona.tools.mcp.catalog import (
     BUILTIN_MCP_CATALOG,
     known_mcp_server_names,
@@ -47,6 +47,7 @@ from persona_api.services.authoring_prompt import (
     build_authoring_prompt,
     build_refinement_prompt,
 )
+from persona_api.services.catalog_service import authoring_tool_names, authoring_tools
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -190,6 +191,49 @@ _MAX_RECOMMENDATIONS = 10
 _CONFIDENCE_FLOOR = 0.5
 
 
+#: The catalog's permissions: in a persona's tools, but only by the person's own choice.
+_PERMISSIONS: frozenset[str] = frozenset(e.name for e in TOOL_CATALOG if e.capability)
+
+
+def _declared_tools(yaml_text: str) -> list[str] | None:
+    """The ``tools`` a persona YAML declares; ``None`` when it has no readable list."""
+    try:
+        raw = yaml.safe_load(yaml_text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    tools = raw.get("tools") or []  # ``tools:`` with nothing under it reads as null
+    return [str(tool) for tool in tools] if isinstance(tools, list) else None
+
+
+def _given_permissions(current_yaml: str) -> frozenset[str]:
+    """The permissions the person's own draft already holds."""
+    return _PERMISSIONS & frozenset(_declared_tools(current_yaml) or ())
+
+
+def _with_given_permissions(yaml_text: str, given: frozenset[str]) -> str:
+    """``yaml_text`` with exactly the permissions the person gave: a model adds none and
+    takes none away. It is never offered them, so an answer that keeps to the names it was
+    offered leaves out one the person had switched on.
+
+    A draft that already has them keeps its text as written. Text with no readable ``tools``
+    list goes to the form with its errors, so there a name that was not given is taken out.
+    """
+    withheld = _PERMISSIONS - given
+    tools = _declared_tools(yaml_text)
+    if tools is None:
+        for name in withheld:
+            yaml_text = yaml_text.replace(name, "")
+        return yaml_text
+    if withheld.isdisjoint(tools) and given.issubset(tools):
+        return yaml_text
+    raw = yaml.safe_load(yaml_text)
+    kept = [tool for tool in raw.get("tools") or [] if str(tool) not in withheld]
+    kept += sorted(given.difference(tools))
+    return yaml.safe_dump({**raw, "tools": kept}, sort_keys=False, allow_unicode=True)
+
+
 def _validate_yaml(yaml_text: str) -> list[str]:
     """Validate a draft YAML against the v1.0 schema; return error strings ([] = valid).
 
@@ -228,7 +272,9 @@ def _retry_feedback(errors: list[str]) -> str:
     )
 
 
-def _finalize_text(text: str) -> tuple[AuthoringDraft, list[str]]:
+def _finalize_text(
+    text: str, given: frozenset[str] = frozenset()
+) -> tuple[AuthoringDraft, list[str]]:
     """Turn one generation's raw text into ``(draft, errors)``; ``errors == []`` means valid.
 
     THE single place model text becomes a draft — shared by the blocking
@@ -238,8 +284,10 @@ def _finalize_text(text: str) -> tuple[AuthoringDraft, list[str]]:
     populated iff validation failed, so an exhausted retry hands back the
     best-effort YAML for the structured form to fix (§3.3) — and the caller
     always has the validated-or-errored draft to deliver (D-P0-errors-on-terminal).
+    ``given`` holds the permissions the person's own draft had: they stay, and no other.
     """
     yaml_text, questions = split_response(text)
+    yaml_text = _with_given_permissions(yaml_text, given)
     errors = _validate_yaml(yaml_text)
     draft = AuthoringDraft(
         yaml=yaml_text,
@@ -266,6 +314,7 @@ async def _generate(
     backend: ChatBackend,
     messages: list[ConversationMessage],
     sampling: AuthoringSampling,
+    given: frozenset[str] = frozenset(),
 ) -> AuthoringDraft:
     """Run the chat → parse → validate → retry-once loop; return a draft envelope.
 
@@ -283,7 +332,7 @@ async def _generate(
         top_p=sampling.top_p,
         top_k=sampling.top_k,
     )
-    draft, errors = _finalize_text(response.content)
+    draft, errors = _finalize_text(response.content, given)
     if not errors:
         return draft
     # The repair pass is GREEDY (D-10-3): high temp to invent, low temp to fix.
@@ -295,7 +344,7 @@ async def _generate(
     )
     # Retry exhausted (still invalid) → _finalize_text attaches the errors so the
     # structured form can fix them. Never raise — a draft is for review.
-    draft2, _ = _finalize_text(retry.content)
+    draft2, _ = _finalize_text(retry.content, given)
     return draft2
 
 
@@ -304,6 +353,7 @@ async def _generate_stream(
     messages: list[ConversationMessage],
     sampling: AuthoringSampling,
     *,
+    given: frozenset[str] = frozenset(),
     cost_source: CostSource | None = None,
 ) -> AsyncIterator[AuthoringStreamEvent]:
     """Stream the same generate-loop as :func:`_generate`, yielding semantic events.
@@ -353,7 +403,7 @@ async def _generate_stream(
     total_cents += cents
     total_prompt += prompt_tok
     total_completion += completion_tok
-    draft, errors = _finalize_text("".join(buffer))
+    draft, errors = _finalize_text("".join(buffer), given)
     if not errors:
         yield _cost_event(total_cents, basis, total_prompt, total_completion)
         yield ("draft", draft)
@@ -385,7 +435,7 @@ async def _generate_stream(
     # The two attempts can be served by different models (R9-296), so the turn takes
     # the least certain priced basis of the two (D3), as a chat turn does.
     basis = least_certain_basis((basis, r_basis))
-    draft2, _ = _finalize_text("".join(repair))
+    draft2, _ = _finalize_text("".join(repair), given)
     yield _cost_event(total_cents, basis, total_prompt, total_completion)
     yield ("draft", draft2)
 
@@ -467,7 +517,9 @@ async def refine_authoring_draft(
     messages = build_refinement_prompt(
         current_yaml, question, answer, available_tools, available_skills
     )
-    return await _generate(backend, messages, sampling or AuthoringSampling())
+    return await _generate(
+        backend, messages, sampling or AuthoringSampling(), _given_permissions(current_yaml)
+    )
 
 
 # -- streamed variants (spec P0) --------------------------------------------
@@ -540,7 +592,11 @@ def stream_refine_authoring_draft(
         current_yaml, question, answer, available_tools, available_skills
     )
     return _generate_stream(
-        backend, messages, sampling or AuthoringSampling(), cost_source=cost_source
+        backend,
+        messages,
+        sampling or AuthoringSampling(),
+        given=_given_permissions(current_yaml),
+        cost_source=cost_source,
     )
 
 
@@ -548,8 +604,8 @@ def stream_refine_authoring_draft(
 
 
 def _catalog_block() -> str:
-    """Render the known-tool catalog as the recommender's candidate list."""
-    return "\n".join(f"- {e.name}: {e.description}" for e in TOOL_CATALOG)
+    """Render the tools a model may choose as the recommender's candidate list."""
+    return "\n".join(f"- {e.name}: {e.description}" for e in authoring_tools())
 
 
 def _recommender_messages(description: str) -> list[ConversationMessage]:
@@ -605,7 +661,7 @@ def _parse_recommendations(raw: list[object]) -> list[ToolRecommendation]:
     catalog-membership filter (drop hallucinated names), confidence floor, dedup
     keeping the highest confidence per tool, sort descending, cap at the max.
     """
-    catalog = known_tool_names()
+    catalog = frozenset(authoring_tool_names())
     best: dict[str, ToolRecommendation] = {}
     for item in raw:
         if not isinstance(item, dict):
@@ -674,7 +730,7 @@ def _unified_catalog_block(available_skills: Sequence[str]) -> str:
     one ranked pass (D-27-13) rather than per category.
     """
     lines = ["Built-in tools:"]
-    lines += [f"- {e.name} [builtin]: {e.description}" for e in TOOL_CATALOG]
+    lines += [f"- {e.name} [builtin]: {e.description}" for e in authoring_tools()]
     if available_skills:
         lines.append("\nSkills:")
         lines += [f"- {name} [skill]" for name in available_skills]
@@ -721,7 +777,7 @@ def _resolve_capability(name: str, available_skills: frozenset[str]) -> tuple[st
     the model): built-in tool catalog, the persona's skills, or the MCP catalog.
     An unrecognised name is a hallucination → dropped.
     """
-    if name in known_tool_names():
+    if name in authoring_tool_names():
         return name, "builtin"
     if name in available_skills:
         return name, "skill"

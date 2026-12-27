@@ -26,6 +26,7 @@ counts in :class:`persona_runtime.logging.TurnLog` come from the backend's
 from __future__ import annotations
 
 import hashlib
+import unicodedata
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -388,6 +389,11 @@ class DocumentDescriptor(BaseModel):
     """The pages with little or no text, such as scans: ``2, 5-7``."""
     sheet_names: tuple[str, ...] | None = None
     size_bytes: int | None = None
+    note: str | None = None
+    """What the model must know about how much of this document it can use: a plain
+    sentence or two from the api (D-FV0-31), such as a document still being indexed, one
+    only partly read, or a scanned one whose pages it cannot see. ``None`` for a document
+    that is whole and ready. Rendered on its own line after the synopsis."""
 
 
 class DocumentContext(BaseModel):
@@ -1301,7 +1307,10 @@ class PromptBuilder:
         """
         return _marked_as_content(
             "Attached documents (full text):",
-            [f"--- {doc.title} ---\n{doc.full_text}" for doc in document_context.whole_inject_docs],
+            [
+                f"--- {_one_line(doc.title)} ---\n{doc.full_text}"
+                for doc in document_context.whole_inject_docs
+            ],
         )
 
     @staticmethod
@@ -1335,7 +1344,12 @@ class PromptBuilder:
             PromptBuilder._format_document_descriptor(doc)
             for doc in document_context.attached_documents
         ]
-        synopsis = _marked_as_content("Attached documents:", ["; ".join(descriptors)])
+        # D-FV0-31: what the model cannot use of a document, said plainly, one line each.
+        # Between the marks too: a note names its document.
+        notes = [doc.note for doc in document_context.attached_documents if doc.note]
+        synopsis = _marked_as_content(
+            "Attached documents:", ["\n".join(["; ".join(descriptors), *notes])]
+        )
         if any(doc.pages_without_text for doc in document_context.attached_documents):
             synopsis += (
                 "\nYou have not seen the pages with little or no text: they may be scans, "
@@ -1364,6 +1378,7 @@ class PromptBuilder:
         - ``memo.txt (TXT, 2 KB)``
         """
         format_upper = doc.format.upper()
+        title = _one_line(doc.title)
         size_part = ""
         if doc.size_bytes is not None and doc.size_bytes > 0:
             size_kb = max(1, doc.size_bytes // 1024)
@@ -1372,7 +1387,7 @@ class PromptBuilder:
         if doc.format == "xlsx" and doc.sheet_names:
             n = len(doc.sheet_names)
             sheets_word = "sheet" if n == 1 else "sheets"
-            return f"{doc.title} ({format_upper}, {n} {sheets_word}{size_part})"
+            return f"{title} ({format_upper}, {n} {sheets_word}{size_part})"
         if doc.page_count is not None and doc.page_count > 0:
             pages_word = "page" if doc.page_count == 1 else "pages"
             unseen = (
@@ -1380,8 +1395,8 @@ class PromptBuilder:
                 if doc.pages_without_text
                 else ""
             )
-            return f"{doc.title} ({format_upper}, {doc.page_count} {pages_word}{size_part}{unseen})"
-        return f"{doc.title} ({format_upper}{size_part})"
+            return f"{title} ({format_upper}, {doc.page_count} {pages_word}{size_part}{unseen})"
+        return f"{title} ({format_upper}{size_part})"
 
     @staticmethod
     def _render_retrieved_document_chunks(document_context: DocumentContext) -> str:
@@ -1395,7 +1410,7 @@ class PromptBuilder:
         """
         excerpts: list[str] = []
         for chunk in document_context.retrieved_chunks:
-            citation_parts: list[str] = [chunk.title]
+            citation_parts: list[str] = [_one_line(chunk.title)]
             if chunk.page is not None:
                 citation_parts.append(f"page {chunk.page}")
             if chunk.sheet is not None:
@@ -1514,3 +1529,18 @@ class PromptBuilder:
                 if isinstance(block, TextContent)
             )
         return total
+
+
+#: Characters a document title never carries into the prompt (fourth security review
+#: finding 6): controls, format characters, line and paragraph separators, and (fifth
+#: review) lone surrogates, private-use and unassigned code points. The api cleans
+#: titles on store and on read; this is the same rule at the last step.
+_TITLE_DROPPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+_MAX_TITLE_CHARS = 120
+
+
+def _one_line(title: str) -> str:
+    kept = "".join(
+        " " if unicodedata.category(c) in _TITLE_DROPPED_CATEGORIES else c for c in title
+    )
+    return " ".join(kept.split())[:_MAX_TITLE_CHARS].rstrip() or "document"

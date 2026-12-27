@@ -34,6 +34,16 @@ export interface DocumentChipProps {
   sizeBytes: number | null;
   /** The pages with little or no text, as `2, 5-7` (mirrors DocumentRef.pages_without_text). */
   pagesWithoutText?: string | null;
+  /** D-FV0-31: the background index's state. Mirrors DocumentRef.index_state. */
+  indexState?:
+    | "not_needed"
+    | "pending"
+    | "indexing"
+    | "ready"
+    | "partial"
+    | "failed";
+  /** Only part of the text could be read. Mirrors DocumentRef.text_partial. */
+  textPartial?: boolean;
   /** Remove this document from the conversation. */
   onRemove?: (docRef: string) => void;
   className?: string;
@@ -49,6 +59,22 @@ const FORMAT_ICONS: Record<string, ReactNode> = {
   code: <FileCode className="size-4 shrink-0" aria-hidden />,
 };
 
+/**
+ * D-FV0-31: the one state label a chip shows, or null for a document that is whole and
+ * ready. The index state comes first; a cut text shows only when the index has nothing
+ * to say. The persona is told the same, in a sentence, on every turn.
+ */
+export function documentStateKey(
+  indexState: DocumentChipProps["indexState"],
+  textPartial: boolean | undefined,
+): "indexing" | "partial" | "failed" | "partlyRead" | null {
+  if (indexState === "pending" || indexState === "indexing") return "indexing";
+  if (indexState === "partial") return "partial";
+  if (indexState === "failed") return "failed";
+  if (textPartial) return "partlyRead";
+  return null;
+}
+
 function formatSize(bytes: number | null): string {
   if (bytes === null) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -61,6 +87,8 @@ export function DocumentChip({
   filename,
   format,
   sizeBytes,
+  indexState,
+  textPartial,
   pagesWithoutText,
   onRemove,
   className,
@@ -68,6 +96,7 @@ export function DocumentChip({
   const t = useTranslations("chat.composer");
   const icon = FORMAT_ICONS[format] ?? FORMAT_ICONS.txt;
   const sizeLabel = formatSize(sizeBytes);
+  const stateKey = documentStateKey(indexState, textPartial);
 
   return (
     <Card
@@ -81,6 +110,7 @@ export function DocumentChip({
       )}
       data-slot="document-chip"
       data-format={format}
+      data-index-state={indexState}
     >
       <span className="text-muted-foreground">{icon}</span>
 
@@ -91,6 +121,11 @@ export function DocumentChip({
         <span className="type-caption text-muted-foreground">
           {format.toUpperCase()}
           {sizeLabel ? ` · ${sizeLabel}` : ""}
+          {stateKey ? (
+            <span data-slot="document-state">
+              {` · ${t(`documents.state.${stateKey}`)}`}
+            </span>
+          ) : null}
         </span>
         {pagesWithoutText ? (
           <span className="type-caption text-muted-foreground">

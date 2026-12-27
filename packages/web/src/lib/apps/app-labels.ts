@@ -24,14 +24,16 @@ export const MCP_PREFIX = "mcp:";
 /**
  * Canonical built-in TOOL ids. MIRRORS the API source of truth
  * `packages/core/src/persona/tools/catalog.py` (`TOOL_CATALOG`). Keep in sync:
- * a new tool there needs a label here + an en.json entry, or the contract test
- * goes red.
+ * a new tool there needs a label here + an en.json entry (or a place in
+ * {@link FOLLOWING_TOOL_IDS}), or the contract test goes red.
  */
 export const BUILTIN_TOOL_IDS = [
   "web_search",
   "web_fetch",
   "file_read",
   "file_write",
+  // A permission, not a tool: the persona may change files the user uploaded.
+  "file_edit_uploads",
   "code_execution",
   "calculator",
   "datetime",
@@ -44,6 +46,23 @@ export const BUILTIN_TOOL_IDS = [
   "generate_image",
   "render_diagram",
 ] as const;
+
+/**
+ * Tools of `TOOL_CATALOG` that are no choice of their own, so no list offers them:
+ * a persona can always look into its files (`file_inspect`, `file_render`), and it can
+ * change them exactly when it can save files (`file_edit` follows `file_write`).
+ */
+export const FOLLOWING_TOOL_IDS = [
+  "file_inspect",
+  "file_render",
+  "file_edit",
+] as const;
+
+/** The tools of `GET /v1/tools` that a person can turn on or off. */
+export function chooseableTools(ids: readonly string[]): string[] {
+  const following: readonly string[] = FOLLOWING_TOOL_IDS;
+  return ids.filter((id) => !following.includes(id));
+}
 
 /**
  * Canonical built-in SKILL ids. MIRRORS

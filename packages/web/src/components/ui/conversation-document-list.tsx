@@ -50,6 +50,8 @@ export function ConversationDocumentList({
           format={doc.format}
           sizeBytes={doc.size_bytes ?? null}
           pagesWithoutText={doc.pages_without_text}
+          indexState={doc.index_state}
+          textPartial={doc.text_partial}
           onRemove={onRemove}
         />
       ))}
