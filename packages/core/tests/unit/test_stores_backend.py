@@ -82,6 +82,12 @@ class _FakeBackend:
         self.calls.append("get_by_ids")
         return []
 
+    def current_by_ids(
+        self, *, persona_id: str, store_kinds: list[str], ids: list[str]
+    ) -> list[PersonaChunk]:
+        self.calls.append("current_by_ids")
+        return []
+
     def relink(
         self,
         *,

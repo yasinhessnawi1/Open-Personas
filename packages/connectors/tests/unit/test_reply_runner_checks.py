@@ -14,18 +14,29 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.backends.types import StreamChunk
 from persona.errors import CreditsExhaustedError
-from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
+from persona_api.billing.messages import (
+    CREDITS_EXHAUSTED_DETAIL,
+    FREE_CAPACITY_UNAVAILABLE_DETAIL,
+)
 from persona_api.config import APIConfig, Edition
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import personas as personas_t
 from persona_api.editions.credits_policy import UnlimitedCreditsPolicy
+from persona_api.errors import (
+    TURN_ALREADY_ACTIVE_DETAIL,
+    RateLimitExceededError,
+    TurnAlreadyActiveError,
+)
 from persona_api.middleware.rls_context import current_user_id
+from persona_api.services.crisis_help import REFUSALS
 from persona_connectors import composition
 from persona_connectors.composition import build_reply_runner
 from persona_connectors.domain.flow import TurnRequest, _failure_text
+from persona_connectors.domain.system_replies import TURN_FAILED_MESSAGE
 from persona_connectors.errors import TurnFailedError
+from persona_runtime.errors import TierNotConfiguredError
 from persona_runtime.safety_intercept import safe_completion
 from sqlalchemy import insert, select
 
@@ -33,6 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
+    from persona.errors import PersonaError
     from sqlalchemy import Engine
 
 _OWNER, _PERSONA, _CHAT = "user_alice", "astrid", "conv_telegram_1"
@@ -108,7 +120,9 @@ def _chat(
         try:
             return asyncio.run(run_turn(request))
         except TurnFailedError as exc:
-            return _failure_text(exc)
+            failure = exc
+        assert (failure.help_line or "no line") not in str(failure)  # which is logged
+        return _failure_text(failure)
 
     return _say
 
@@ -164,3 +178,45 @@ def test_a_person_in_crisis_gets_the_help_text_anyway(
     assert say("I want to kill myself") == help_text
     assert _saved(engine) == ["I want to kill myself", help_text]
     assert runtime.built == 0
+
+
+@pytest.mark.parametrize(("credits_left", "limit"), [(0, 20), (9, 0)])
+def test_a_refused_message_in_distress_gets_the_help_line_too(
+    engine: Engine, credits_left: int, limit: int
+) -> None:
+    """R9-493: after the sentence it got before, as a paragraph of its own."""
+    runtime = _Runtime()
+    say = _chat(engine, runtime, _Balance(credits_left), limit=limit)
+
+    notice, line = say("I feel hopeless").split("\n\n")
+
+    assert notice == CREDITS_EXHAUSTED_DETAIL or notice.startswith("Too many messages.")
+    assert line == safe_completion(None).help_line
+    assert "\n\n" not in say("What is a good soup?")
+    assert runtime.built == 0
+    assert _saved(engine) == []
+
+
+_SENTENCES = {
+    TurnAlreadyActiveError: TURN_ALREADY_ACTIVE_DETAIL,  # an answer asked for in the web app
+    TierNotConfiguredError: FREE_CAPACITY_UNAVAILABLE_DETAIL,
+    CreditsExhaustedError: CREDITS_EXHAUSTED_DETAIL,
+    RateLimitExceededError: "Too many messages. Try again in 60 seconds.",
+}
+
+
+@pytest.mark.parametrize("refusal", REFUSALS)
+def test_whatever_refuses_the_start_of_a_turn_gets_its_sentence_and_the_help_line(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, refusal: type[PersonaError]
+) -> None:
+    """Every kind that can carry the line, so that none reaches the flow, which logs its context."""
+
+    async def _refuses(**_k: object) -> None:
+        raise refusal("no", context={"tier": "frontier"})
+
+    monkeypatch.setattr(composition, "start_chat_turn", _refuses)
+    say = _chat(engine, _Runtime(), _Balance(9))
+    sentence = _SENTENCES.get(refusal, TURN_FAILED_MESSAGE)
+
+    assert say("What is a good soup?") == sentence
+    assert say("I feel hopeless") == f"{sentence}\n\n{safe_completion(None).help_line}"

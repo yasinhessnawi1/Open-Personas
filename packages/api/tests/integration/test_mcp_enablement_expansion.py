@@ -27,7 +27,7 @@ The ``time`` server's one advertised tool is ``mcp:time:datetime`` — confirmed
 the server's own docstring (``persona/tools/mcp/builtin/time_server.py``: "Exposed as
 ``mcp:time:datetime`` to personas.") and, here, by actually connecting to the spawned
 subprocess and dispatching a real call through it (the adapter derives the name as
-``f"mcp:{server_name}:{tool_def.name}"`` from the FastMCP-registered function name —
+``f"mcp:{server_name}:{tool_def.name}"`` from the MCPServer-registered function name,
 never hand-guessed).
 
 A second test pins the fail-CLOSED half (M1-T8 precedent): a grant for a server that is

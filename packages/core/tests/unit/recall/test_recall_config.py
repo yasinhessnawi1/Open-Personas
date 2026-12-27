@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from persona.recall.config import RecallSettings
+from persona.recall.config import RecallSettings, SecondSearchSettings
 from pydantic import ValidationError
 
 
@@ -39,3 +39,16 @@ def test_a_weight_may_be_zero_but_not_negative() -> None:
     assert RecallSettings(weight_graph_traversal=0.0).weight_graph_traversal == 0.0
     with pytest.raises(ValidationError):
         RecallSettings(weight_graph_dense=-1.0)
+
+
+def test_the_second_search_is_off_until_it_is_switched_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("ENABLED", "TIMEOUT_S"):
+        monkeypatch.delenv(f"PERSONA_MEMORY_SECOND_SEARCH_{name}", raising=False)
+    assert SecondSearchSettings() == SecondSearchSettings(enabled=False, timeout_s=2.0)
+
+    monkeypatch.setenv("PERSONA_MEMORY_SECOND_SEARCH_ENABLED", "true")
+    monkeypatch.setenv("PERSONA_MEMORY_SECOND_SEARCH_TIMEOUT_S", "0.5")
+    assert SecondSearchSettings() == SecondSearchSettings(enabled=True, timeout_s=0.5)
+
+    with pytest.raises(ValidationError):
+        SecondSearchSettings(timeout_s=0)

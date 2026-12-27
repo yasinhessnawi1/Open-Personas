@@ -75,6 +75,8 @@ include = [
     # R6: the bundled crisis-encoder few-shot training set, loaded at head-fit time
     # via importlib.resources. Ship it in the wheel.
     "src/persona_runtime/data/*.yaml",
+    # R9-492: the heads fitted on it, so that a start does not fit them again.
+    "src/persona_runtime/data/*.json",
 ]
 
 [tool.uv.sources]

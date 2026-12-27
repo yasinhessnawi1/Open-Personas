@@ -856,3 +856,30 @@ async def test_a_slow_server_holds_up_neither_the_end_of_the_stream_nor_the_next
     assert reg.get(_CONV) is None, "the next message may start"
     server_answered.set()
     await handle.task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [True, False])
+async def test_only_an_unfinished_turn_hands_over_the_decision_it_held(fails: bool) -> None:
+    held = {"cancel_proposal": "t1", "held_question": "Cancel it?"}
+
+    class _Holding:
+        held_if_unfinished = held
+
+        async def turn(self, *_a: object, **_k: object) -> AsyncIterator[StreamChunk]:
+            yield StreamChunk(delta="I'm here.", is_final=not fails)
+            if fails:
+                raise RuntimeError("the model went away")
+
+    saved: list[dict[str, object]] = []
+
+    class _Sink:
+        def checkpoint(self, **_k: object) -> None: ...
+
+        def finalize(self, **kwargs: object) -> None:
+            saved.append(kwargs)
+
+    handle = _start(_registry(_Sink()), _Holding())  # type: ignore[arg-type]
+    assert handle.task is not None
+    await handle.task
+    assert [s.get("held") for s in saved] == [held if fails else None]

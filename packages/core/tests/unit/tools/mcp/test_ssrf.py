@@ -6,6 +6,7 @@ and the pinned transport rewrite (connect to the validated IP, preserve Host +
 SNI). Resolution-dependent tests monkeypatch ``socket.getaddrinfo`` — no network.
 """
 
+# ruff: noqa: ANN401 - the fakes serve two http libraries whose types differ
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +15,7 @@ import threading
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 from persona.errors import MCPUrlNotAllowedError
 from persona.tools.mcp import ssrf
@@ -55,9 +57,16 @@ def test_public_ips_allowed(ip: str) -> None:
     assert ssrf.is_ip_blocked(ip) is False
 
 
-def _pinned(below: httpx.AsyncBaseTransport) -> httpx.AsyncBaseTransport:
+@pytest.fixture(params=[httpx, httpx2], ids=["httpx", "httpx2"])
+def http(request: pytest.FixtureRequest) -> Any:
+    """The http library: ``httpx`` for web pages and sign-ins, ``httpx2`` for MCP servers."""
+    return request.param
+
+
+def _pinned(http: Any, below: Any) -> Any:
     """The transport under test, with one fake below it for every name."""
-    return ssrf._PinnedSSRFTransport(below, below)
+    kinds = {httpx: ssrf._PinnedSSRFTransport, httpx2: ssrf._PinnedMCPTransport}
+    return kinds[http](below, below)
 
 
 def _patch_resolve(monkeypatch: pytest.MonkeyPatch, ips: list[str]) -> None:
@@ -120,15 +129,16 @@ def test_resolve_and_pin_admits_plain_http_only_when_asked(
         ssrf.resolve_and_pin("example.com", 80, "http", allow_http=True)
 
 
-class _FakeInner(httpx.AsyncBaseTransport):
+class _FakeInner:
     """Captures the request the pinned transport hands down."""
 
-    def __init__(self) -> None:
-        self.seen: httpx.Request | None = None
+    def __init__(self, http: Any) -> None:
+        self._http = http
+        self.seen: Any = None
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: Any) -> Any:
         self.seen = request
-        return httpx.Response(200, content=b"ok")
+        return self._http.Response(200, content=b"ok")
 
     async def aclose(self) -> None:
         return None
@@ -136,12 +146,13 @@ class _FakeInner(httpx.AsyncBaseTransport):
 
 @pytest.mark.asyncio
 async def test_pinned_transport_rewrites_to_validated_ip_and_preserves_host(
+    http: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_resolve(monkeypatch, ["93.184.216.34"])
-    inner = _FakeInner()
-    transport = _pinned(inner)
-    req = httpx.Request("POST", "https://example.com/mcp", content=b"ping")
+    inner = _FakeInner(http)
+    transport = _pinned(http, inner)
+    req = http.Request("POST", "https://example.com/mcp", content=b"ping")
     await transport.handle_async_request(req)
     assert inner.seen is not None
     assert inner.seen.method == "POST"
@@ -164,53 +175,58 @@ async def test_pinned_transport_rewrites_to_validated_ip_and_preserves_host(
 )
 @pytest.mark.asyncio
 async def test_pinned_transport_keeps_the_host_header_well_formed(
-    monkeypatch: pytest.MonkeyPatch, url: str, host_header: str
+    http: Any, monkeypatch: pytest.MonkeyPatch, url: str, host_header: str
 ) -> None:
     _patch_resolve(monkeypatch, ["93.184.216.34"])
-    inner = _FakeInner()
-    await _pinned(inner).handle_async_request(httpx.Request("GET", url))
+    inner = _FakeInner(http)
+    await _pinned(http, inner).handle_async_request(http.Request("GET", url))
     assert inner.seen is not None
     assert inner.seen.headers["Host"] == host_header
 
 
 @pytest.mark.asyncio
 async def test_pinned_transport_blocks_rebind_to_internal(
+    http: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The host now resolves to metadata (a rebind between check and connect).
     _patch_resolve(monkeypatch, ["169.254.169.254"])
-    transport = _pinned(_FakeInner())
-    req = httpx.Request("POST", "https://rebind.example.com/mcp")
+    transport = _pinned(http, _FakeInner(http))
+    req = http.Request("POST", "https://rebind.example.com/mcp")
     with pytest.raises(MCPUrlNotAllowedError):
         await transport.handle_async_request(req)
 
 
-class _SomeDown(httpx.AsyncBaseTransport):
+class _SomeDown:
     """Cannot connect to the ``down`` addresses; records what was asked of each address."""
 
-    def __init__(self, down: set[str], error: type[httpx.TransportError]) -> None:
+    def __init__(self, http: Any, down: set[str], error: str) -> None:
+        self._http = http
         self._down = down
-        self._error = error
-        self.asked: list[httpx.Request] = []
+        self._error = getattr(http, error)
+        self.asked: list[Any] = []
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def aclose(self) -> None:
+        return None
+
+    async def handle_async_request(self, request: Any) -> Any:
         self.asked.append(request)
         if request.url.host in self._down:
             raise self._error("no answer")
-        return httpx.Response(200, content=await request.aread())
+        return self._http.Response(200, content=await request.aread())
 
 
 _THREE = ["2606:4700:4700::1111", "1.1.1.1", "8.8.8.8"]
 
 
-@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+@pytest.mark.parametrize("error", ["ConnectError", "ConnectTimeout"])
 @pytest.mark.asyncio
 async def test_the_next_address_is_tried_when_one_does_not_answer(
-    monkeypatch: pytest.MonkeyPatch, error: type[httpx.TransportError]
+    http: Any, monkeypatch: pytest.MonkeyPatch, error: str
 ) -> None:
     _patch_resolve(monkeypatch, _THREE)
-    inner = _SomeDown({_THREE[0], _THREE[1]}, error)
-    async with httpx.AsyncClient(transport=_pinned(inner), timeout=30) as client:
+    inner = _SomeDown(http, {_THREE[0], _THREE[1]}, error)
+    async with http.AsyncClient(transport=_pinned(http, inner), timeout=30) as client:
         response = await client.post("https://example.com/mcp", content=b"ping")
     assert response.content == b"ping"
     assert [r.url.host for r in inner.asked] == _THREE
@@ -223,13 +239,14 @@ async def test_the_next_address_is_tried_when_one_does_not_answer(
 
 @pytest.mark.asyncio
 async def test_many_addresses_share_the_limit_for_connecting(
+    http: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     addresses = [f"1.1.1.{n}" for n in range(1, 31)]
     _patch_resolve(monkeypatch, addresses)
-    inner = _SomeDown(set(addresses), httpx.ConnectTimeout)
-    async with httpx.AsyncClient(transport=_pinned(inner), timeout=30) as client:
-        with pytest.raises(httpx.ConnectTimeout):
+    inner = _SomeDown(http, set(addresses), "ConnectTimeout")
+    async with http.AsyncClient(transport=_pinned(http, inner), timeout=30) as client:
+        with pytest.raises(http.ConnectTimeout):
             await client.get("https://example.com/")
     assert len(inner.asked) == 30
     assert inner.asked[0].extensions["timeout"]["connect"] == 1.0
@@ -237,12 +254,13 @@ async def test_many_addresses_share_the_limit_for_connecting(
 
 @pytest.mark.asyncio
 async def test_a_request_that_reached_an_address_is_not_sent_again(
+    http: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_resolve(monkeypatch, _THREE)
-    inner = _SomeDown(set(_THREE), httpx.ReadTimeout)
-    async with httpx.AsyncClient(transport=_pinned(inner), timeout=30) as client:
-        with pytest.raises(httpx.ReadTimeout):
+    inner = _SomeDown(http, set(_THREE), "ReadTimeout")
+    async with http.AsyncClient(transport=_pinned(http, inner), timeout=30) as client:
+        with pytest.raises(http.ReadTimeout):
             await client.post("https://example.com/mcp", content=b"ping")
     assert len(inner.asked) == 1
 
@@ -250,57 +268,68 @@ async def test_a_request_that_reached_an_address_is_not_sent_again(
 def test_pinned_factory_builds_client_with_pinning_transport() -> None:
     client = ssrf.pinned_httpx_client_factory(headers={"x": "y"}, timeout=None, auth=None)
     assert isinstance(client._transport, ssrf._PinnedSSRFTransport)
+    for_mcp = ssrf.pinned_mcp_client_factory(headers={"x": "y"}, timeout=None, auth=None)
+    assert isinstance(for_mcp._transport, ssrf._PinnedMCPTransport)
+    assert for_mcp._mounts == {}, "no proxy from the environment goes around the checks"
 
 
 @pytest.mark.asyncio
-async def test_a_relative_redirect_stays_with_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_relative_redirect_stays_with_the_name(
+    http: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _patch_resolve(monkeypatch, ["93.184.216.34"])
     hosts: list[str] = []
 
-    def reply(request: httpx.Request) -> httpx.Response:
+    def reply(request: Any) -> Any:
         hosts.append(request.headers["Host"])
         if request.url.path == "/mcp":
-            return httpx.Response(307, headers={"Location": "/mcp/"})
-        return httpx.Response(200)
+            return http.Response(307, headers={"Location": "/mcp/"})
+        return http.Response(200)
 
-    transport = _pinned(httpx.MockTransport(reply))
-    async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
+    transport = _pinned(http, http.MockTransport(reply))
+    async with http.AsyncClient(transport=transport, follow_redirects=True) as client:
         response = await client.get("https://example.com/mcp")
     assert hosts == ["example.com", "example.com"]
     assert str(response.url) == "https://example.com/mcp/"
 
 
-@pytest.mark.parametrize("allow_http", [False, True])
+@pytest.mark.parametrize("client_for", ["web pages", "sign-ins", "tool servers"])
 @pytest.mark.asyncio
-async def test_the_client_for_tool_servers_refuses_plain_http(
-    monkeypatch: pytest.MonkeyPatch, allow_http: bool
+async def test_only_the_client_for_web_pages_sends_plain_http(
+    monkeypatch: pytest.MonkeyPatch, client_for: str
 ) -> None:
     """Only who asks for it (``web_fetch``) gets plain http: a tool server is sent a token."""
     _patch_resolve(monkeypatch, ["93.184.216.34"])
-    sent: list[httpx.Request] = []
+    sent: list[Any] = []
 
-    async def send(_self: object, request: httpx.Request) -> httpx.Response:
-        sent.append(request)
-        return httpx.Response(200)
+    def record(http: Any) -> None:
+        async def send(_self: object, request: Any) -> Any:
+            sent.append(request)
+            return http.Response(200)
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
-    client = (
-        ssrf.pinned_httpx_client_factory(allow_http=True)
-        if allow_http
-        else ssrf.pinned_httpx_client_factory()
-    )
+        monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", send)
+
+    record(httpx)
+    record(httpx2)
+    client: Any = {
+        "web pages": lambda: ssrf.pinned_httpx_client_factory(allow_http=True),
+        "sign-ins": ssrf.pinned_httpx_client_factory,
+        "tool servers": ssrf.pinned_mcp_client_factory,
+    }[client_for]()
     async with client:
-        if allow_http:
+        if client_for == "web pages":
             await client.get("http://example.com/")
         else:
             with pytest.raises(MCPUrlNotAllowedError) as exc:
                 await client.get("http://example.com/")
             assert exc.value.context["reason"] == "scheme_not_https"
-    assert len(sent) == (1 if allow_http else 0)
+    assert len(sent) == (1 if client_for == "web pages" else 0)
 
 
 @pytest.mark.asyncio
-async def test_the_name_is_looked_up_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_the_name_is_looked_up_off_the_event_loop(
+    http: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     threads: list[int] = []
 
     def lookup(*_a: object, **_k: object) -> list[Any]:
@@ -308,15 +337,18 @@ async def test_the_name_is_looked_up_off_the_event_loop(monkeypatch: pytest.Monk
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
 
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
-    transport = _pinned(_FakeInner())
-    await transport.handle_async_request(httpx.Request("GET", "https://example.com/"))
+    transport = _pinned(http, _FakeInner(http))
+    await transport.handle_async_request(http.Request("GET", "https://example.com/"))
     assert len(threads) == 1
     assert threads[0] != threading.get_ident()
 
 
+@pytest.mark.parametrize(
+    "make_client", [ssrf.pinned_httpx_client_factory, ssrf.pinned_mcp_client_factory]
+)
 @pytest.mark.asyncio
 async def test_a_connection_is_kept_for_the_first_name_only(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, make_client: Any
 ) -> None:
     """Three names on one real server; the names each connection was used for are recorded."""
     connections: list[list[str]] = []
@@ -335,7 +367,7 @@ async def test_a_connection_is_kept_for_the_first_name_only(
     monkeypatch.setattr(ssrf, "resolve_and_pin", lambda *_a, **_k: ["127.0.0.1"])
     server = await asyncio.start_server(serve, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
-    async with server, ssrf.pinned_httpx_client_factory(allow_http=True) as client:
+    async with server, make_client() as client:
         for name in ("tool", "tool", "second", "third", "second", "tool"):
             assert (await client.get(f"http://{name}.example:{port}/")).text == "ok"
     assert connections == [["tool.example"] * 3, ["second.example"], ["third.example"]] + [
@@ -343,27 +375,30 @@ async def test_a_connection_is_kept_for_the_first_name_only(
     ]
 
 
-class _RedirectingInner(httpx.AsyncBaseTransport):
+class _RedirectingInner:
     """Returns a 302 to an internal IP on the first hop; records hop count.
 
     Reached only on a hop that passed validation — the redirect target's hop is
     refused inside the pinning transport BEFORE it reaches here.
     """
 
-    def __init__(self, location: str) -> None:
+    def __init__(self, http: Any, location: str) -> None:
+        self._http = http
         self._location = location
         self.hops = 0
 
-    async def handle_async_request(self, _request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, _request: Any) -> Any:
         self.hops += 1
-        return httpx.Response(302, headers={"Location": self._location})
+        return self._http.Response(302, headers={"Location": self._location})
 
     async def aclose(self) -> None:
         return None
 
 
 @pytest.mark.asyncio
-async def test_redirect_to_internal_ip_is_refused_through_real_httpx_redirect() -> None:
+async def test_redirect_to_internal_ip_is_refused_through_real_httpx_redirect(
+    http: Any,
+) -> None:
     """A 3xx → internal IP is blocked on the redirect hop (redirect-SSRF bypass).
 
     Distinct from DNS rebinding: here the initial URL is public + valid, but the
@@ -373,9 +408,9 @@ async def test_redirect_to_internal_ip_is_refused_through_real_httpx_redirect() 
     themselves, so this needs no DNS mock — it exercises the real httpx
     follow-redirects machinery end to end.
     """
-    inner = _RedirectingInner("https://169.254.169.254/")
-    transport = _pinned(inner)
-    async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
+    inner = _RedirectingInner(http, "https://169.254.169.254/")
+    transport = _pinned(http, inner)
+    async with http.AsyncClient(transport=transport, follow_redirects=True) as client:
         with pytest.raises(MCPUrlNotAllowedError) as exc:
             await client.get("https://93.184.216.34/")  # public initial target
     assert exc.value.context["reason"] == "blocked_target"

@@ -190,6 +190,7 @@ def project_node(
         source_interaction=interaction,
         wellbeing_category=node.wellbeing_category,
         relevance=relevance,
+        node_id=node.id,
     )
 
 

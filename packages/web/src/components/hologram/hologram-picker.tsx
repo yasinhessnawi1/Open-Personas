@@ -3,14 +3,104 @@
 import { Sparkles } from "lucide-react";
 import { useTranslations } from "next-intl";
 import type { ReactNode } from "react";
+import { Button } from "@/components/ui/button";
 import { HOLOGRAM_FIGURES, type Hologram } from "@/lib/hologram/figure";
+import {
+  HAIR_STYLES,
+  type HologramLook,
+  newFace,
+  PEOPLE,
+  sameLook,
+  TOPS,
+} from "@/lib/hologram/look";
 import { cn } from "@/lib/utils";
 import { HOLOGRAM_BACKDROP, HologramStill } from "./hologram-still";
+import type { TriedPeople } from "./use-tried-people";
+
+/** Whether two choices are the same tile. */
+function sameChoice(a: Hologram | null, b: Hologram | null): boolean {
+  if (a?.figure === "human" && b?.figure === "human") {
+    return sameLook(a.look, b.look);
+  }
+  return a?.figure === b?.figure;
+}
+
+/** A row of words to pick one from. */
+function Choices<T extends string>({
+  label,
+  options,
+  value,
+  name,
+  onPick,
+}: {
+  label: string;
+  options: readonly T[];
+  value: T;
+  name: (option: T) => string;
+  onPick: (option: T) => void;
+}) {
+  return (
+    <fieldset className="flex flex-wrap gap-1.5">
+      <legend className="mb-1.5 text-muted-foreground text-sm">{label}</legend>
+      {options.map((option) => (
+        <Button
+          key={option}
+          type="button"
+          size="sm"
+          variant={option === value ? "default" : "outline"}
+          aria-pressed={option === value}
+          onClick={() => onPick(option)}
+        >
+          {name(option)}
+        </Button>
+      ))}
+    </fieldset>
+  );
+}
+
+/** Change a person: another face, hair or top. */
+function LookEditor({
+  look,
+  onChange,
+}: {
+  look: HologramLook;
+  onChange: (look: HologramLook) => void;
+}) {
+  const t = useTranslations("hologram");
+  return (
+    <div className="flex flex-col gap-3">
+      <Choices
+        label={t("hair")}
+        options={HAIR_STYLES}
+        value={look.hair}
+        name={(hair) => t(`hairStyles.${hair}`)}
+        onPick={(hair) => onChange({ ...look, hair })}
+      />
+      <Choices
+        label={t("top")}
+        options={TOPS}
+        value={look.top}
+        name={(top) => t(`tops.${top}`)}
+        onPick={(top) => onChange({ ...look, top })}
+      />
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="self-start"
+        onClick={() => onChange({ ...look, face: newFace() })}
+      >
+        {t("newFace")}
+      </Button>
+    </div>
+  );
+}
 
 /** Pictures of the holograms a persona can have, to choose one. */
 export function HologramPicker({
   personaId,
   made,
+  tried,
   value,
   onChange,
   allowAutomatic = false,
@@ -19,6 +109,8 @@ export function HologramPicker({
   personaId: string;
   /** The one made for this persona, when there is one. */
   made: Hologram | null;
+  /** What `useTriedPeople` remembers. */
+  tried: TriedPeople;
   value: Hologram | null;
   onChange: (hologram: Hologram | null) => void;
   /** Before a persona exists: leave it open, and one is made for it. */
@@ -31,8 +123,7 @@ export function HologramPicker({
     hologram: Hologram | null,
     picture: ReactNode,
   ) => {
-    const chosen =
-      hologram?.figure === value?.figure && (hologram !== null || !value);
+    const chosen = sameChoice(hologram, value);
     return (
       <button
         key={key}
@@ -62,7 +153,11 @@ export function HologramPicker({
       }
     />
   );
-  return (
+  // The first person we had stays for the personas that have her.
+  const library = HOLOGRAM_FIGURES.filter(
+    (figure) => figure !== "person" || tried.hadPerson,
+  );
+  const tiles = (
     <fieldset className="grid grid-cols-3 gap-2 sm:grid-cols-5">
       <legend className="sr-only">{t("choose")}</legend>
       {allowAutomatic
@@ -83,9 +178,30 @@ export function HologramPicker({
             still(made),
           )
         : null}
-      {HOLOGRAM_FIGURES.map((figure) =>
+      {tried.own.map((look, i) => {
+        const person: Hologram = { figure: "human", look };
+        const name = t("yourPerson", { number: i + 1 });
+        return tile(`own-${look.face.join()}`, name, person, still(person));
+      })}
+      {PEOPLE.map((look, i) => {
+        const person: Hologram = { figure: "human", look };
+        const name = t("personNumber", { number: i + 1 });
+        return tile(`person-${i + 1}`, name, person, still(person));
+      })}
+      {library.map((figure) =>
         tile(figure, t(`figures.${figure}`), { figure }, still({ figure })),
       )}
     </fieldset>
+  );
+  return (
+    <div className="flex flex-col gap-4">
+      {tiles}
+      {value?.figure === "human" ? (
+        <LookEditor
+          look={value.look}
+          onChange={(look) => onChange({ figure: "human", look })}
+        />
+      ) : null}
+    </div>
   );
 }

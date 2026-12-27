@@ -109,6 +109,12 @@ def _loop_served(loop: object) -> bool:
     return getattr(loop, "last_turn_served", False) is True
 
 
+def _held_by(loop: object) -> dict[str, str]:
+    """The waiting decision of a turn that ended unfinished (``held_if_unfinished``)."""
+    held = getattr(loop, "held_if_unfinished", None)
+    return held if isinstance(held, dict) else {}
+
+
 def served_turn_billing_key(assistant_message_id: str) -> str:
     """The idempotency key of a stopped turn (TC0) or one whose write-back failed (R9-316).
 
@@ -161,6 +167,7 @@ class ChatTurnSink(Protocol):
         content: str,
         events: list[dict[str, object]],
         tier: str | None = None,
+        held: dict[str, str] | None = None,
     ) -> None:
         """Write the terminal turn (``complete`` finalizes + updates conversation state)."""
         ...
@@ -562,6 +569,7 @@ class ChatTurnRegistry:
                     status = "error"
                     error_message = "the model returned an empty reply"
 
+            held = _held_by(loop) if status != "complete" else {}
             self._sink.finalize(
                 conversation_id=handle.conversation_id,
                 assistant_message_id=handle.assistant_message_id,
@@ -572,6 +580,7 @@ class ChatTurnRegistry:
                     handle, status=status, served_before_failure=served_before_failure
                 ),
                 tier=tier,
+                **({"held": held} if held else {}),
             )
             if status == "complete":
                 handle.completed = True

@@ -1,6 +1,6 @@
 """Built-in ``calculator`` MCP server (Spec 27 T7, D-27-2).
 
-A thin FastMCP Streamable-HTTP server that exposes the Spec-26 hardened
+A thin ``MCPServer`` Streamable-HTTP server that exposes the Spec-26 hardened
 calculator over MCP. It does NOT re-implement evaluation: it delegates to
 :func:`persona.tools.builtin.calculator.make_calculator_tool`, so the AST node
 whitelist (no ``eval``, no attribute access → no RCE) and the DoS guards
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from persona.tools.builtin.calculator import make_calculator_tool
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
 __all__ = ["CHILD_ENV", "build"]
 
@@ -28,11 +28,12 @@ CHILD_ENV: frozenset[str] = frozenset()
 _CALCULATOR_TOOL = make_calculator_tool()
 
 
-def build(host: str, port: int) -> FastMCP:
-    """Build (do not run) the ``calculator`` FastMCP server bound to ``host:port``."""
-    from mcp.server.fastmcp import FastMCP
+def build() -> MCPServer:
+    """Build (do not run) the ``calculator`` server."""
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 
-    server = FastMCP("calculator", host=host, port=port)
+    server = MCPServer("calculator")
 
     @server.tool()
     async def calculate(expression: str) -> str:
@@ -42,7 +43,7 @@ def build(host: str, port: int) -> FastMCP:
         """
         result = await _CALCULATOR_TOOL.execute(expression=expression)
         if result.is_error:
-            raise ValueError(result.content)
+            raise ToolError(result.content)
         return result.content
 
     return server

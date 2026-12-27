@@ -250,3 +250,95 @@ def test_heal_orphaned_running_on_a_fresh_conversation_is_a_noop(engine: Engine)
     sink = MessagesTurnSink(engine)
     assert sink.heal_orphaned_running(conversation_id=_CONV) is None
     assert _rows(engine) == []
+
+
+# -- a decision that waits while a person in distress writes ---------------------------------
+
+_HELD = {"cancel_proposal": "t1", "held_question": "Cancel it?"}
+
+
+@pytest.mark.parametrize("status", ["cancelled", "error"])
+def test_a_turn_that_did_not_finish_keeps_the_decision_it_held(engine: Engine, status: str) -> None:
+    sink = MessagesTurnSink(engine)
+    msg_id = sink.open_turn(conversation_id=_CONV, user_message="q", channel=None, images=None)
+    sink.finalize(
+        conversation_id=_CONV,
+        assistant_message_id=msg_id,
+        conversation=Conversation(conversation_id=_CONV, persona_id=_PERSONA, messages=[]),
+        status=status,
+        content="",
+        events=[],
+        held=_HELD,
+    )
+    assert _rows(engine)[1]["channel"] == {"runtime_metadata": _HELD}
+
+
+def test_an_answer_without_a_turn_keeps_the_decision_it_held(engine: Engine) -> None:
+    MessagesTurnSink(engine).open_turn(
+        conversation_id=_CONV, user_message="q", channel=None, images=None, reply="r", held=_HELD
+    )
+    user, assistant = _rows(engine)
+    assert user["channel"] is None
+    assert assistant["channel"] == {"runtime_metadata": _HELD}
+
+
+def test_a_held_decision_does_not_hide_a_rerun_that_another_process_gave_up_on(
+    engine: Engine,
+) -> None:
+    """The restored old reply makes way again only if the note about it is still there."""
+    sink = MessagesTurnSink(engine)
+    old_id = sink.open_turn(
+        conversation_id=_CONV, user_message="q", channel=None, images=None, reply="old"
+    )
+    new_id = sink.open_turn(
+        conversation_id=_CONV,
+        user_message="q",
+        channel=None,
+        images=None,
+        persist_user_message=False,
+        replaces=(old_id,),
+    )
+    sink.heal_orphaned_running(conversation_id=_CONV)
+    sink.finalize(
+        conversation_id=_CONV,
+        assistant_message_id=new_id,
+        conversation=Conversation(conversation_id=_CONV, persona_id=_PERSONA, messages=[]),
+        status="cancelled",
+        content="I'm glad",
+        events=[{"kind": "text", "delta": "I'm glad"}],
+        held=_HELD,
+    )
+    rows = {str(r["id"]): r for r in _rows(engine)}
+    assert rows[old_id]["superseded_at"] is not None
+    assert rows[new_id]["superseded_at"] is None
+    assert rows[new_id]["channel"] == {"runtime_metadata": _HELD}
+
+
+def test_a_rerun_with_nothing_to_show_keeps_the_note_that_gives_the_old_reply_back(
+    engine: Engine,
+) -> None:
+    sink = MessagesTurnSink(engine)
+    old_id = sink.open_turn(
+        conversation_id=_CONV, user_message="q", channel=None, images=None, reply="old"
+    )
+    new_id = sink.open_turn(
+        conversation_id=_CONV,
+        user_message="q",
+        channel=None,
+        images=None,
+        persist_user_message=False,
+        replaces=(old_id,),
+    )
+    sink.finalize(
+        conversation_id=_CONV,
+        assistant_message_id=new_id,
+        conversation=Conversation(conversation_id=_CONV, persona_id=_PERSONA, messages=[]),
+        status="error",
+        content="",
+        events=[],
+        held=_HELD,
+    )
+    rows = {str(r["id"]): r for r in _rows(engine)}
+    assert rows[old_id]["superseded_at"] is None
+    assert rows[new_id]["superseded_at"] is not None
+    assert "runtime_metadata" not in (rows[new_id]["channel"] or {})

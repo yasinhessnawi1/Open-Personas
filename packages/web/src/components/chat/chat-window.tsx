@@ -128,6 +128,7 @@ export function ChatWindow({
     stop,
     error,
     turnError,
+    over,
     cause,
     reloaded,
     send,
@@ -464,6 +465,7 @@ export function ChatWindow({
                   turnError={turnError}
                   cause={cause}
                   reloaded={reloaded}
+                  over={over}
                 />
               ) : null}
             </div>

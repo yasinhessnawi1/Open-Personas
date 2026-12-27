@@ -220,6 +220,9 @@ class _StubStore:
     def search_fts(self, owner_id: str, query: str, top_k: int) -> list[ConceptNode]:
         return []
 
+    def get_nodes(self, owner_id: str, node_ids: Sequence[str]) -> list[ConceptNode]:
+        return []
+
     def flagged_nodes(self, owner_id: str) -> list[ConceptNode]:
         return []
 

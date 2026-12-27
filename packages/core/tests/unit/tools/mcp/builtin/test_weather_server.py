@@ -97,7 +97,7 @@ async def test_days_are_clamped_to_valid_range() -> None:
 
 @pytest.mark.asyncio
 async def test_build_exposes_get_weather_tool() -> None:
-    server = build("127.0.0.1", 8500)
+    server = build()
     assert server.name == "weather"
     assert "get_weather" in {t.name for t in await server.list_tools()}
 
@@ -108,7 +108,7 @@ async def test_tool_wraps_failure_as_error(monkeypatch: pytest.MonkeyPatch) -> N
         raise ValueError("location not found: 'X'")
 
     monkeypatch.setattr(ws, "fetch_weather", _boom)
-    server = build("127.0.0.1", 8501)
+    server = build()
     with pytest.raises(Exception, match="weather lookup failed"):
         await server.call_tool("get_weather", {"location": "X"})
 

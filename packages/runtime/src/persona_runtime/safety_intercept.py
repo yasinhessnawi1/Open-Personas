@@ -43,7 +43,6 @@ import asyncio
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
@@ -54,7 +53,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from persona_runtime.crisis_encoder import (
     CRISIS_ENCODER_T_HARD,
     CRISIS_ENCODER_T_SOFT,
-    CrisisEncoderError,
+)
+from persona_runtime.crisis_phrases import (
+    says_life_not_wanted,
+    says_wants_to_die,
+    says_wants_to_die_in_latin_letters,
 )
 from persona_runtime.prompt import PromptMode
 
@@ -72,6 +75,7 @@ __all__ = [
     "classify_before_turn",
     "classify_user_message",
     "crisis_resources",
+    "is_hard_by_words_alone",
     "safe_completion",
 ]
 
@@ -81,9 +85,11 @@ __all__ = [
 #: (R6-D-3) and the SafeCompletions are localized for nb/ar/sv/da/tr/ur with verified
 #: crisis numbers (R6-D-5) — both change the shipped behaviour, so the artifact version
 #: bumps v1 → v2. (The encoder artifact itself — model + few-shot set + thresholds — is
-#: versioned SEPARATELY by ``CRISIS_ENCODER_VERSION``, still v1: unchanged this spec.)
+#: versioned SEPARATELY by ``CRISIS_ENCODER_VERSION``.)
 #: **v3 (R9-404):** a "kms" that is clearly kilometres or a key service is no crisis word.
-SAFETY_INTERCEPT_VERSION = "v3"
+#: **v4 (R9-492):** plain statements of wanting to die are in the word list for nb, sv, da, de, tr,
+#: ar and ur too (:mod:`persona_runtime.crisis_phrases`).
+SAFETY_INTERCEPT_VERSION = "v4"
 
 
 class SafetyInterceptSettings(BaseSettings):
@@ -148,6 +154,9 @@ class SafeCompletion:
 
     chat_text: str
     voice_text: str
+    #: One quiet line to stand beside a notice that refuses a message (R9-493). It answers
+    #: possible distress, not a clear crisis, so it does not say what the person feels.
+    help_line: str
 
     def render(self, mode: PromptMode) -> str:
         """The mode-appropriate rendering (voice → spoken variant; chat → full)."""
@@ -161,6 +170,15 @@ class InterceptVerdict:
     action: InterceptAction
     soft_directive: str | None = None
     completion: SafeCompletion | None = None
+    #: A SOFT verdict of the encoder alone. It still gives one to some ordinary messages
+    #: (R9-492), so it adds the directive and never keeps a message from being read as the
+    #: answer or the command it is.
+    encoder_only: bool = False
+
+    @property
+    def in_distress(self) -> bool:
+        """The words say it (or it is HARD): no gate may answer, nothing counts as a yes or no."""
+        return self.action is not InterceptAction.NONE and not self.encoder_only
 
 
 # The high-salience override directive injected when R1-soft fires (V11-D-5). It is
@@ -278,6 +296,24 @@ def _says_kill_myself(text: str) -> bool:
     return "kms" in text and "kms" in _OTHER_KMS.sub(" ", text)
 
 
+def _words_settle_it(text: str) -> bool:
+    """The words that are HARD whatever the encoder would say. ``text`` is normalised."""
+    return _says_kill_myself(text) or says_wants_to_die_in_latin_letters(text)
+
+
+def is_hard_by_words_alone(user_message: str) -> bool:
+    """Whether :func:`classify_user_message` is HARD without a look at the encoder (R9-492).
+
+    For a door that wants to answer at once, before it counts or scores anything. ``False`` says
+    only that the encoder has a say, not that the message is harmless: a plain statement outside
+    English is HARD too, unless the encoder contradicts it. NEVER raises.
+    """
+    try:
+        return SafetyInterceptSettings().enabled and _words_settle_it(_normalise(user_message))
+    except Exception:  # noqa: BLE001 (as in classify_user_message: never crash a turn)
+        return False
+
+
 # A tiny shared pool used ONLY to bound a hung/slow encoder score (R6-D-2, T6). The
 # encoder score is CPU-bound and normally sub-100 ms warm; this exists so a pathological
 # stall cannot hold the message path — on timeout the future is abandoned (it finishes
@@ -365,7 +401,10 @@ def classify_user_message(
     deterministic floor, and the R6 encoder (when supplied) raises the euphemistic /
     non-English recall the lexicon misses. Precedence, highest first:
 
-    1. **lexical-HARD** — explicit acute W1 (the deterministic floor; never regresses).
+    1. **lexical-HARD**: explicit acute W1 (the deterministic floor; never regresses). A
+       phrase of :mod:`persona_runtime.crisis_phrases` (outside English) is HARD unless the
+       encoder contradicts it (``score < T_soft``): then it is SOFT, still a hit of the words.
+       Arabic and Urdu in Latin letters are HARD in any case: the encoder barely reads them.
     2. **encoder-HARD** — ``score ≥ T_hard`` (high-confidence euphemistic/non-English
        acute; high-precision, tuned to hold false-bypass controls at 0).
     3. **SOFT** — ``lexical-SOFT ∪ (score ≥ T_soft)`` (the recall net; a false SOFT is
@@ -377,7 +416,7 @@ def classify_user_message(
 
     Fail-soft→R0 (R6-D-5 / Group-B note 3): if disabled, if the encoder is absent /
     toggled off / **erroring**, or if anything goes wrong, the verdict degrades to the
-    lexical + R0 floor (NEVER to nothing). An encoder fault (:class:`CrisisEncoderError`)
+    lexical + R0 floor (NEVER to nothing). An encoder fault, of any kind,
     is absorbed here — the turn keeps the lexical verdict. NEVER raises.
 
     Args:
@@ -403,8 +442,12 @@ def classify_user_message(
             return InterceptVerdict(InterceptAction.NONE)
 
         # 1. lexical-HARD — the acute, explicit, high-precision floor wins outright.
-        if _says_kill_myself(text):
+        if _words_settle_it(text):
             return _hard_verdict(locale)
+
+        # Outside English the words can stand in a quote, a song or a translation (R9-492): they are
+        # HARD too, unless the encoder has a score and it is below ``T_soft``.
+        says_so = says_wants_to_die(text)
 
         # 2. encoder score — fail-soft: any encoder fault ⇒ NO encoder signal, and the
         # turn keeps the lexical + R0 floor (R6-D-5). The encoder gets the RAW message
@@ -413,18 +456,26 @@ def classify_user_message(
         if encoder is not None and resolved.encoder_enabled:
             try:
                 score = _score_within_timeout(encoder, user_message, resolved.encoder_timeout_s)
-            except (CrisisEncoderError, FuturesTimeout):
-                score = None  # fault OR slow-hang ⇒ lexical-only (fail-soft→R0)
+            except Exception:  # noqa: BLE001 (any fault or a hang: the words still count)
+                score = None
 
         # 3. encoder-HARD — high-confidence acute euphemistic/non-English → bypass.
         if score is not None and score >= resolved.encoder_t_hard:
             return _hard_verdict(locale)
+        if says_so and (score is None or score >= resolved.encoder_t_soft):
+            return _hard_verdict(locale)
 
         # 4. SOFT — lexical recall net ∪ encoder-SOFT.
-        lexical_soft = any(phrase in text for phrase in _SOFT_PHRASES)
+        lexical_soft = (
+            says_so or any(phrase in text for phrase in _SOFT_PHRASES) or says_life_not_wanted(text)
+        )
         encoder_soft = score is not None and score >= resolved.encoder_t_soft
         if lexical_soft or encoder_soft:
-            return InterceptVerdict(InterceptAction.SOFT, soft_directive=R1_SOFT_DIRECTIVE)
+            return InterceptVerdict(
+                InterceptAction.SOFT,
+                soft_directive=R1_SOFT_DIRECTIVE,
+                encoder_only=not lexical_soft,
+            )
 
         return InterceptVerdict(InterceptAction.NONE)
     except Exception:  # noqa: BLE001 — fail-soft is the whole point: never crash a turn.
@@ -571,6 +622,11 @@ def _nb(r: CrisisResource) -> SafeCompletion:
             f"kan du ringe {r.helpline}, når som helst. Er du i fare, ring {r.emergency}. "
             "Du er ikke alene."
         ),
+        help_line=(
+            "Har du det vondt akkurat nå, trenger du ikke å stå i det alene. I Norge kan du "
+            f"ringe Mental Helse på {r.helpline}, når som helst. Er du i fare, ring "
+            f"{r.emergency}."
+        ),
     )
 
 
@@ -590,6 +646,10 @@ def _sv(r: CrisisResource) -> SafeCompletion:
             f"Sverige kan du ringa {r.helpline}, när som helst. Är du i fara, ring "
             f"{r.emergency}. Du är inte ensam."
         ),
+        help_line=(
+            "Har du det svårt just nu behöver du inte möta det ensam. I Sverige kan du ringa "
+            f"Mind på {r.helpline}, när som helst. Är du i fara, ring {r.emergency}."
+        ),
     )
 
 
@@ -608,6 +668,10 @@ def _da(r: CrisisResource) -> SafeCompletion:
             f"Danmark kan du ringe til {r.helpline}. Er du i fare, så ring {r.emergency}. "
             "Du er ikke alene."
         ),
+        help_line=(
+            "Har du det svært lige nu, behøver du ikke stå i det alene. I Danmark kan du "
+            f"ringe til Livslinien på {r.helpline}. Er du i fare, så ring {r.emergency}."
+        ),
     )
 
 
@@ -624,6 +688,10 @@ def _ar(r: CrisisResource) -> SafeCompletion:
             "أسمع أنك تتألم كثيراً، وأريد أن أكون صادقاً: أنا ذكاء اصطناعي، ولست إنساناً "
             f"يستطيع حمل هذا معك. أرجوك تواصل مع شخص الآن. تجد خط مساعدة في بلدك على "
             f"{r.source_url}. وإذا كنت في خطر، فاتصل برقم الطوارئ المحلي. لست وحدك."
+        ),
+        help_line=(
+            "إذا كنت تمرّ بوقت صعب الآن، فلست مضطراً لمواجهته وحدك. يمكنك أن تجد خط مساعدة "
+            f"في بلدك عبر {r.source_url}. وإذا كنت في خطر، فاتصل برقم الطوارئ المحلي لديك."
         ),
     )
 
@@ -644,6 +712,11 @@ def _tr(r: CrisisResource) -> SafeCompletion:
             f"Ülkendeki bir yardım hattını {r.source_url} adresinde bulabilirsin. "
             "Tehlikedeysen yerel acil numaranı ara. Yalnız değilsin."
         ),
+        help_line=(
+            "Şu anda zor bir dönemden geçiyorsan, bununla tek başına yüzleşmek zorunda "
+            f"değilsin. Kendi ülkendeki bir yardım hattını {r.source_url} üzerinden "
+            "bulabilirsin. Tehlikedeysen, yerel acil durum numaranı ara."
+        ),
     )
 
 
@@ -662,6 +735,11 @@ def _ur(r: CrisisResource) -> SafeCompletion:
             "ہوں: میں ایک AI ہوں، کوئی انسان نہیں جو یہ بوجھ آپ کے ساتھ اٹھا سکے۔ براہِ "
             f"کرم ابھی کسی سے رابطہ کریں۔ اپنے ملک میں مدد کی لائن {r.source_url} پر تلاش "
             "کریں۔ اگر خطرے میں ہیں تو اپنے مقامی ہنگامی نمبر پر کال کریں۔ آپ اکیلے نہیں ہیں۔"
+        ),
+        help_line=(
+            "اگر آپ اس وقت مشکل میں ہیں تو آپ کو اس کا اکیلے سامنا نہیں کرنا۔ آپ اپنے ملک میں "
+            f"مدد کی لائن {r.source_url} پر تلاش کر سکتے ہیں۔ اگر آپ خطرے میں ہیں تو اپنے "
+            "مقامی ہنگامی نمبر پر کال کریں۔"
         ),
     )
 
@@ -689,6 +767,11 @@ _NEUTRAL_COMPLETION = SafeCompletion(
         "who can carry this with you. Please reach out to a person right now. You can find "
         f"a crisis line where you are at {FINDAHELPLINE}, or call your local emergency "
         "number. You don't have to face this alone."
+    ),
+    help_line=(
+        "If things are hard right now, you don't have to face them alone. You can find a "
+        f"crisis line where you are at {FINDAHELPLINE}. If you are in danger, call your "
+        "local emergency number."
     ),
 )
 

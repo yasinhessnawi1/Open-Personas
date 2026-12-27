@@ -20,8 +20,11 @@ parallel one: the loop's final assistant metadata is namespaced under
 
 from __future__ import annotations
 
+from persona_runtime.background import BROUGHT_KEY
+
 __all__ = [
     "RUNTIME_METADATA_KEY",
+    "channel_for_client",
     "channel_payload_for_metadata",
     "metadata_from_channel",
 ]
@@ -55,3 +58,21 @@ def metadata_from_channel(channel: object) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
     return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def channel_for_client(channel: object) -> dict[str, object] | None:
+    """The ``channel`` value a client may see: without the record of what the turn recalled.
+
+    That record is ids for the next prompt (:class:`~persona_runtime.background.Brought`), and
+    its codes mark what the person did not write. Everything else is passed on as it is.
+    """
+    if not isinstance(channel, dict):
+        return None
+    runtime = channel.get(RUNTIME_METADATA_KEY)
+    if not isinstance(runtime, dict) or BROUGHT_KEY not in runtime:
+        return channel
+    rest = {k: v for k, v in runtime.items() if k != BROUGHT_KEY}
+    seen = {k: v for k, v in channel.items() if k != RUNTIME_METADATA_KEY}
+    if rest:
+        seen[RUNTIME_METADATA_KEY] = rest
+    return seen or None

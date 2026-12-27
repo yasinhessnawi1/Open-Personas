@@ -86,7 +86,20 @@ class TurnFailedError(ConnectorError):
     ``TURN_FAILED_MESSAGE``) instead of sending an empty persona reply. The
     ``context`` carries the conversation id + the worker's message, never the
     conversation text.
+
+    ``help_line`` is a second paragraph for the person (R9-493). It is not in the ``context``,
+    because that is logged and the line tells what the message was about.
     """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        context: dict[str, str] | None = None,
+        help_line: str | None = None,
+    ) -> None:
+        super().__init__(message, context=context)
+        self.help_line = help_line
 
 
 class TelegramApiError(ConnectorError):

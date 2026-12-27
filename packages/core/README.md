@@ -242,7 +242,7 @@ turn logging), compose `persona-core` with
   port the host implements; `file_edit` is offered only alongside `file_write`, and an
   edit names the version it read, so a stale one is refused with the current head.
 - **MCP.** A Streamable HTTP MCP client and adapter, plus built in MCP servers
-  (`time` / `calculator` / `filesystem` / `weather`) as thin FastMCP subprocesses,
+  (`time` / `calculator` / `filesystem` / `weather`) as thin MCP server subprocesses,
   indexed by a declarative `mcp_catalog.toml`.
 - **Skills.** Four built in packs: `web_research`, `data_analysis`,
   `document_generation` (one parameterized skill spanning docx, pdf, pptx, xlsx, md,

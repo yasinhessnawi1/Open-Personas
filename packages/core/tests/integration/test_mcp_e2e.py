@@ -2,7 +2,7 @@
 
 Spec 04 shipped the MCP client + adapter; Spec 27's Phase-1 verification proved
 the full path works against a *real* Streamable-HTTP MCP server. This test makes
-that verification a permanent regression guard: a genuine FastMCP server
+that verification a permanent regression guard: a genuine ``MCPServer``
 (separate process, real ``mcp`` SDK, real HTTP) is driven through the in-tree
 :class:`~persona.tools.mcp.client.MCPClient` →
 :class:`~persona.tools.mcp.adapter.MCPToolAdapter` → :class:`ToolResult` path.
@@ -33,15 +33,15 @@ if TYPE_CHECKING:
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
-# A minimal but real FastMCP Streamable-HTTP server. Authored inline so this
+# A minimal but real MCPServer Streamable-HTTP server. Authored inline so this
 # test depends on nothing but the `mcp` SDK (NOT the Spec-27 builtin harness,
 # which is verified separately by its own tests).
 _SERVER_SRC = """
 import sys
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 port = int(sys.argv[1])
-mcp = FastMCP("e2e", host="127.0.0.1", port=port)
+mcp = MCPServer("e2e")
 
 
 @mcp.tool()
@@ -50,7 +50,7 @@ def echo(text: str) -> str:
     return f"echoed:{text}"
 
 
-mcp.run(transport="streamable-http")
+mcp.run(transport="streamable-http", host="127.0.0.1", port=port)
 """
 
 
@@ -75,7 +75,7 @@ def _wait_for_port(port: int, *, timeout_s: float = 20.0) -> None:
 
 @pytest.fixture
 def mcp_server_url() -> Iterator[str]:
-    """Spawn a real FastMCP Streamable-HTTP server; yield its ``/mcp`` URL."""
+    """Spawn a real MCPServer Streamable-HTTP server; yield its ``/mcp`` URL."""
     port = _free_port()
     proc = subprocess.Popen(  # noqa: S603 — fixed argv, trusted interpreter
         [sys.executable, "-c", _SERVER_SRC, str(port)],

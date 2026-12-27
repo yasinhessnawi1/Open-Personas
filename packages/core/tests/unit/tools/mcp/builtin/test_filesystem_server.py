@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 
 def _first_text(call_result: object) -> str:
-    blocks = call_result[0] if isinstance(call_result, tuple) else call_result
+    blocks = call_result.content  # type: ignore[attr-defined]
     for block in blocks:  # type: ignore[union-attr]
         text = getattr(block, "text", None)
         if isinstance(text, str):
@@ -42,7 +42,7 @@ def _sandbox_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 async def test_build_exposes_read_and_write_tools() -> None:
-    server = build("127.0.0.1", 8400)
+    server = build()
     assert server.name == "filesystem"
     names = {t.name for t in await server.list_tools()}
     assert {"read_file", "write_file"} <= names
@@ -50,7 +50,7 @@ async def test_build_exposes_read_and_write_tools() -> None:
 
 @pytest.mark.asyncio
 async def test_write_then_read_round_trips_inside_sandbox(tmp_path: Path) -> None:
-    server = build("127.0.0.1", 8401)
+    server = build()
     await server.call_tool("write_file", {"path": "out/note.txt", "content": "hello sandbox"})
     assert (tmp_path / "out" / "note.txt").read_text() == "hello sandbox"
     read = await server.call_tool("read_file", {"path": "out/note.txt"})
@@ -59,7 +59,7 @@ async def test_write_then_read_round_trips_inside_sandbox(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_write_rejects_parent_traversal_escape(tmp_path: Path) -> None:
-    server = build("127.0.0.1", 8402)
+    server = build()
     with pytest.raises(Exception, match="(?i)sandbox|escape"):
         await server.call_tool("write_file", {"path": "../escape.txt", "content": "x"})
     # The escape file must NOT exist outside the sandbox.
@@ -68,14 +68,14 @@ async def test_write_rejects_parent_traversal_escape(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_write_rejects_deep_traversal_escape() -> None:
-    server = build("127.0.0.1", 8403)
+    server = build()
     with pytest.raises(Exception, match="(?i)sandbox|escape"):
         await server.call_tool("write_file", {"path": "../../../../tmp/pwned.txt", "content": "x"})
 
 
 @pytest.mark.asyncio
 async def test_read_rejects_absolute_path() -> None:
-    server = build("127.0.0.1", 8404)
+    server = build()
     with pytest.raises(Exception, match="(?i)sandbox|absolute"):
         await server.call_tool("read_file", {"path": "/etc/passwd"})
 
@@ -107,7 +107,7 @@ async def test_build_roots_at_filesystem_scope_env_not_shared_root(
     monkeypatch.setenv("PERSONA_TOOLS_SANDBOX_ROOT", str(shared_root))
     monkeypatch.setenv(_SCOPE_ENV, str(scoped_root))
 
-    server = build("127.0.0.1", 8410)
+    server = build()
     await server.call_tool("write_file", {"path": "out/note.txt", "content": "scoped"})
 
     assert (scoped_root / "out" / "note.txt").read_text() == "scoped"
@@ -125,7 +125,7 @@ async def test_build_fails_closed_when_scope_env_absent(
     monkeypatch.setenv("PERSONA_TOOLS_SANDBOX_ROOT", str(shared_root))
     monkeypatch.delenv(_SCOPE_ENV, raising=False)
 
-    server = build("127.0.0.1", 8411)
+    server = build()
     with pytest.raises(Exception, match="(?i)scope|sandbox"):
         await server.call_tool("write_file", {"path": "out/note.txt", "content": "denied"})
     with pytest.raises(Exception, match="(?i)scope|sandbox"):
@@ -143,7 +143,7 @@ async def test_build_never_falls_back_to_shared_root_when_scope_absent(
     monkeypatch.setenv("PERSONA_TOOLS_SANDBOX_ROOT", str(shared_root))
     monkeypatch.delenv(_SCOPE_ENV, raising=False)
 
-    server = build("127.0.0.1", 8412)
+    server = build()
     with pytest.raises(Exception, match="(?i)scope|sandbox"):
         await server.call_tool("write_file", {"path": "leak.txt", "content": "x"})
     assert not (shared_root / "leak.txt").exists()
@@ -158,7 +158,7 @@ async def test_scoped_server_still_rejects_traversal_within_scope(
     scoped_root = tmp_path / "ownerA" / "personaX"
     monkeypatch.setenv(_SCOPE_ENV, str(scoped_root))
 
-    server = build("127.0.0.1", 8413)
+    server = build()
     with pytest.raises(Exception, match="(?i)sandbox|escape"):
         await server.call_tool("write_file", {"path": "../escape.txt", "content": "x"})
     assert not (scoped_root.parent / "escape.txt").exists()

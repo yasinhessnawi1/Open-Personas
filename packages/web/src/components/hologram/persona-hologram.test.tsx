@@ -104,6 +104,15 @@ describe("PersonaHologram", () => {
     expect(createHologram).toHaveBeenCalledOnce();
   });
 
+  it("asks for a whole body where one is wanted", async () => {
+    const { rerender } = render(show());
+    await waitFor(() => expect(createHologram).toHaveBeenCalled());
+    expect(createHologram.mock.lastCall?.[1].body).toBeUndefined();
+    rerender(show({ body: "call" }));
+    await waitFor(() => expect(createHologram).toHaveBeenCalledTimes(2));
+    expect(createHologram.mock.lastCall?.[1].body).toBe("call");
+  });
+
   it("asks for a still picture under reduced motion", async () => {
     let onChange = () => {};
     const motion = {

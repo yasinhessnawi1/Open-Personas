@@ -44,7 +44,13 @@ describe("the hologram picker", () => {
     const names = within(group)
       .getAllByRole("button")
       .map((button) => button.textContent);
-    expect(names).toEqual(["Automatic", "Person", "Robot", "Oak tree", "Star"]);
+    expect(names).toEqual([
+      "Automatic",
+      ...[1, 2, 3, 4, 5, 6].map((number) => `Person ${number}`),
+      "Robot",
+      "Oak tree",
+      "Star",
+    ]);
     expect(tile("Automatic")).toHaveAttribute("aria-pressed", "true");
   });
 

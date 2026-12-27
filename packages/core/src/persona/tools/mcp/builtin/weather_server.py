@@ -1,6 +1,6 @@
 """Built-in ``weather`` MCP server (Spec 27 T9, D-27-2 / D-27-6).
 
-A thin FastMCP Streamable-HTTP server exposing current weather + a short forecast
+A thin ``MCPServer`` Streamable-HTTP server exposing current weather + a short forecast
 via **open-meteo** — free, no API key, no signup (D-27-6). The model supplies a
 location *name* (not a URL), so there is no SSRF surface: the server only ever
 calls the two fixed open-meteo hosts.
@@ -9,8 +9,8 @@ calls the two fixed open-meteo hosts.
 ``PERSONA_MCP_BUILTIN_ENABLED``. open-meteo's free tier is non-commercial; a
 commercial deployment needs a paid open-meteo key or met.no (documented, D-27-6).
 
-Network/lookup failures surface as MCP tool errors (FastMCP maps a raised
-exception to an ``isError`` result) — the persona degrades gracefully.
+Network/lookup failures surface as MCP tool errors (MCPServer maps a raised
+``ToolError`` to an ``isError`` result): the persona degrades gracefully.
 
 Exposed as ``mcp:weather:get_weather``.
 """
@@ -24,7 +24,7 @@ import httpx
 from persona.child_env import OUTBOUND_HTTPS_ENV
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
 __all__ = ["CHILD_ENV", "build", "fetch_weather"]
 
@@ -137,11 +137,12 @@ def _format_report(label: str, data: dict[str, Any], days: int) -> str:
     return "\n".join(lines)
 
 
-def build(host: str, port: int) -> FastMCP:
-    """Build (do not run) the ``weather`` FastMCP server bound to ``host:port``."""
-    from mcp.server.fastmcp import FastMCP
+def build() -> MCPServer:
+    """Build (do not run) the ``weather`` server."""
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 
-    server = FastMCP("weather", host=host, port=port)
+    server = MCPServer("weather")
 
     @server.tool()
     async def get_weather(location: str, days: int = 1) -> str:
@@ -153,6 +154,6 @@ def build(host: str, port: int) -> FastMCP:
             try:
                 return await fetch_weather(client, location, days)
             except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-                raise ValueError(f"weather lookup failed: {exc}") from exc
+                raise ToolError(f"weather lookup failed: {exc}") from exc
 
     return server

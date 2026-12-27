@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { addGlow, type HologramUniforms } from "./material";
+import type { Mouth } from "./mouth";
 import type { Figure } from "./shapes";
 
 const FILE = "/holograms/person.bin";
@@ -33,16 +34,18 @@ function expression(
   time: number,
   level: number,
   state: string,
+  mouth: Mouth | undefined,
 ): Record<string, number> {
   const sinceBlink = time % 4.1;
   const blink = sinceBlink < 0.16 ? Math.sin((sinceBlink / 0.16) * Math.PI) : 0;
   const smile = state === "listening" ? 0.28 : 0.14;
   return {
-    // Loudness only: the mouth opens and rounds with the voice. Real speech
-    // shapes come with the voice call step (HG0.1).
-    viseme_aa: level * 0.7,
-    viseme_O: level * 0.25 * (1 + Math.sin(time * 9)),
-    jawOpen: level * 0.12,
+    // Without a sound to follow, the mouth opens and rounds with the loudness.
+    viseme_aa: (mouth?.open ?? level) * 0.7,
+    viseme_O: mouth
+      ? Math.max(0, -mouth.wide) * 0.7
+      : level * 0.25 * (1 + Math.sin(time * 9)),
+    jawOpen: (mouth?.open ?? level) * 0.12,
     eyeBlinkLeft: blink,
     eyeBlinkRight: blink,
     mouthSmileLeft: smile,
@@ -113,9 +116,9 @@ export async function loadPerson(
   const current: Record<string, number> = {};
   return {
     object,
-    tick({ time, delta, level, state }) {
+    tick({ time, delta, level, state, mouth }) {
       for (const [name, target] of Object.entries(
-        expression(time, level, state),
+        expression(time, level, state, mouth),
       )) {
         const speed = name.startsWith("eye") ? 40 : 16;
         const from = current[name] ?? 0;

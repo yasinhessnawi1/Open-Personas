@@ -1,7 +1,7 @@
 """Lazy per-server supervisor for built-in MCP servers (Spec 27 T4, D-27-3).
 
 Built-in MCP servers (``time`` / ``calculator`` / ``filesystem`` / ``weather``)
-ship as thin FastMCP Streamable-HTTP servers (D-27-2) that run as **subprocesses**
+ship as thin MCPServer Streamable-HTTP servers (D-27-2) that run as **subprocesses**
 of the API process — the MCP protocol is process-separated (D-03-19), and a
 subprocess gives us the same lifecycle discipline as the Spec-12 sandbox.
 

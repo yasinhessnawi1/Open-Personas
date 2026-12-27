@@ -63,7 +63,7 @@ class _Factory:
     def __init__(self, loop: object) -> None:
         self._loop = loop
 
-    async def build_conversation_loop(self, _persona_id: str) -> object:
+    async def build_conversation_loop(self, _persona_id: str, **_kwargs: object) -> object:
         return self._loop
 
     async def build_agentic_loop(self, _persona_id: str, **_k: object) -> object:

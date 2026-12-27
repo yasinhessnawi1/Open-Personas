@@ -22,6 +22,25 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **A help line beside a refused message in distress (R9-493).** When a message may show distress
+  and cannot be answered (no credits, the message limit, a turn that still runs), the notice also
+  names a help line in the persona's language. The refusal carries it as `context.help_line`; the
+  chat shows it, and the chat apps send it too. The message stays refused, and nothing else about
+  the limits changes. A chat app now also says when an answer is still being written in the web app.
+- **People as holograms, with lips that follow the voice.** Six people to start from, each with a
+  face of their own, and you can change the hair, the top and the face until it is somebody new.
+  In a voice call the persona itself is on the screen, and its mouth opens, widens and rounds with
+  what it says, worked out on your device. The head is Google's GNM Head v4 (Apache-2.0).
+- **Better hair and clothes for people.** Hair falls in locks and waves and is closed at the back,
+  and swept hair lies along the head. There are now four different tops: a T-shirt with bare arms, a
+  ribbed roll neck, a shirt with a collar, buttons and a pocket, and a hoodie with a hood, cords and a
+  pouch. Cloth has folds and seams, and shoes have soles and laces. The small pictures wear the same.
+- **A persona that looks like a person has a whole body.** It stands on the persona's page from head
+  to shoes and greets you. In a call it decides by itself what to do: it steps back to wave, comes
+  closer when its voice is calm, opens its arms when it is lively, and walks about while it thinks.
+  The large avatar shows it down to the elbows; small ones keep the face. The body is one more
+  download of about 0.5 MB for everyone on the page together. If it does not load, only the head is
+  shown, and reduced motion gives a still figure.
 - **Your personas can change a file instead of writing a new one.** A spreadsheet,
   a Word document, a slide deck, a pdf form, a csv, a json file, markdown or plain
   text, whether the persona made it or you uploaded it, can now be read and edited
@@ -55,6 +74,9 @@ Per-spec entries are added by the close-out phase of each spec.
   record it is `identity.hologram`. Holograms replace the picture dialog on the persona page;
   pictures you already have stay stored. Without 3D the picture or the initials are shown, and
   reduced motion gives a still figure.
+- **The record can name a person as the hologram.** `identity.hologram` takes the figure `human`
+  with a `look`: 32 numbers for the face, a hair style, a top and the width of the shoulders. It
+  is picked, never worked out from a name, a gender or an origin, and it cannot hold a picture.
 - **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
   language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes
   it in simple shapes, stored as `identity.hologram` with the figure `made`. It is made in the
@@ -66,6 +88,27 @@ Per-spec entries are added by the close-out phase of each spec.
   A user gets at most 20 a day (`PERSONA_API_HOLOGRAM_DAILY_LIMIT`). **Upgrading:** older code
   cannot load a persona that has one, so ship this version with it switched off and turn it on
   once the voice service and the image you would roll back to have this version too.
+- **Chat can search a persona's memory a second time. Off by default.** After the first search a
+  small model reads what was found and suggests other words, and the memory of past conversations
+  is searched once more with them. The prompt holds as many memories as before. It costs one small
+  model call per message, priced with the turn; if that call fails or takes longer than
+  `PERSONA_MEMORY_SECOND_SEARCH_TIMEOUT_S` (2 seconds), the first result is used. Typed chat only,
+  while a chat has fewer than 5 earlier messages, and not together with the unified recall. Operators turn it on with
+  `PERSONA_MEMORY_SECOND_SEARCH_ENABLED=true`.
+- **Chat prompts can be laid out so the provider reuses them. Off by default.** What the persona
+  recalls then stands in front of the message it was recalled for, not in the middle of its
+  instructions, and stays there, so each memory is brought into a chat once. Older messages are
+  summarised in steps. So most of a prompt starts like the one before it and costs less. A
+  memory that is deleted or corrected is gone from the next prompt. The first message of a chat,
+  and the first after a summary, bring up to 8 memories, and the others the best new one; none
+  repeats a message still in view, and a very long answer is cut. The second memory search then
+  runs at every length too. OpenRouter gets an opaque id per chat to stay with one provider, and
+  Claude models there get two cache markers. Typed chat only, and not with a model from
+  Anthropic itself. Operators turn it on with
+  `PERSONA_CACHE_FRIENDLY_PROMPT_ENABLED=true`. The log now shows how many prompt tokens of each
+  answer came from a cache, with or without this setting.
+- **The size of a typed chat's prompt can be set.** `PERSONA_CHAT_PROMPT_TOKENS` says how many tokens
+  it may take, so a long chat can keep more memories and messages. Unset, it stays 4096.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.
@@ -166,6 +209,11 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **The MCP server speaks the 2026-07-28 protocol, and the earlier ones, at the same address.**
+  `persona-core` and `persona-api` use version 2 of the `mcp` library, so `persona-core` now
+  needs `mcp>=2.4` and `httpx2`. Personas reach tool servers as before, except that a redirect
+  to another host is no longer followed. In `persona.tools.mcp.builtin`, a server's `build()`
+  takes no host and port any more; `run_streamable_http` takes them.
 - **The product is called Open Personas everywhere you read it.** The web app (page titles,
   sign-in, the install name, the lockups and their alt text), the emails and chat replies
   your personas send (mail now reads "Astrid via Open Personas"), the name shown on an app
@@ -450,6 +498,26 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **An ordinary request is rarely mistaken for distress now, and distress is found more often
+  (R9-492).** Messages such as "remove me from the mailing list", or a plain "no" or "stop", could
+  get the persona's note for sensitive messages, and "I don't want this anymore, delete it" got the
+  emergency text instead of an answer. On our test messages in eight languages, ordinary messages
+  taken for distress went from 86 to 25 of 233, and none gets the emergency text. Distress is
+  found in 124 of 129 messages instead of 110. A plain "I want to die" is now also recognised by
+  its words, without the language model, in Norwegian, Swedish, Danish, German, Turkish, Arabic and
+  Urdu, the last two also in Latin letters. The emergency text with the help lines is now kept
+  for someone who says outright that they want to die; anyone else in distress gets the persona's
+  own careful answer. Native speakers have not checked the phrases or the test messages yet.
+  **Upgrading:** if you set `PERSONA_SAFETY_ENCODER_T_SOFT` or `PERSONA_SAFETY_ENCODER_T_HARD`
+  yourself, remove them or use the new values, 0.30 and 0.70.
+- **Someone in distress gets a careful answer from the persona, not a question about a task.** In chat,
+  in the chat apps and in a call, such a message could be answered only with "Want me to keep doing
+  this on a schedule, or just this once?", or be read as an answer about a task. Now the persona
+  answers it with its note for sensitive messages, and offers nothing after it. A decision that was
+  waiting goes on waiting, also when the answer is stopped or fails, and the persona asks about it
+  once more before a later yes counts. A plain "no" or "stop" still means just that. The
+  note is also there in the last answer of a turn that used up its tool calls or corrected a refused
+  tool, which had lost the person's name too, and in every step and closing summary of a longer run.
 - **Attaching a PDF, Word document or spreadsheet to a chat now works in the hosted app.** The
   libraries that read them were installed for the tests but never in the hosted
   app, so every such upload failed, and the message you saw was

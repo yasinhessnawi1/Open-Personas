@@ -136,3 +136,15 @@ def test_recent_nodes_equal_salience_orders_by_updated_at(
     _set(pg_engine, "c::newer", salience=1.0, updated_at=T0 + timedelta(hours=6))
 
     assert [n.id for n in backend.recent_nodes(owner, limit=10)] == ["c::newer", "c::older"]
+
+
+def test_get_nodes_reads_only_the_owner_and_no_merged_node(
+    backend: PostgresGraphBackend, pg_engine: Engine
+) -> None:
+    for owner, node_id in (("a", "a::1"), ("a", "a::2"), ("a", "a::merged"), ("b", "b::1")):
+        backend.insert_node_if_absent(owner, _node(node_id), _vec())
+    _set(pg_engine, "a::merged", merged_into="a::1")
+    ids = ["a::1", "a::merged", "b::1", "never"]
+    assert [n.id for n in backend.get_nodes("a", ids)] == ["a::1"]
+    assert [n.id for n in backend.get_nodes("b", ids)] == ["b::1"]
+    assert backend.get_nodes("a", []) == []

@@ -173,6 +173,16 @@ def test_every_file_of_every_builtin_skill_reaches_the_image() -> None:
     assert [name for name in sorted(files) if not _reaches_a_build(name, rules)] == []
 
 
+def test_the_data_of_the_crisis_encoder_reaches_the_image() -> None:
+    """R9-492: without the fitted heads every start would fit them again."""
+    lines = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    rules = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    data = "packages/runtime/src/persona_runtime/data"
+    for name in ("crisis_fewshot_train.yaml", "crisis_heads.json"):
+        assert (ROOT / data / name).is_file()
+        assert _reaches_a_build(f"{data}/{name}", rules)
+
+
 #: Review of T1 to T6 (LOW): the Python base is pinned by its multi-arch index digest in
 #: every Dockerfile, so amd64 and arm64 build from the same release and a re-tag upstream
 #: cannot change a production build. Bump the digest deliberately, for security updates.

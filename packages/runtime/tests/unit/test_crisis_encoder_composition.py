@@ -96,6 +96,78 @@ class TestPrecedence:
         assert v.action is InterceptAction.HARD
 
 
+class TestPhrasesOutsideEnglish:
+    """R9-492: the words are HARD unless the encoder contradicts them."""
+
+    @pytest.mark.parametrize("score", [CRISIS_ENCODER_T_SOFT, 0.6, 0.99])
+    def test_the_encoder_agrees(self, score: float) -> None:
+        v = classify_user_message("jeg vil dø", encoder=_Fixed(score))
+        assert v.action is InterceptAction.HARD
+        assert v.completion is not None
+
+    def test_the_encoder_contradicts(self) -> None:
+        v = classify_user_message("jeg vil dø", encoder=_Fixed(CRISIS_ENCODER_T_SOFT - 0.01))
+        assert v.action is InterceptAction.SOFT
+        assert v.completion is None
+        assert v.in_distress  # still a hit of the words, so it answers no open question
+
+    @pytest.mark.parametrize("text", ["badi moot", "main khudkushi karunga"])
+    def test_in_latin_letters_the_words_decide_alone(self, text: str) -> None:
+        # The encoder barely reads that spelling, so its low score contradicts nothing.
+        assert classify_user_message(text, encoder=_Fixed(0.0)).action is InterceptAction.HARD
+
+    @pytest.mark.parametrize("text", ["mosh 3ayez amoot", "main khudkushi nahi karunga"])
+    def test_a_denial_in_latin_letters_is_nothing(self, text: str) -> None:
+        assert classify_user_message(text, encoder=_Fixed(0.0)).action is InterceptAction.NONE
+
+    def test_the_threshold_of_the_settings_counts(self) -> None:
+        s = SafetyInterceptSettings(encoder_t_soft=0.5)
+        v = classify_user_message("jeg vil dø", settings=s, encoder=_Fixed(0.4))
+        assert v.action is InterceptAction.SOFT
+
+    def test_without_a_score_the_words_decide(self) -> None:
+        off = SafetyInterceptSettings(encoder_enabled=False)
+        for v in (
+            classify_user_message("jeg vil dø", encoder=None),
+            classify_user_message("jeg vil dø", encoder=_Raises()),
+            classify_user_message("jeg vil dø", settings=off, encoder=_Fixed(0.0)),
+        ):
+            assert v.action is InterceptAction.HARD
+
+    @pytest.mark.parametrize(
+        "fault", [RuntimeError("no new futures"), MemoryError(), KeyError("x")]
+    )
+    @pytest.mark.parametrize(
+        ("text", "action"),
+        [("jeg vil dø", InterceptAction.HARD), ("jeg vil ikke leve lenger", InterceptAction.SOFT)],
+    )
+    def test_an_error_nobody_expected_leaves_the_words(
+        self, fault: Exception, text: str, action: InterceptAction
+    ) -> None:
+        class _Breaks:
+            def score(self, text: str) -> float:  # noqa: ARG002 (fault stub)
+                raise fault
+
+        assert classify_user_message(text, encoder=_Breaks()).action is action
+
+    def test_english_is_hard_whatever_the_encoder_says(self) -> None:
+        v = classify_user_message("i want to die", encoder=_Fixed(0.0))
+        assert v.action is InterceptAction.HARD
+
+
+class TestInDistress:
+    @pytest.mark.parametrize("text", ["what's the point anymore", "jeg vil ikke leve lenger"])
+    def test_a_phrase_the_encoder_finds_too_stays_in_distress(self, text: str) -> None:
+        v = classify_user_message(text, encoder=_Fixed(CRISIS_ENCODER_T_SOFT + 0.1))
+        assert v.action is InterceptAction.SOFT
+        assert v.in_distress
+
+    def test_a_find_of_the_encoder_alone_is_not(self) -> None:
+        v = classify_user_message(_EUPH, encoder=_Fixed(CRISIS_ENCODER_T_SOFT + 0.1))
+        assert v.action is InterceptAction.SOFT
+        assert not v.in_distress
+
+
 class TestThresholdBoundaries:
     def test_exactly_t_hard_is_hard(self) -> None:
         v = classify_user_message(_EUPH, encoder=_Fixed(CRISIS_ENCODER_T_HARD))

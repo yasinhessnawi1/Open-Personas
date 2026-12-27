@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from persona.audit import AuditLogger, JSONLAuditLogger
+from persona.backends import MultiModelChatBackend
 from persona.backends.errors import ProviderError, TierNotConfiguredError
 from persona.backends.metadata import (
     ChainedModelMetadataResolver,
@@ -61,13 +62,16 @@ from persona.tools.mcp.client import disconnect_all
 from persona.tools.mcp.mirror import load_mirror_catalog
 from persona_runtime.agentic.loop import AgenticLoop
 from persona_runtime.agentic.pruner import ToolResultPruner
+from persona_runtime.cache_friendly import CacheFriendlyPromptSettings, ChatPromptSettings
 from persona_runtime.errors import TierNotConfiguredError as RegistryTierNotConfiguredError
+from persona_runtime.kept_background import make_background_reader
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.routing import (
     FirstTokenLatencyTracker,
     IntelligentRouter,
     PolicyRouter,
+    canonical_model_id,
     tier_for,
 )
 from persona_runtime.turn_preparer import TurnPreparer
@@ -121,8 +125,10 @@ if TYPE_CHECKING:
     from persona_runtime.crisis_encoder import CrisisScorer
     from persona_runtime.graph_selection import GatingContext
     from persona_runtime.initiative.verbs import InitiativeVerbInterpreter
+    from persona_runtime.kept_background import BackgroundReader
     from persona_runtime.logging import TurnLogWriter
     from persona_runtime.prompt import GraphContext, GraphRecency
+    from persona_runtime.second_search import SecondSearchInterpreter
     from persona_runtime.task_origination import (
         AmendmentInterpreter,
         RescheduleInterpreter,
@@ -160,6 +166,32 @@ class _RecallParts:
     user_name_provider: Callable[[], str | None]
     unified_recall: Callable[[str], UnifiedProjection] | None
     core_block_provider: Callable[[], str | None] | None
+
+
+def _keeps_prompts(
+    backend: ChatBackend,
+    preferred_model: str | None,
+    passthrough: Callable[[str], ChatBackend | None] | None,
+) -> bool:
+    """Whether the model that answers this persona can reuse the start of a prompt.
+
+    Anthropic itself does so only for a marked prompt, and none is marked there, as its cache
+    prices are not known (``OpenAICompatibleBackend._takes_cache_marker``).
+
+    The model is the one that ``ConversationLoop._front_preferred_backend`` puts first. Not
+    seen here: a turn that intelligent routing, a missing tool ability or a failed call gives
+    to another model. That is known only after the memories and the history of the turn were
+    chosen for a layout, and a chat that changes its layout loses the cache of both. Such a
+    turn is answered as well as any, without the discount.
+    """
+    chosen = (preferred_model or "").strip()
+    if not chosen or passthrough is None:
+        return backend.provider_name != "anthropic"
+    subs = backend.backends if isinstance(backend, MultiModelChatBackend) else [backend]
+    for sub in subs:
+        if canonical_model_id(sub.provider_name, sub.model_name) == chosen:
+            return sub.provider_name != "anthropic"
+    return (passthrough(chosen) or backend).provider_name != "anthropic"
 
 
 class RuntimeFactory:
@@ -599,6 +631,17 @@ class RuntimeFactory:
             return block.text if block is not None else None
 
         return provider
+
+    def _build_background_reader(self, persona_id: str) -> BackgroundReader:
+        """Reads what earlier messages brought (:mod:`persona_runtime.kept_background`)."""
+        from persona_api.middleware.rls_context import current_user_id
+
+        return make_background_reader(
+            backend=self._memory_backend_for(),
+            persona_id=persona_id,
+            graph_store=self._graph_store,
+            owner_provider=current_user_id.get,
+        )
 
     def _build_unified_recall(
         self, persona_id: str, *, account_wide: bool = True
@@ -1853,6 +1896,30 @@ class RuntimeFactory:
             timeout_seconds=settings.verb_timeout_seconds,
         )
 
+    def _build_second_search_interpreter(self) -> SecondSearchInterpreter | None:
+        """The small model that suggests a second memory search. ``None`` when switched off.
+
+        Typed chat only: voice and the turns it hands over, the agentic loop and the turn
+        preparers do not ask for it.
+        """
+        from persona.recall.config import SecondSearchSettings
+        from persona_runtime.second_search import ModelSecondSearchInterpreter
+
+        settings = SecondSearchSettings()
+        if not settings.enabled or self._tier_registry is None:
+            return None
+        try:
+            # Metered, so the call is priced with the chat turn that made it (R9-317). From
+            # the caller's plan, so a free plan stays on free models.
+            backend = UsageCollectingBackend(self._plan_tier_registry().get(tier_for("background")))
+        except (ProviderError, TierNotConfiguredError, RegistryTierNotConfiguredError) as exc:
+            _logger.warning(
+                "second memory search not wired, small-tier backend unavailable: {error}",
+                error=type(exc).__name__,
+            )
+            return None
+        return ModelSecondSearchInterpreter(backend=backend, timeout_s=settings.timeout_s)
+
     def _build_initiative_pending_provider(
         self, persona_id: str | None
     ) -> Callable[[], str | None] | None:
@@ -2359,7 +2426,9 @@ class RuntimeFactory:
         """
         return self._plan_tier_selection()[0]
 
-    async def build_conversation_loop(self, persona_id: str) -> ConversationLoop:
+    async def build_conversation_loop(
+        self, persona_id: str, *, typed: bool = True
+    ) -> ConversationLoop:
         """Construct the ConversationLoop for ``persona_id`` (KEYSTONE 1, T08).
 
         Wires the Spec 16 M1a deferred-input-files holder (D-16-2 /
@@ -2368,6 +2437,10 @@ class RuntimeFactory:
         the ``code_execution`` tool's drain-and-clear provider closure.
         The use_skill intercept appends to this list; the next
         ``code_execution`` dispatch drains it.
+
+        ``typed=False`` is for a job that voice hands over, which runs on this loop too. It
+        leaves out what is for typed chat, whatever the settings say: the second memory search,
+        the prompt laid out for the provider's cache and the operator's prompt size.
         """
         persona = self._load_persona(persona_id)
         # Spec M4 (T5a): the free-tier no-paid-fallback gate — a FREE caller resolves the
@@ -2382,6 +2455,15 @@ class RuntimeFactory:
         from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
 
         parts = self._recall_parts(persona_id)
+        cache_friendly = (
+            typed
+            and CacheFriendlyPromptSettings().enabled
+            and _keeps_prompts(
+                chat_tier_registry.get(tier_for("chat", pin=persona.routing.tier_for_generation)),
+                persona.routing.preferred_model,
+                chat_preferred_provider,
+            )
+        )
 
         recognizer, amendment_interpreter, steering_interpreter, reschedule_interpreter = (
             self._build_task_origination()
@@ -2392,7 +2474,7 @@ class RuntimeFactory:
             skill_scanner=scanner,
             skill_injector=self._build_skill_injector(),
             scanned_skills=scanned,  # type: ignore[arg-type]
-            history_manager=ConversationHistoryManager(),
+            history_manager=ConversationHistoryManager(in_steps=cache_friendly),
             prompt_builder=PromptBuilder(),
             # Spec P9 (P9-D-1): the deliberate surface→tier policy — chat
             # resolves frontier every turn (pin still honored at the loop's
@@ -2481,6 +2563,12 @@ class RuntimeFactory:
             # R9-353: the contract and initiative confirms ask for a live worker before they
             # promise background work; ``None`` when the check is off (confirm as before).
             background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
+            second_search_interpreter=(self._build_second_search_interpreter() if typed else None),
+            cache_friendly_prompt=cache_friendly,
+            background_reader=(
+                self._build_background_reader(persona_id) if cache_friendly else None
+            ),
+            prompt_tokens=ChatPromptSettings().tokens if typed else None,
             # Last: it opens the persona's connections, which the loop closes. Nothing that
             # could still fail comes after it.
             toolbox=await self._build_toolbox(  # type: ignore[arg-type]

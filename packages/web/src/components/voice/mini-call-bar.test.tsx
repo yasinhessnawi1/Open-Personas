@@ -88,6 +88,7 @@ function makeSession(over: Partial<CallSession> = {}): CallSession {
     enableAudio: vi.fn(),
     getMicLevel: () => 0,
     getPersonaLevel: () => 0,
+    getPersonaMouth: () => null,
     ...over,
   };
 }

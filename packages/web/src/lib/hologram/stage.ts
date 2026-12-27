@@ -21,6 +21,8 @@ const OUT = `float a = clamp(strength, 0.0, 1.0);
 export function createStage(shared: HologramUniforms): {
   object: THREE.Group;
   tick(time: number): void;
+  /** Room for a person who walks about. */
+  stretch(): void;
 } {
   const object = new THREE.Group();
   const disc = new THREE.Mesh(
@@ -54,13 +56,14 @@ void main() {
     new THREE.ShaderMaterial({
       ...LIGHT,
       uniforms: shared,
-      side: THREE.DoubleSide,
+      // Only the far half: the near one drew its edge across the figure.
+      side: THREE.BackSide,
       vertexShader: `varying float h; varying float facing;
 void main() { h = uv.y; vec4 v = modelViewMatrix * vec4(position, 1.0);
   facing = abs(dot(normalize(normalMatrix * normal), normalize(v.xyz))); gl_Position = projectionMatrix * v; }`,
       fragmentShader: `uniform float level; uniform vec3 tint; varying float h; varying float facing;
 void main() {
-  float strength = pow(1.0 - h, 2.2) * (0.13 + level * 0.1) * smoothstep(0.0, 0.5, facing);
+  float strength = pow(1.0 - h, 2.2) * (0.22 + level * 0.18) * smoothstep(0.0, 0.5, facing);
   ${OUT}
 }`,
     }),
@@ -102,6 +105,10 @@ void main() {
   object.add(disc, beam, motes);
   return {
     object,
+    stretch() {
+      object.scale.set(1.25, 1, 1.25);
+      object.position.y = -0.06;
+    },
     tick(time) {
       motes.rotation.y = time * 0.05;
       motes.material.uniforms.scale.value = Math.min(

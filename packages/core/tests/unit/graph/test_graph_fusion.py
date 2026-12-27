@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from persona.graph.fusion import HybridResult, reciprocal_rank_fusion
+from persona.graph.fusion import HybridResult, fuse_ranked_ids, reciprocal_rank_fusion
 from persona.graph.models import ConceptNode, NodeKind, NodeProvenance
 from persona.schema.chunks import WriteSource
 
@@ -199,3 +199,8 @@ def test_hybrid_result_is_frozen_and_forbids_extra() -> None:
         )
     with pytest.raises(ValidationError):
         r.score = 0.9  # type: ignore[misc]
+
+
+def test_any_ranked_ids_fuse_with_ties_broken_by_id() -> None:
+    fused = fuse_ranked_ids([(["b", "both"], 1.0), (["a", "both"], 1.0)], rrf_k=60)
+    assert fused == [(2.0 / 62, "both"), (1.0 / 61, "a"), (1.0 / 61, "b")]

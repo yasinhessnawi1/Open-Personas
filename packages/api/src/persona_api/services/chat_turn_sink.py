@@ -141,6 +141,7 @@ class MessagesTurnSink:
         edited_from: str | None = None,
         replaces: tuple[str, ...] = (),
         reply: str | None = None,
+        held: dict[str, str] | None = None,
     ) -> str:
         """Persist the user message + an in-progress assistant row at turn START.
 
@@ -179,6 +180,7 @@ class MessagesTurnSink:
         ``reply`` is the whole answer when no turn will run: the help text for a person in
         crisis (R9-403). The assistant row is then ``complete`` from the start, so it never
         takes the one-active-turn slot and a turn still streaming does not stand in its way.
+        ``held`` is a decision that goes on waiting behind that answer.
 
         Raises ``IntegrityError`` if a turn is already streaming for this
         conversation (the partial unique index, D-P1-one-active-turn), and
@@ -234,6 +236,7 @@ class MessagesTurnSink:
                     created_at=now + timedelta(microseconds=1),
                     streaming_status="running" if reply is None else "complete",
                     stream_events=[{"kind": "text", "delta": reply}] if reply else [],
+                    **({"channel": channel_payload_for_metadata(held)} if held else {}),
                 )
             )
             conn.execute(
@@ -348,6 +351,7 @@ class MessagesTurnSink:
         content: str,
         events: list[dict[str, object]],
         tier: str | None = None,
+        held: dict[str, str] | None = None,
     ) -> None:
         """Terminal write. ``status`` ∈ {complete, cancelled, error, interrupted}.
 
@@ -368,6 +372,8 @@ class MessagesTurnSink:
         ``channel`` JSON under ``runtime_metadata`` — the A9-aligned message-attached JSON
         mechanism — so the next turn's conversation reload still sees the pending rail (the
         R4 rail-escape fix). Metadata-free turns leave ``channel`` NULL, byte-identical.
+        ``held`` is the same for a turn that did not complete: the decision that waited while a
+        person in distress wrote, which must not be lost with the answer.
         """
         values: dict[str, object] = {
             "content": content,
@@ -386,6 +392,10 @@ class MessagesTurnSink:
             settle_replacement(conn, message_id=assistant_message_id)
             if channel_payload is not None:
                 conn.execute(reply.values(channel=channel_payload))
+            elif status != "complete" and held:
+                # A hidden reply keeps the note ``settle_replacement`` left on it.
+                shown = messages_t.c.superseded_at.is_(None)
+                conn.execute(reply.where(shown).values(channel=channel_payload_for_metadata(held)))
             if status == "complete":
                 conn.execute(
                     update(conversations_t)

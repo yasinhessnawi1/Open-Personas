@@ -98,6 +98,15 @@ class _InMemoryBackend:
             c for c in self.get_all(persona_id=persona_id, store_kind=store_kind) if c.id in wanted
         ]
 
+    def current_by_ids(
+        self, *, persona_id: str, store_kinds: list[str], ids: list[str]
+    ) -> list[PersonaChunk]:
+        return [
+            chunk
+            for kind in store_kinds
+            for chunk in self.get_by_ids(persona_id=persona_id, store_kind=kind, ids=list(ids))
+        ]
+
     def relink(
         self,
         *,

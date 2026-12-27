@@ -31,6 +31,7 @@ import {
 } from "livekit-client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, type TokenGetter } from "@/lib/api/client";
+import { MOUTH_ANALYSER, type Mouth, mouthReader } from "@/lib/hologram/mouth";
 import {
   applyActivity,
   applyVoiceStateEvent,
@@ -75,6 +76,8 @@ export interface VoiceCall {
   getMicLevel: () => number;
   /** Current persona TTS level 0..1 — the orb polls this (D-V6-1 speaking). */
   getPersonaLevel: () => number;
+  /** Poll the mouth of the persona's voice; `null` while there is no voice. */
+  getPersonaMouth: () => Mouth | null;
 }
 
 interface Analyser {
@@ -102,6 +105,10 @@ export function useVoiceCall(options: UseVoiceCallOptions): VoiceCall {
   const audioElsRef = useRef<HTMLMediaElement[]>([]);
   const micAnalyserRef = useRef<Analyser | null>(null);
   const personaAnalyserRef = useRef<Analyser | null>(null);
+  // Its own analyser: the level is smoothed, and a smoothed mouth is late.
+  const mouthRef = useRef<{ read: () => Mouth; cleanup: () => void } | null>(
+    null,
+  );
   const endedByUserRef = useRef(false);
   const reconnectTriedRef = useRef(false);
   // Synchronous in-flight guard: `roomRef` isn't set until AFTER the async token
@@ -123,6 +130,10 @@ export function useVoiceCall(options: UseVoiceCallOptions): VoiceCall {
     () => micAnalyserRef.current?.calculateVolume() ?? 0,
     [],
   );
+  const getPersonaMouth = useCallback(
+    () => mouthRef.current?.read() ?? null,
+    [],
+  );
   const getPersonaLevel = useCallback(
     () => personaAnalyserRef.current?.calculateVolume() ?? 0,
     [],
@@ -133,6 +144,8 @@ export function useVoiceCall(options: UseVoiceCallOptions): VoiceCall {
     micAnalyserRef.current = null;
     personaAnalyserRef.current?.cleanup();
     personaAnalyserRef.current = null;
+    mouthRef.current?.cleanup();
+    mouthRef.current = null;
     for (const el of audioElsRef.current) {
       el.pause();
       el.srcObject = null;
@@ -324,6 +337,12 @@ export function useVoiceCall(options: UseVoiceCallOptions): VoiceCall {
         audioElsRef.current.push(el);
         personaAnalyserRef.current?.cleanup();
         personaAnalyserRef.current = createAudioAnalyser(track, {});
+        mouthRef.current?.cleanup();
+        const voice = createAudioAnalyser(track, MOUTH_ANALYSER);
+        mouthRef.current = {
+          read: mouthReader(voice.analyser),
+          cleanup: () => void voice.cleanup(),
+        };
       });
       room.on(RoomEvent.DataReceived, (payload: Uint8Array) =>
         handleData(payload),
@@ -439,6 +458,7 @@ export function useVoiceCall(options: UseVoiceCallOptions): VoiceCall {
     enableAudio,
     getMicLevel,
     getPersonaLevel,
+    getPersonaMouth,
   };
 }
 

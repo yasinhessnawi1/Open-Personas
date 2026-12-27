@@ -211,11 +211,11 @@ class TestBuildDefaultToolboxBasics:
 
 @asynccontextmanager
 async def _fake_transport(_url: str, **_kw: Any) -> Any:  # noqa: ANN401
-    yield (MagicMock(name="read"), MagicMock(name="write"), MagicMock(name="sid"))
+    yield (MagicMock(name="read"), MagicMock(name="write"))
 
 
 @asynccontextmanager
-async def _fake_session(_r: Any, _w: Any) -> Any:  # noqa: ANN401
+async def _fake_session(_r: Any, _w: Any, **_kwargs: Any) -> Any:  # noqa: ANN401
     yield SimpleNamespace(
         initialize=AsyncMock(),
         list_tools=AsyncMock(
@@ -224,7 +224,7 @@ async def _fake_session(_r: Any, _w: Any) -> Any:  # noqa: ANN401
                     SimpleNamespace(
                         name="search",
                         description="MCP search",
-                        inputSchema={"type": "object"},
+                        input_schema={"type": "object"},
                     )
                 ]
             )
@@ -241,7 +241,7 @@ class TestBuildDefaultToolboxWithMCP:
         import mcp
         import mcp.client.streamable_http as shttp
 
-        monkeypatch.setattr(shttp, "streamablehttp_client", _fake_transport)
+        monkeypatch.setattr(shttp, "streamable_http_client", _fake_transport)
         monkeypatch.setattr(mcp, "ClientSession", _fake_session)
 
         config = PersonaCoreConfig(
@@ -277,9 +277,9 @@ class TestBuildDefaultToolboxWithMCP:
 
         @asynccontextmanager
         async def _fake_transport_kw(_url: str, **_kw: Any) -> Any:  # noqa: ANN401
-            yield (MagicMock(), MagicMock(), MagicMock())
+            yield (MagicMock(), MagicMock())
 
-        monkeypatch.setattr(shttp, "streamablehttp_client", _fake_transport_kw)
+        monkeypatch.setattr(shttp, "streamable_http_client", _fake_transport_kw)
         monkeypatch.setattr(mcp, "ClientSession", _fake_session)
 
         config = PersonaCoreConfig(tools_sandbox_root=tmp_path)
@@ -361,7 +361,7 @@ class TestBuildDefaultToolboxWithMCP:
 
         import mcp.client.streamable_http as shttp
 
-        monkeypatch.setattr(shttp, "streamablehttp_client", broken_transport)
+        monkeypatch.setattr(shttp, "streamable_http_client", broken_transport)
 
         config = PersonaCoreConfig(
             tools_sandbox_root=tmp_path,
@@ -388,14 +388,14 @@ class TestBuildDefaultToolboxWithMCP:
 @asynccontextmanager
 async def _fake_transport_kw(_url: str, **_kw: Any) -> Any:  # noqa: ANN401
     # Accepts **kwargs so the gateway's headers (bearer) arg is tolerated.
-    yield (MagicMock(), MagicMock(), MagicMock())
+    yield (MagicMock(), MagicMock())
 
 
 def _patch_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     import mcp
     import mcp.client.streamable_http as shttp
 
-    monkeypatch.setattr(shttp, "streamablehttp_client", _fake_transport_kw)
+    monkeypatch.setattr(shttp, "streamable_http_client", _fake_transport_kw)
     monkeypatch.setattr(mcp, "ClientSession", _fake_session)
 
 
@@ -660,7 +660,7 @@ class TestServerGrantExpansion:
             raise RuntimeError(msg)
             yield  # pragma: no cover — unreachable; keeps the contextmanager shape
 
-        monkeypatch.setattr(shttp, "streamablehttp_client", broken_transport)
+        monkeypatch.setattr(shttp, "streamable_http_client", broken_transport)
         monkeypatch.setattr(mcp, "ClientSession", _fake_session)
         config = PersonaCoreConfig(tools_sandbox_root=tmp_path)
         persona = _persona(tools=["mcp:dead", "file_read"])

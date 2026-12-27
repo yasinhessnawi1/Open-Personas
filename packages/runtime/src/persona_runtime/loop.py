@@ -34,6 +34,7 @@ import contextlib
 import hashlib
 import json
 import os
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -45,7 +46,7 @@ from persona.autonomy import policy_for, resolve_autonomy
 from persona.backends.errors import EmptyCompletionError
 from persona.backends.multi_model import MultiModelChatBackend
 from persona.backends.types import reasoning_as_text
-from persona.errors import SkillCompositionDepthError, SkillCycleError
+from persona.errors import PersonaError, SkillCompositionDepthError, SkillCycleError
 from persona.logging import get_logger
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
 from persona.schema.conversation import ConversationMessage
@@ -67,6 +68,13 @@ from persona.tools.builtin.schedule_write import SCHEDULE_BOOK_ONCE_TOOL_NAME
 from persona_runtime.activity import dispatch_with_activity
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.ambiguity import DetectionContext, detect_ambiguity, should_ask
+from persona_runtime.background import (
+    NEW_MEMORIES,
+    CacheFriendlyLayout,
+    brought_in,
+    recalled_in,
+)
+from persona_runtime.cache_friendly import opaque_session_id
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
 from persona_runtime.errors import (
@@ -75,6 +83,14 @@ from persona_runtime.errors import (
     ScheduleTimePassedError,
 )
 from persona_runtime.graph_window import set_recent_window_from_messages
+from persona_runtime.held_decision import (
+    ask_again,
+    decision_waits,
+    hold_decision,
+    hold_suggestion,
+    is_held,
+    still_hold_suggestion,
+)
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
     InitiativeVerbInterpreter,
@@ -83,6 +99,7 @@ from persona_runtime.initiative.verbs import (
 from persona_runtime.initiative.verbs import (
     resolve_verb_for_pending as resolve_initiative_pending,
 )
+from persona_runtime.kept_background import KEPT_BACKGROUND_SHARE, standing_openings
 from persona_runtime.logging import (
     SkillInvocation,
     TurnLog,
@@ -93,7 +110,13 @@ from persona_runtime.proactive_tool_gap import build_tool_gap_question, detect_t
 from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
-from persona_runtime.retrieval import reinforce_recalled, retrieve_context
+from persona_runtime.retrieval import (
+    DEFAULT_RETRIEVE_TOP_K,
+    OwnChat,
+    reinforce_recalled,
+    retrieve_context,
+    search_episodic_again,
+)
 from persona_runtime.routing import (
     FirstTokenLatencyTracker,
     HeuristicRouter,
@@ -112,6 +135,7 @@ from persona_runtime.schedule_claim import (
     detect_schedule_claim,
     render_schedule_correction,
 )
+from persona_runtime.second_search import build_second_query
 from persona_runtime.side_calls import priced_round as _side_priced_round
 from persona_runtime.side_calls import side_call_scope
 from persona_runtime.skill_sections import find_section, read_skill_section
@@ -138,7 +162,15 @@ from persona_runtime.task_origination.reschedule_flow import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+    from collections.abc import (
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Iterable,
+        Iterator,
+        Sequence,
+    )
 
     from persona.audit import AuditLogger
     from persona.backends import ChatBackend, StreamChunk, TokenUsage
@@ -158,6 +190,7 @@ if TYPE_CHECKING:
     from persona_runtime.cost import CostSource
     from persona_runtime.crisis_encoder import CrisisScorer
     from persona_runtime.images import TurnImage
+    from persona_runtime.kept_background import BackgroundReader
     from persona_runtime.logging import TurnLogWriter
     from persona_runtime.prompt import (
         DocumentContext,
@@ -168,7 +201,9 @@ if TYPE_CHECKING:
     )
     from persona_runtime.question_author import QuestionAuthor
     from persona_runtime.questions import ProactiveQuestion
+    from persona_runtime.retrieval import EpisodicSearch
     from persona_runtime.routing import IntelligentRouter, Router
+    from persona_runtime.second_search import SecondSearchInterpreter
     from persona_runtime.task_origination import (
         AmendmentInterpreter,
         RescheduleInterpreter,
@@ -207,23 +242,30 @@ _SUMMARISE_INSTRUCTION = (
 _NO_VISIBLE_TEXT_MARKER = "(No response was generated for this turn.)"
 
 
-def _backend_max_tokens(backend: ChatBackend, *, section_tokens: int = 0) -> int:
+def _backend_max_tokens(
+    backend: ChatBackend, *, section_tokens: int = 0, prompt_tokens: int | None = None
+) -> int:
     """Best-effort context budget for the prompt builder.
 
     The ``ChatBackend`` Protocol does not expose ``max_tokens`` (it's on the
     backend's ``BackendConfig``), so we read it opportunistically and fall back
     to a safe default. The prompt builder treats this as the whole-prompt window.
 
-    ``section_tokens`` is what the skill sections read this turn take up (Spec S4). It comes
-    on top of the default: the builder never drops skill text, so inside that limit every
-    section would push the memory and the earlier messages out. The skill budget
-    (``SKILL_TOTAL_TOKEN_BUDGET``) bounds it. A window a backend states is a real one and
-    is not raised.
+    ``section_tokens`` is what the skill sections read this turn take up (Spec S4), and what
+    the cache-friendly layout adds. It comes on top of the default: the builder never drops
+    skill text, so inside that limit every section would push the memory and the earlier
+    messages out. The skill budget (``SKILL_TOTAL_TOKEN_BUDGET``) bounds it. A window a
+    backend states is a real one and is not raised.
+
+    ``prompt_tokens`` is the operator's own size for the whole prompt, in place of the default.
+    A window that a backend states stays the upper bound.
     """
     value = getattr(backend, "max_tokens", None)
-    if isinstance(value, int) and value > 0:
-        return value
-    return DEFAULT_PROMPT_TOKENS + section_tokens
+    stated = value if isinstance(value, int) and value > 0 else None
+    if prompt_tokens is None:
+        return stated or DEFAULT_PROMPT_TOKENS + section_tokens
+    wanted = prompt_tokens + section_tokens
+    return wanted if stated is None else min(stated, wanted)
 
 
 _ROUTING_SUMMARY_AXES: tuple[str, ...] = ("cost", "quality", "latency")
@@ -353,8 +395,16 @@ def _aggregate_round_usage(round_usages: list[TokenUsage]) -> _AggregatedUsage:
         completion_tokens=completion_tokens,
         total_tokens=prompt_tokens + completion_tokens,
         cost_usd=cost_usd,
+        cached_tokens=_sum_reported(u.cached_tokens for u in round_usages),
+        cache_write_tokens=_sum_reported(u.cache_write_tokens for u in round_usages),
     )
     return _AggregatedUsage(usage=aggregated, mixed_actuals_dropped=mixed)
+
+
+def _sum_reported(counts: Iterable[int | None]) -> int | None:
+    """The sum of the counts that were reported, or ``None`` when none was."""
+    reported = [count for count in counts if count is not None]
+    return sum(reported) if reported else None
 
 
 #: The persona's reply on a confirmed contract (Spec A4). The actual task create happens api-side
@@ -670,6 +720,10 @@ class ConversationLoop:
         core_block_provider: Callable[[], str | None] | None = None,
         cost_source: CostSource | None = None,
         background_work_gate: Callable[[], str | None] | None = None,
+        second_search_interpreter: SecondSearchInterpreter | None = None,
+        cache_friendly_prompt: bool = False,
+        background_reader: BackgroundReader | None = None,
+        prompt_tokens: int | None = None,
     ) -> None:
         self._persona = persona
         self._stores = stores
@@ -739,6 +793,18 @@ class ConversationLoop:
         # the RuntimeFactory wires them (env-gated) once composed.
         self._unified_recall = unified_recall
         self._core_block_provider = core_block_provider
+        # The second memory search (:meth:`_search_again`). ``None`` (the default): a turn
+        # searches once, makes no extra model call and no extra query.
+        self._second_search_interpreter = second_search_interpreter
+        # Build the prompt for the provider's prompt cache (:mod:`.cache_friendly`). The
+        # history manager must then summarise in steps, which whoever builds the loop sees to.
+        self._cache_friendly_prompt = cache_friendly_prompt
+        # Reads again what earlier messages brought, for that prompt. ``None``: each message
+        # stands alone, and what it brings is gone from the next prompt.
+        self._background_reader = background_reader
+        # The size of the whole prompt. ``None``: :data:`DEFAULT_PROMPT_TOKENS`, or the window
+        # the backend states.
+        self._prompt_tokens = prompt_tokens
         # K4 (K4-D-3 / K4-D-X-surfacing-recency-seam): the per-category care text that
         # rides K3's surfacing slot for any injected wellbeing-tagged node. ``None`` (the
         # default) is the reserved no-op — the prompt renders no care text, byte-identical.
@@ -830,6 +896,7 @@ class ConversationLoop:
         # TC0: the turn's finished answer rounds and the call that is open now, on the loop
         # because a stop can end the turn at any await. Reset at every turn start.
         self._turn_answer_rounds: list[PricedRound] = []
+        self._held_if_unfinished: dict[str, str] = {}
         self._open_call: _OpenCall | None = None
         # R9-317: True once the turn starts its answer rounds. From then on the turn
         # reaches write-back, which prices everything, so a side call (a tool's model
@@ -958,6 +1025,7 @@ class ConversationLoop:
         self._turn_side_rounds = ()
         self._turn_compaction_rounds = ()
         self._turn_answer_rounds = []
+        self._held_if_unfinished = {}
         self._open_call = None
         self._turn_answering = False
 
@@ -974,6 +1042,22 @@ class ConversationLoop:
             locale=self._persona.identity.language_default,
             encoder=self._crisis_encoder,
         )
+        # In distress (the words say so) the model answers, with the care directive below. No gate
+        # below may answer instead or read the message as a yes or no, and a decision that is
+        # waiting goes on waiting (``held``). When only the encoder is worried, the message may
+        # well be a plain "no" or "stop": it counts as the answer or command it is, but a gate
+        # that found nothing certain leaves it to the model (``careful``). So does a reply to a
+        # careful answer that held something. None of these gets an offer afterwards.
+        in_distress = safety_verdict.in_distress
+        after_care = is_held(conversation)
+        worried = safety_verdict.action is not InterceptAction.NONE
+        careful = after_care or worried
+        held: dict[str, str] = {}
+        if in_distress:
+            held = hold_decision(conversation, suggestion_waits=self._suggestion_waits())
+        elif careful and self._suggestion_waits():
+            held = hold_suggestion() if worried else still_hold_suggestion(conversation)
+        self._held_if_unfinished = held
         if safety_verdict.action is InterceptAction.HARD and safety_verdict.completion is not None:
             completion_text = safety_verdict.completion.chat_text
             yield _text_chunk(completion_text)
@@ -982,7 +1066,12 @@ class ConversationLoop:
                 ConversationMessage(role="user", content=user_message, created_at=now_hard)
             )
             conversation.messages.append(
-                ConversationMessage(role="assistant", content=completion_text, created_at=now_hard)
+                ConversationMessage(
+                    role="assistant",
+                    content=completion_text,
+                    created_at=now_hard,
+                    metadata=held,
+                )
             )
             # Persist to episodic so history + recall reflect the exchange. No
             # TurnLog: no model ran, so there is no usage/tier telemetry to record.
@@ -1038,16 +1127,41 @@ class ConversationLoop:
         # re-name the topic — the uncanny-concealment failure). The current message rides
         # as the gate's query; the window is the recent prior turns (text content only).
         set_recent_window_from_messages(conversation.messages)
+        searches: list[EpisodicSearch] = []
         context = self._retrieve(
             persona_id,
             user_message,
             history_turns=conversation.turn_count,
             on_recall=(_note_recall if on_event is not None else None),
+            own_chat=(
+                OwnChat.of(conversation, self._history.boundary(conversation))
+                if self._cache_friendly_prompt
+                else None
+            ),
+            on_episodic_search=(
+                searches.append if self._second_search_interpreter is not None else None
+            ),
+        )
+        # The search to do again once no gate can end the turn any more. ``None`` when there
+        # is nothing to gain (no words, or :attr:`EpisodicSearch.worth_repeating` says so), and
+        # for a person in distress, who gets the answer without the extra wait.
+        search_to_repeat = next(
+            (
+                search
+                for search in searches
+                if safety_verdict.action is InterceptAction.NONE
+                and user_message.strip()
+                and search.worth_repeating
+            ),
+            None,
         )
         # Spec K8 (K8-D-5): reinforce the recalled episodic chunks — explicit
         # command, one batched UPDATE, sync on the request's owner-scoped
         # engine; fail-soft inside (a failed reinforcement never breaks a turn).
-        reinforce_recalled(self._stores, persona_id, context)
+        # A turn that searches again reinforces what it ends up showing, after that search. So
+        # does the cache-friendly prompt, which shows only some of it (:func:`recalled_in`).
+        if search_to_repeat is None and not self._cache_friendly_prompt:
+            reinforce_recalled(self._stores, persona_id, context)
         # R9-299: the compaction summary is a paid model call, so its usage is kept and
         # priced with the turn's own rounds at write-back (one charge, one TurnLog row).
         history, compacted, compaction_rounds = await self._manage_history(conversation)
@@ -1060,10 +1174,33 @@ class ConversationLoop:
         # re-prices this figure the same way (:meth:`_side_calls`).
         self.price_turn_so_far()
 
+        # A yes after a careful answer may be about that answer, so a decision held over it is
+        # asked once more instead of approved. Any other reply is about the careful answer.
+        if after_care and is_affirmative_confirmation(user_message):
+            again = ask_again(conversation, suggestion_waits=self._suggestion_waits())
+            if again is not None:
+                question, waiting = again
+                yield _text_chunk(question)
+                now_h = datetime.now(UTC)
+                conversation.messages.append(
+                    ConversationMessage(role="user", content=user_message, created_at=now_h)
+                )
+                conversation.messages.append(
+                    ConversationMessage(
+                        role="assistant", content=question, created_at=now_h, metadata=waiting
+                    )
+                )
+                yield _final_chunk(None)
+                return
+
         # Spec A4 (T9b, criterion 8): steer a LIVE task by saying so. Runs first — "cancel that" /
         # "pause it" is about an existing task, not a new one. Pause/resume apply immediately; a
         # cancel asks a consequence-aware confirmation, so a misheard cancel never kills a task.
-        if self._steering_interpreter is not None and self._task_reader_provider is not None:
+        if (
+            not in_distress
+            and self._steering_interpreter is not None
+            and self._task_reader_provider is not None
+        ):
             pending_cancel = _pending_cancel_task_id(conversation)
             if pending_cancel is not None:
                 if is_affirmative_confirmation(user_message):
@@ -1136,7 +1273,11 @@ class ConversationLoop:
         # steering seam. A pending re-echo + a clean confirm emits ``task_rescheduled``; otherwise a
         # reschedule cue resolves the target (honest — ambiguous lists + asks) and re-echoes the
         # FULL new clause in the user's tz (+ a quiet-hours warn) for confirmation.
-        if self._reschedule_interpreter is not None and self._task_reader_provider is not None:
+        if (
+            not in_distress
+            and self._reschedule_interpreter is not None
+            and self._task_reader_provider is not None
+        ):
             pending_r = _pending_reschedule_event(conversation)
             if pending_r is not None:
                 if is_affirmative_confirmation(user_message):
@@ -1247,7 +1388,13 @@ class ConversationLoop:
         # initiative proposal is a confirmation, not a dial instruction); then the cue-gated
         # conservative dial interpreter. Falls through unchanged on ambiguity — the dial
         # never moves and nothing confirms on a guess.
-        if self._initiative_pending_provider is not None:
+        # A yes or no to a question the persona has just asked is about that question.
+        if (
+            not in_distress
+            and not after_care
+            and not decision_waits(conversation)
+            and self._initiative_pending_provider is not None
+        ):
             resolved = resolve_initiative_pending(user_message, self._initiative_pending_provider())
             if resolved is not None:
                 verb, notice_id = resolved
@@ -1286,7 +1433,11 @@ class ConversationLoop:
                 )
                 yield _final_chunk(None)
                 return
-        if self._initiative_verb_interpreter is not None and detect_initiative_cue(user_message):
+        if (
+            not in_distress
+            and self._initiative_verb_interpreter is not None
+            and detect_initiative_cue(user_message)
+        ):
             with self._side_calls():
                 dial_verb = await self._initiative_verb_interpreter.interpret(user_message)
             if dial_verb is not None:
@@ -1309,8 +1460,8 @@ class ConversationLoop:
         # confirm reply to a pending proposal must be read as a confirmation, not re-analysed
         # for ambiguity. The gate is inert unless a recognizer is wired (additive). It owns the
         # turn when it fires (echo / ask-once / confirm) and otherwise falls through unchanged.
-        if self._standing_recognizer is not None:
-            pending = _pending_contract_draft(conversation)
+        if not in_distress and self._standing_recognizer is not None:
+            pending = None if after_care else _pending_contract_draft(conversation)
             if pending is not None:
                 refusal = (
                     await self._background_work_refusal()
@@ -1402,7 +1553,7 @@ class ConversationLoop:
                 # model turn here is the confabulation door (R4-C1-20). The clarify re-carries
                 # the proposal + the ask-once marker; a SECOND miss releases to ordinary chat
                 # (the user has moved on — no trap).
-                if not _pending_clarify_asked(conversation):
+                if not (careful or _pending_clarify_asked(conversation)):
                     clarify = _render_pending_clarify(pending)
                     yield _text_chunk(clarify)
                     now_cl = datetime.now(UTC)
@@ -1422,8 +1573,8 @@ class ConversationLoop:
                     )
                     yield _final_chunk(None)
                     return
-                # The one clarify is spent → abandon the proposal and fall through to
-                # ordinary chat.
+                # The one clarify is spent, or the person needs an answer and not that question
+                # → abandon the proposal and fall through to ordinary chat.
             else:
                 with self._side_calls():
                     contract = await self._standing_recognizer.recognize(
@@ -1446,7 +1597,11 @@ class ConversationLoop:
                     )
                     yield _final_chunk(None)
                     return
-                if contract.kind is RecognitionKind.ASK_ONCE and contract.question is not None:
+                if (
+                    contract.kind is RecognitionKind.ASK_ONCE
+                    and contract.question is not None
+                    and not careful
+                ):
                     cq = contract.question
                     if on_event is not None:
                         await on_event(
@@ -1483,7 +1638,7 @@ class ConversationLoop:
         # with the care directive below.
         proactive = (
             await self._decide_proactive_question(conversation, user_message, persona_id)
-            if safety_verdict.action is InterceptAction.NONE
+            if not careful
             else None
         )
         if proactive is not None and proactive.question is not None:
@@ -1514,6 +1669,21 @@ class ConversationLoop:
             if proactive is not None and proactive.assumption_nudge is not None
             else []
         )
+
+        # The second memory search comes after every gate, so a turn that a gate answers
+        # does not pay for it.
+        if search_to_repeat is not None:
+            context = await self._search_again(
+                persona_id, user_message, conversation, context, search_to_repeat
+            )
+            if not self._cache_friendly_prompt:
+                reinforce_recalled(self._stores, persona_id, context)
+            recall_trace = [
+                (store, len(context.episodic) if store == "episodic" else count)
+                for store, count in recall_trace
+            ]
+        elif self._second_search_interpreter is not None:
+            _logger.info("memory second search ran={ran} ms={ms} new={new}", ran=0, ms=0, new=0)
 
         # Spec 35 (D-35-4): now that we are committing to compose (past the
         # proactive-question gate), surface the typed-memory recall trace as
@@ -1558,8 +1728,9 @@ class ConversationLoop:
         # a provider miss / already-primary id ⇒ the tier backend is unchanged (fail-open).
         if decision.model_fallback_reason == "preferred_model":
             backend = self._front_preferred_backend(backend, decision.model)
-        max_tokens = _backend_max_tokens(backend)
-        # S4: the prompt tokens of the sections read this turn, their guard included.
+        max_tokens = _backend_max_tokens(backend, prompt_tokens=self._prompt_tokens)
+        # S4: the prompt tokens of the sections read this turn, their guard included, and of
+        # what the cache-friendly layout adds.
         section_tokens = 0
 
         # Mutable per-turn state for the generation sub-loop. ``tool_messages``
@@ -1639,6 +1810,53 @@ class ConversationLoop:
         if self._self_node_sync is not None:
             self._self_node_sync(user_name)
 
+        # One layout for every round of the turn, so the rounds share their start. The rounds
+        # after the first loop (the forced last one, the refusal retry) then need the same
+        # system message and user message too.
+        cache_layout: CacheFriendlyLayout | None = None
+        closing_content: str | list[MessageContent] = user_message
+        if self._cache_friendly_prompt:
+            cache_layout = await self._cache_layout(conversation, history, max_tokens)
+            closing_content = user_prompt_content
+            # What the layout itself takes up is no room lost to memories and messages.
+            section_tokens = cache_layout.own_tokens
+            max_tokens = _backend_max_tokens(
+                backend, section_tokens=section_tokens, prompt_tokens=self._prompt_tokens
+            )
+            # Here every part of the prompt is known, and no gate can end the turn any more. A
+            # turn that made a summary already has the shortest history there is. What earlier
+            # messages brought makes room first (:meth:`PromptBuilder.build`); beside the
+            # messages there must be room for as many memories as the usual prompt has.
+            if not compacted and not self._builder.fits(
+                self._builder.build(
+                    self._persona,
+                    context,
+                    history,
+                    skill_index,
+                    user_prompt_content,
+                    max_tokens=sys.maxsize,
+                    document_context=document_context,
+                    graph_surfacing_guidance=self._graph_surfacing_guidance,
+                    safety_directive=safety_directive,
+                    user_name=user_name,
+                    cache_layout=cache_layout.at_least(DEFAULT_RETRIEVE_TOP_K),
+                ),
+                max_tokens,
+            ):
+                try:
+                    history, compacted, compaction_rounds = await self._manage_history(
+                        conversation, early=True
+                    )
+                except PersonaError as exc:
+                    # The turn can go on without: the builder makes the prompt fit.
+                    _logger.warning(
+                        "early history summary failed error={error}", error=type(exc).__name__
+                    )
+                self._turn_compaction_rounds = compaction_rounds
+            if compacted:
+                cache_layout = cache_layout.model_copy(update={"new_memories": None})
+
+        to_reinforce = cache_layout is not None
         while True:
             prompt_messages = [
                 *self._builder.build(
@@ -1653,9 +1871,16 @@ class ConversationLoop:
                     graph_surfacing_guidance=self._graph_surfacing_guidance,
                     safety_directive=safety_directive,
                     user_name=user_name,
+                    cache_layout=cache_layout,
                 ),
                 *tool_messages,
             ]
+            brought = brought_in(prompt_messages)
+            if cache_layout is not None and to_reinforce:  # once a turn
+                to_reinforce = False
+                reinforce_recalled(
+                    self._stores, persona_id, recalled_in(context, cache_layout, prompt_messages)
+                )
             outcome = _RoundOutcome()
             # Signal "the model is generating this round" so the chat surface can
             # show a working indicator during the gap BEFORE any text or tool
@@ -1789,7 +2014,9 @@ class ConversationLoop:
                                     matched_skill_content or ""
                                 )
                                 max_tokens = _backend_max_tokens(
-                                    backend, section_tokens=section_tokens
+                                    backend,
+                                    section_tokens=section_tokens,
+                                    prompt_tokens=self._prompt_tokens,
                                 )
                                 matched_skill_content = composed.content
                             if composed.record is not None:
@@ -1820,14 +2047,18 @@ class ConversationLoop:
                         context,
                         history,
                         skill_index,
-                        user_message,
+                        closing_content,
                         max_tokens=max_tokens,
                         matched_skill_content=matched_skill_content,
                         document_context=document_context,
                         graph_surfacing_guidance=self._graph_surfacing_guidance,
+                        safety_directive=safety_directive,
+                        user_name=user_name,
+                        cache_layout=cache_layout,
                     ),
                     *tool_messages,
                 ]
+                brought = brought_in(final_prompt)
                 final_outcome = _RoundOutcome()
                 async for delta in self._stream_round_tolerating_empty(
                     backend, final_prompt, final_outcome
@@ -1889,14 +2120,18 @@ class ConversationLoop:
                         context,
                         history,
                         skill_index,
-                        user_message,
+                        closing_content,
                         max_tokens=max_tokens,
                         matched_skill_content=matched_skill_content,
                         document_context=document_context,
                         graph_surfacing_guidance=self._graph_surfacing_guidance,
+                        safety_directive=safety_directive,
+                        user_name=user_name,
+                        cache_layout=cache_layout,
                     ),
                     *tool_messages,
                 ]
+                brought = brought_in(retry_prompt)
                 retry_outcome = _RoundOutcome()
                 async for delta in self._stream_round_tolerating_empty(
                     backend, retry_prompt, retry_outcome
@@ -1994,8 +2229,8 @@ class ConversationLoop:
         # can't do something a known-tool-catalog tool would enable AND the
         # persona's allow-list lacks that tool, we offer one-tap consent via a
         # Spec-21 ProactiveQuestion (emitted below, after write-back). The
-        # pre-generation Spec 21 hook is untouched. One offer per turn.
-        gap_signal = detect_tool_gap(assistant_text, self._toolbox.names())
+        # pre-generation Spec 21 hook is untouched. One offer per turn, none in distress.
+        gap_signal = detect_tool_gap(assistant_text, self._toolbox.names()) if not careful else None
         tool_gap_detected = [gap_signal.tool_name] if gap_signal is not None else []
 
         # Spec 27 T11 (D-27-7): runtime MCP-gap detection — the MCP-layer mirror
@@ -2004,7 +2239,9 @@ class ConversationLoop:
         # it can't do something a catalog MCP server would enable AND the persona
         # has no mcp:<server>: tool, we offer one-tap consent (emitted below).
         mcp_gap_signal = (
-            detect_mcp_gap(assistant_text, self._toolbox.names()) if gap_signal is None else None
+            detect_mcp_gap(assistant_text, self._toolbox.names())
+            if gap_signal is None and not careful
+            else None
         )
         mcp_unavailable_requested = (
             [mcp_gap_signal.server_name] if mcp_gap_signal is not None else []
@@ -2021,7 +2258,7 @@ class ConversationLoop:
         # (the graph can never mint a confabulated "I scheduled it" fact from this turn).
         claim_signal = None if booked else detect_schedule_claim(assistant_text)
         if claim_signal is not None:
-            correction = render_schedule_correction()
+            correction = render_schedule_correction(offer=not careful)
             yield _text_chunk(f"\n\n{correction}")
             assistant_text = f"{assistant_text}\n\n{correction}"
             _logger.info(
@@ -2070,9 +2307,11 @@ class ConversationLoop:
             mcp_unavailable_requested=mcp_unavailable_requested,
         )
         self._last_turn_served = True
+        # Before the memory is written, so the memory of a turn is not older than its messages
+        # (:class:`~persona_runtime.retrieval.OwnChat` relies on it).
+        now = datetime.now(UTC)
         self._write_episodic(persona_id, user_message, assistant_text, conversation.conversation_id)
         self._turn_log_writer.write(turn_log)
-        now = datetime.now(UTC)
         # Persist the multimodal content when the turn carried images (so the
         # stored turn matches what the model saw); the API persistence boundary
         # collapses the list back to its text body + the images JSONB column.
@@ -2080,7 +2319,12 @@ class ConversationLoop:
             ConversationMessage(role="user", content=user_prompt_content, created_at=now)
         )
         conversation.messages.append(
-            ConversationMessage(role="assistant", content=assistant_text, created_at=now)
+            ConversationMessage(
+                role="assistant",
+                content=assistant_text,
+                created_at=now,
+                metadata={**held, **brought},
+            )
         )
 
         # Spec 26 T10: surface the tool-gap consent offer as a follow-up to the
@@ -2109,7 +2353,7 @@ class ConversationLoop:
                     role="assistant",
                     content=gap_question.question,
                     created_at=datetime.now(UTC),
-                    metadata={"tool_gap_offer": gap_signal.tool_name},
+                    metadata={"tool_gap_offer": gap_signal.tool_name, **brought},
                 )
             )
         # Spec 27 T11: the MCP-gap offer (mutually exclusive with the tool-gap
@@ -2137,7 +2381,7 @@ class ConversationLoop:
                     role="assistant",
                     content=mcp_question.question,
                     created_at=datetime.now(UTC),
-                    metadata={"mcp_gap_offer": mcp_gap_signal.server_name},
+                    metadata={"mcp_gap_offer": mcp_gap_signal.server_name, **brought},
                 )
             )
 
@@ -2450,6 +2694,8 @@ class ConversationLoop:
         *,
         history_turns: int,
         on_recall: Callable[[str, int], None] | None = None,
+        on_episodic_search: Callable[[EpisodicSearch], None] | None = None,
+        own_chat: OwnChat | None = None,
     ) -> RetrievedContext:
         """Retrieve per-turn context using the real store signatures (§4.1).
 
@@ -2460,6 +2706,8 @@ class ConversationLoop:
         and recency-augmented episodic recall. ``on_recall`` (Spec 35 D-35-4) is
         forwarded so the chat turn can surface the per-store "thinking /
         remembering" state; ``None`` (the voice turn) keeps retrieval silent.
+        ``on_episodic_search`` is handed what a second search needs (:meth:`_search_again`).
+        ``own_chat`` recalls for a prompt that holds this chat itself.
         """
         return retrieve_context(
             self._stores,
@@ -2470,7 +2718,65 @@ class ConversationLoop:
             graph_retrieval=self._graph_retrieval,
             core_block_provider=self._core_block_provider,
             unified_recall=self._unified_recall,
+            on_episodic_search=on_episodic_search,
+            own_chat=own_chat,
         )
+
+    async def _search_again(
+        self,
+        persona_id: str,
+        user_message: str,
+        conversation: Conversation,
+        context: RetrievedContext,
+        first: EpisodicSearch,
+    ) -> RetrievedContext:
+        """Search the episodic memory once more, with words a small model suggests.
+
+        The model reads the message, the last chat messages and what the first search found.
+        Its words go to the episodic store of this persona only, never to the graph retrieval
+        or its gating, which open sensitive topics on the user's own words. With the unified
+        recall composed there is no separate episodic search, so in this version there is no
+        second one either (this method is then not called).
+
+        Fail-soft: an error, an unusable reply or the time limit leaves ``context`` as the
+        first search made it. A cancelled turn still ends here. The model call is priced with
+        the turn (:meth:`_side_calls`); one cut off at the time limit reports no usage and is
+        not.
+
+        A turn that a gate answers never gets here, and shows no memory: when this search was
+        still to come, such a turn reinforces nothing.
+        """
+        assert self._second_search_interpreter is not None  # noqa: S101 - the caller checked
+        started = time.perf_counter()
+        ran = new = 0
+        try:
+            with self._side_calls():
+                suggestion = await self._second_search_interpreter.suggest(
+                    user_message, conversation.messages, [c.text for c in context.episodic]
+                )
+            if suggestion is None:
+                _logger.warning("memory second search skipped: unusable model reply")
+            else:
+                context, new = search_episodic_again(
+                    self._stores["episodic"],
+                    persona_id,
+                    context,
+                    first,
+                    build_second_query(user_message, suggestion),
+                )
+                ran = 1
+        except Exception as exc:  # noqa: BLE001 - never break a turn; the type only, no text
+            _logger.warning(
+                "memory second search skipped: {error}",
+                error=type(exc).__name__,
+            )
+        _logger.info(
+            "memory second search ran={ran} ms={ms} new={new}",
+            ran=ran,
+            ms=round((time.perf_counter() - started) * 1000),
+            new=new,
+        )
+        return context
 
     @contextlib.contextmanager
     def _side_calls(self) -> Iterator[None]:
@@ -2568,8 +2874,30 @@ class ConversationLoop:
         usage = _estimated_usage(call)
         return replace(_priced_round(call.backend, usage, outcome.served), estimated=True)
 
+    async def _cache_layout(
+        self, conversation: Conversation, history: list[ConversationMessage], max_tokens: int
+    ) -> CacheFriendlyLayout:
+        """The layout of this turn, with what the messages in ``history`` brought."""
+        session_id = opaque_session_id(conversation.conversation_id)
+        standing = await asyncio.to_thread(  # it reads the stores
+            standing_openings,
+            history,
+            session_id=session_id,
+            reader=self._background_reader,
+            render=self._builder.brought_text,
+            budget=max_tokens // KEPT_BACKGROUND_SHARE,
+        )
+        return CacheFriendlyLayout(
+            nonce=self._nonce_source(),
+            session_id=session_id,
+            openings=standing.openings,
+            carried=standing.carried,
+            new_memories=NEW_MEMORIES if any(o.text for o in standing.openings) else None,
+            graph_known=self._graph_retrieval is not None or self._unified_recall is not None,
+        )
+
     async def _manage_history(
-        self, conversation: Conversation
+        self, conversation: Conversation, *, early: bool = False
     ) -> tuple[list[ConversationMessage], bool, tuple[PricedRound, ...]]:
         """Run history management with the pre-computed-summary bridge (D-05-X).
 
@@ -2577,13 +2905,17 @@ class ConversationLoop:
         summary call's usage as a priced round (empty when nothing was summarised).
         The turn prices that round with its own (R9-299): the summary is a provider
         call made because this turn ran, so the owner of the turn pays for it.
+
+        ``early`` takes the next summary step now, for a prompt that has no room for the
+        messages that stand verbatim (:meth:`ConversationHistoryManager.boundary`).
         """
-        compacted = self._will_compact(conversation)
+        compacted = self._will_compact(conversation, early=early)
         precomputed: str | None = None
         compaction_rounds: tuple[PricedRound, ...] = ()
         if compacted:
-            boundary = conversation.turn_count - self._history.keep_recent
-            new_range = list(conversation.messages[conversation.compacted_up_to : boundary])
+            boundary = self._history.boundary(conversation, early=early)
+            start = self._history.first_to_summarise(conversation, boundary)
+            new_range = list(conversation.messages[start:boundary])
             precomputed, compaction_round = await self._summarise(new_range)
             compaction_rounds = (compaction_round,)
 
@@ -2591,18 +2923,15 @@ class ConversationLoop:
             # manage() only calls this when compacting; precomputed is set then.
             return precomputed or ""
 
-        history = self._history.manage(conversation, summariser=_assembler)
+        history = self._history.manage(conversation, summariser=_assembler, early=early)
         return history, compacted, compaction_rounds
 
-    def _will_compact(self, conversation: Conversation) -> bool:
+    def _will_compact(self, conversation: Conversation, *, early: bool = False) -> bool:
         """Replica of manage()'s 'will I summarise this turn?' decision (D-05-X).
 
         Cross-checked against the real manager in test_loop.py across K-1/K/K+1.
         """
-        turn_count = conversation.turn_count
-        if turn_count <= self._history.compact_every:
-            return False
-        boundary = turn_count - self._history.keep_recent
+        boundary = self._history.boundary(conversation, early=early)
         return boundary > conversation.compacted_up_to
 
     async def _summarise(self, messages: list[ConversationMessage]) -> tuple[str, PricedRound]:
@@ -2727,6 +3056,21 @@ class ConversationLoop:
         proportional billing only ever rides a PRICED record. Read-only.
         """
         return self._last_turn_cost_basis
+
+    def _suggestion_waits(self) -> bool:
+        """Whether a suggestion of the persona is open in its ledger."""
+        pending = self._initiative_pending_provider
+        return pending is not None and pending() is not None
+
+    @property
+    def held_if_unfinished(self) -> dict[str, str]:
+        """The decision the current turn holds, for a caller that saves it unfinished.
+
+        A turn that ends well puts it on its answer. One that failed or was stopped has no answer
+        in the conversation, and the row the caller saves for it is then the persona's last
+        message: without this a waiting decision would be lost with it. Empty on most turns.
+        """
+        return self._held_if_unfinished
 
     @property
     def last_turn_served(self) -> bool:
@@ -2934,6 +3278,16 @@ class ConversationLoop:
                 model=exc.context.get("model", backend.model_name),
             )
         self._open_call = None
+        if outcome.usage is not None:
+            _, model = served_identity(backend, outcome.served)
+            _logger.info(
+                "answer round tokens prompt={prompt} cached={cached} written={written} "
+                "model={model}",
+                prompt=outcome.usage.prompt_tokens,
+                cached=outcome.usage.cached_tokens,
+                written=outcome.usage.cache_write_tokens,
+                model=model,
+            )
 
     async def _stream_round(
         self,

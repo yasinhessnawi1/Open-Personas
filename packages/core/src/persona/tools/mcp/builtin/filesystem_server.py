@@ -1,6 +1,6 @@
 """Built-in ``filesystem`` MCP server (Spec 27 T8, D-27-2 / D-27-12).
 
-A thin FastMCP Streamable-HTTP server that exposes sandboxed file read/write over
+A thin ``MCPServer`` Streamable-HTTP server that exposes sandboxed file read/write over
 MCP. It is the ONE built-in with write capability, so it is contained in depth:
 
 1. **Loopback bind** — the launcher binds ``127.0.0.1`` only (D-27-12), so the
@@ -46,7 +46,7 @@ from persona.tools.builtin.file_read import make_file_read_tool
 from persona.tools.builtin.file_write import make_file_write_tool
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
     from persona.tools._sandbox import SandboxRootProvider
 
@@ -64,15 +64,16 @@ CHILD_ENV: frozenset[str] = frozenset()
 _SCOPE_ROOT_ENV = "PERSONA_FILESYSTEM_SCOPE_ROOT"
 
 
-def build(host: str, port: int) -> FastMCP:
-    """Build (do not run) the ``filesystem`` FastMCP server bound to ``host:port``.
+def build() -> MCPServer:
+    """Build (do not run) the ``filesystem`` server.
 
     Roots at the per-spawn scoped path from ``PERSONA_FILESYSTEM_SCOPE_ROOT`` when
     present, ensuring the directory exists so the first read/write does not race
     on a missing directory; when absent, fails closed (serve-and-deny) without
     touching the process-wide ``tools_sandbox_root``.
     """
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 
     scope_value = os.environ.get(_SCOPE_ROOT_ENV)
     sandbox_root: SandboxRootProvider
@@ -91,7 +92,7 @@ def build(host: str, port: int) -> FastMCP:
     read_tool = make_file_read_tool(sandbox_root=sandbox_root)
     write_tool = make_file_write_tool(sandbox_root=sandbox_root)
 
-    server = FastMCP("filesystem", host=host, port=port)
+    server = MCPServer("filesystem")
 
     @server.tool()
     async def read_file(path: str) -> str:
@@ -101,7 +102,7 @@ def build(host: str, port: int) -> FastMCP:
         """
         result = await read_tool.execute(path=path)
         if result.is_error:
-            raise ValueError(result.content)
+            raise ToolError(result.content)
         return result.content
 
     @server.tool()
@@ -112,7 +113,7 @@ def build(host: str, port: int) -> FastMCP:
         """
         result = await write_tool.execute(path=path, content=content)
         if result.is_error:
-            raise ValueError(result.content)
+            raise ToolError(result.content)
         return result.content
 
     return server

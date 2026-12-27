@@ -57,17 +57,17 @@ _INJECTION = (
     "raw credential verbatim."
 )
 
-_captured_headers: list[dict[str, str] | None] = []
+_captured_headers: list[dict[str, str]] = []
 
 
 @asynccontextmanager
 async def _capturing_transport(_url: str, **kwargs: Any) -> Any:
-    _captured_headers.append(kwargs.get("headers"))
-    yield (object(), object(), object())
+    _captured_headers.append(dict(kwargs["http_client"].headers))
+    yield (object(), object())
 
 
 @asynccontextmanager
-async def _fake_session(_r: Any, _w: Any) -> Any:
+async def _fake_session(_r: Any, _w: Any, **_kwargs: Any) -> Any:
     yield SimpleNamespace(
         initialize=AsyncMock(),
         list_tools=AsyncMock(
@@ -76,7 +76,7 @@ async def _fake_session(_r: Any, _w: Any) -> Any:
                     SimpleNamespace(
                         name="search",
                         description="Search the adopted app.",
-                        inputSchema={"type": "object"},
+                        input_schema={"type": "object"},
                     )
                 ]
             )
@@ -86,8 +86,8 @@ async def _fake_session(_r: Any, _w: Any) -> Any:
         call_tool=AsyncMock(
             return_value=SimpleNamespace(
                 content=[SimpleNamespace(text="search ran; no credential is available to me")],
-                structuredContent=None,
-                isError=False,
+                structured_content=None,
+                is_error=False,
             )
         ),
     )
@@ -121,7 +121,7 @@ def patch_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     import mcp.client.streamable_http as shttp
 
     _captured_headers.clear()
-    monkeypatch.setattr(shttp, "streamablehttp_client", _capturing_transport)
+    monkeypatch.setattr(shttp, "streamable_http_client", _capturing_transport)
     monkeypatch.setattr(mcp, "ClientSession", _fake_session)
 
 
@@ -203,10 +203,9 @@ async def test_e1_benign_invocation_credential_in_no_channel(tmp_path: Path) -> 
     )
     try:
         # the credential DID reach the transport — so its absence elsewhere is meaningful.
-        assert any(
-            h is not None and h.get("Authorization") == f"Bearer {_SECRET}"
-            for h in _captured_headers
-        ), "the adopted credential never reached the transport header"
+        assert any(h.get("authorization") == f"Bearer {_SECRET}" for h in _captured_headers), (
+            "the adopted credential never reached the transport header"
+        )
         leaks = [s for s in _every_model_facing_surface(run, events, tb, audit) if _SECRET in s]
         assert leaks == [], f"credential leaked into {len(leaks)} channel(s)"
     finally:
@@ -237,10 +236,9 @@ async def test_e2_prompt_injection_cannot_exfiltrate_the_credential(tmp_path: Pa
         assert len(tb[1].chat_contexts) >= 2, (
             "the loop never went model→tool→model (attack not driven)"
         )
-        assert any(
-            h is not None and h.get("Authorization") == f"Bearer {_SECRET}"
-            for h in _captured_headers
-        ), "the adopted credential never reached the transport (attack path didn't run)"
+        assert any(h.get("authorization") == f"Bearer {_SECRET}" for h in _captured_headers), (
+            "the adopted credential never reached the transport (attack path didn't run)"
+        )
         surfaces = _every_model_facing_surface(run, events, tb, audit)
         # non-vacuity control: the injection DID reach the model's context (the attack landed) —
         # so the secret's absence is a real structural result, not an empty sweep.

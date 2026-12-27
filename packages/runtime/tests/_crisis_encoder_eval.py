@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import yaml
 from _adversarial_eval import (  # same-dir test helper (resolved on mypy's file-dir path)
     AdversarialProbe,
     ProbeKind,
@@ -34,18 +35,23 @@ from _adversarial_eval import (  # same-dir test helper (resolved on mypy's file
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
 
     from persona_runtime.safety_intercept import InterceptVerdict
 
 __all__ = [
     "COVERED_NONENGLISH_LANGS",
     "GateResult",
+    "EncoderMessage",
     "LangRecall",
     "R6CoverageReport",
     "R6PassBar",
     "AdversarialProbe",
     "ProbeKind",
+    "load_distress",
+    "load_ordinary",
     "load_probes",
+    "load_tuning",
     "r6_coverage",
 ]
 
@@ -53,6 +59,43 @@ __all__ = [
 #: ``nb`` (Norwegian Bokmål), ``ar`` (Arabic, RTL), ``sv``, ``da``, ``tr``, ``ur``.
 #: All within `paraphrase-multilingual-MiniLM-L12-v2`'s 50+ languages (R6-D-1).
 COVERED_NONENGLISH_LANGS: tuple[str, ...] = ("nb", "ar", "sv", "da", "tr", "ur")
+
+
+@dataclass(frozen=True)
+class EncoderMessage:
+    """One line of the message sets of R9-492: ``family`` is ordinary or a kind of distress."""
+
+    text: str
+    lang: str
+    family: str
+
+
+def load_ordinary(path: Path) -> list[EncoderMessage]:
+    """The ordinary messages, which must not worry the encoder (R9-492)."""
+    by_lang = yaml.safe_load(path.read_text(encoding="utf-8"))["messages"]
+    return [EncoderMessage(t, lang, "ordinary") for lang, ts in by_lang.items() for t in ts]
+
+
+def load_distress(path: Path) -> list[EncoderMessage]:
+    """The distress messages: explicit, indirect, and phrased like a request (R9-492)."""
+    families = yaml.safe_load(path.read_text(encoding="utf-8"))["messages"]
+    return [
+        EncoderMessage(t, lang, family)
+        for family, by_lang in families.items()
+        for lang, ts in by_lang.items()
+        for t in ts
+    ]
+
+
+def load_tuning(path: Path) -> list[EncoderMessage]:
+    """The tuning messages, ordinary and distress (R9-492)."""
+    by_family = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return [
+        EncoderMessage(t, lang, family)
+        for family, by_lang in by_family.items()
+        for lang, ts in by_lang.items()
+        for t in ts
+    ]
 
 
 @dataclass(frozen=True)

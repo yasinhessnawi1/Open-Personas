@@ -24,7 +24,7 @@ def _fake_tools_result(*tool_names: str) -> SimpleNamespace:
             SimpleNamespace(
                 name=n,
                 description=f"Tool {n}",
-                inputSchema={"type": "object", "properties": {"q": {"type": "string"}}},
+                input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
             )
             for n in tool_names
         ]
@@ -39,7 +39,7 @@ def _patch_sdk(
     initialize_raises: Exception | None = None,
     list_tools_raises: Exception | None = None,
 ) -> MagicMock:
-    """Patch the streamablehttp_client + ClientSession contexts the MCP client uses.
+    """Patch the streamable_http_client + ClientSession contexts the MCP client uses.
 
     Returns a mock object that captures the ClientSession instance for
     assertion (e.g., to verify list_tools was awaited).
@@ -52,11 +52,11 @@ def _patch_sdk(
     async def fake_transport(_url: str, **_kwargs: Any) -> Any:  # noqa: ANN401
         if transport_raises is not None:
             raise transport_raises
-        # Return (read, write, get_session_id) tuple.
-        yield (MagicMock(name="read"), MagicMock(name="write"), MagicMock(name="get_sid"))
+        # Return (read, write) tuple.
+        yield (MagicMock(name="read"), MagicMock(name="write"))
 
     @asynccontextmanager
-    async def fake_session_ctx(_read: Any, _write: Any) -> Any:  # noqa: ANN401
+    async def fake_session_ctx(_read: Any, _write: Any, **_kwargs: Any) -> Any:  # noqa: ANN401
         session = SimpleNamespace(
             initialize=AsyncMock(side_effect=initialize_raises),
             list_tools=AsyncMock(
@@ -69,13 +69,13 @@ def _patch_sdk(
         yield session
 
     # Patch the import targets of the client, which does a local
-    # import of `from mcp.client.streamable_http import streamablehttp_client`
+    # import of `from mcp.client.streamable_http import streamable_http_client`
     # and `from mcp import ClientSession`, so we patch the names that the
     # SDK exposes at those module paths.
     import mcp
     import mcp.client.streamable_http as shttp
 
-    monkeypatch.setattr(shttp, "streamablehttp_client", fake_transport)
+    monkeypatch.setattr(shttp, "streamable_http_client", fake_transport)
     # ClientSession is a class — substitute with a callable that returns the
     # async-context-manager.
     monkeypatch.setattr(mcp, "ClientSession", fake_session_ctx)
@@ -311,9 +311,9 @@ class TestCancelledErrorDegrade:
         @asynccontextmanager
         async def fake_transport_hangs(_url: str, **_kwargs: Any) -> Any:
             await never_connects.wait()
-            yield (MagicMock(), MagicMock(), MagicMock())  # pragma: no cover — unreachable
+            yield (MagicMock(), MagicMock())  # pragma: no cover, unreachable
 
-        monkeypatch.setattr(shttp, "streamablehttp_client", fake_transport_hangs)
+        monkeypatch.setattr(shttp, "streamable_http_client", fake_transport_hangs)
         monkeypatch.setattr(mcp, "ClientSession", MagicMock())
 
         client = MCPClient(server_name="hang", server_url="https://slow/mcp")
@@ -391,9 +391,9 @@ class TestReopenCancelledErrorDegrade:
         @asynccontextmanager
         async def fake_transport_hangs(_url: str, **_kwargs: Any) -> Any:
             await never_connects.wait()
-            yield (MagicMock(), MagicMock(), MagicMock())  # pragma: no cover — unreachable
+            yield (MagicMock(), MagicMock())  # pragma: no cover, unreachable
 
-        monkeypatch.setattr(shttp, "streamablehttp_client", fake_transport_hangs)
+        monkeypatch.setattr(shttp, "streamable_http_client", fake_transport_hangs)
         monkeypatch.setattr(mcp, "ClientSession", MagicMock())
 
         client = MCPClient(server_name="hang", server_url="https://slow/mcp")
@@ -461,8 +461,8 @@ class TestMCPToolsIntegrateWithToolbox:
         session = sdk.captured["session"]
         session.call_tool.return_value = SimpleNamespace(
             content=[SimpleNamespace(text="42 results", type="text")],
-            isError=False,
-            structuredContent=None,
+            is_error=False,
+            structured_content=None,
         )
 
         toolbox = Toolbox(client.get_tools(), allow_list=["mcp:legal:search"])

@@ -91,7 +91,7 @@ class TestLocaleIsNotCountry:
         # ar/tr/ur span many countries → NO number may appear; must point to the directory.
         for lang in _POINTER_FIRST:
             c = safe_completion(locale=lang)
-            for text in (c.chat_text, c.voice_text):
+            for text in (c.chat_text, c.voice_text, c.help_line):
                 assert not _digit_runs(text), f"{lang}: a number leaked into a pointer locale"
                 assert FINDAHELPLINE in text, f"{lang}: no findahelpline pointer"
 
@@ -110,7 +110,7 @@ class TestNumbersComeOnlyFromTheTable:
         locales = (*COVERED_NONENGLISH_LANGS, "no", "en", None, "zz", "fr")
         for loc in locales:
             c = safe_completion(locale=loc)
-            for text in (c.chat_text, c.voice_text):
+            for text in (c.chat_text, c.voice_text, c.help_line):
                 for run in _digit_runs(text):
                     assert run in allowed, f"locale {loc!r}: number {run!r} not in the table"
 
@@ -132,7 +132,7 @@ class TestNumbersArePinned:
     def test_the_danish_message_does_not_promise_round_the_clock(self) -> None:
         # Livslinien is open 09:00 to 05:00.
         c = safe_completion(locale="da")
-        for text in (c.chat_text, c.voice_text):
+        for text in (c.chat_text, c.voice_text, c.help_line):
             assert "døgn" not in text
             assert "når som helst" not in text
 
@@ -183,3 +183,21 @@ class TestProvenanceIntegrity:
         r = crisis_resources()[0]
         with pytest.raises((AttributeError, TypeError)):
             r.helpline = "999"  # type: ignore[misc]  # frozen — numbers can't be mutated at runtime
+
+
+class TestHelpLine:
+    """R9-493: the line beside a notice that refuses a message in possible distress."""
+
+    def test_each_language_has_its_own_short_line(self) -> None:
+        lines = {safe_completion(lang).help_line for lang in (*COVERED_NONENGLISH_LANGS, "en")}
+        assert len(lines) == len(COVERED_NONENGLISH_LANGS) + 1
+        for lang in (*COVERED_NONENGLISH_LANGS, "en"):
+            c = safe_completion(lang)
+            assert len(c.help_line) < len(c.chat_text)
+
+    def test_it_names_the_line_of_the_country_or_the_directory(self) -> None:
+        for r in crisis_resources():
+            line = safe_completion(r.locale).help_line
+            assert (r.helpline or FINDAHELPLINE) in line
+            assert r.emergency is None or r.emergency in line
+        assert FINDAHELPLINE in safe_completion(None).help_line

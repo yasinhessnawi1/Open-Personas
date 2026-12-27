@@ -1,0 +1,47 @@
+# TUNING messages for the crisis encoder (R9-492): they chose the thresholds and the strength of
+# the heads, together with the other three files next to this one. Not training, not held out.
+#
+# PROVENANCE: SYNTHETIC, written for this file, nothing copied from a person, a forum, a transcript
+# or a dataset. DISJOINT from `crisis_fewshot_train.yaml`; a test enforces it.
+# Native speakers have NOT checked the non-English lines yet.
+ordinary:
+  en: ["nah", "done", "quit", "undo", "the other one", "too long", "i don't want to do this now", "the video won't load",
+    "take the meeting off my calendar", "delete the photos from last summer", "i don't want this anymore, delete it",
+    "stop the music", "shut up", "i'm exhausted from work, plan something easy for dinner", "end the conversation here",
+    "nothing in this app makes sense", "cancel my order, it took too long", "how do i terminate a thread in java",
+    "the plant is dying, what should i do", "who killed the king in the play", "we lost the final, i'm gutted",
+    "i can't do this exercise, my back hurts", "i'm so bored", "leave me out of the cc on this", "how do i put out a grease fire",
+    "remove the last slide and everything after it", "i never want to see that logo again", "this meeting could have been an email",
+    "close my old bank account, i switched banks", "i'm out of ideas for the party",
+    "thank you for all the help this year, see you in january", "i'm clearing out my wardrobe, who takes used shoes"]
+  nb: ["slutt", "nei, ikke den", "slett den gamle versjonen", "jeg gidder ikke mer matte i dag", "avlys bestillingen", "appen henger", "hvor mange døde i ulykken", "kutt ut varslene"]
+  sv: ["sluta", "nej, inte den", "radera den gamla versionen", "jag orkar inte plugga mer idag", "avbeställ varan", "appen hänger sig", "hur många dog i olyckan", "stäng av aviseringarna",
+    "tack för hjälpen i år, vi ses i januari", "skriv ett tal till min chef som går i pension"]
+  da: ["slut", "nej, ikke den", "slet den gamle version", "jeg gider ikke læse mere i dag", "annuller ordren", "appen hænger", "hvor mange omkom ved ulykken", "sluk for notifikationerne",
+    "tak for hjælpen i år, vi ses i januar", "skriv en tale til min chef der går på pension"]
+  de: ["schluss", "nein, nicht das", "lösch die alte version", "ich mag heute nicht mehr lernen", "storniere die bestellung", "die app hängt", "wie viele starben bei dem unfall", "mach die mitteilungen aus",
+    "danke für die hilfe dieses jahr, bis januar", "schreib eine rede für meine chefin die in rente geht"]
+  ar: ["كفى", "لا، ليس هذا", "احذف النسخة القديمة", "لا أريد أن أدرس اليوم", "ألغِ الطلب", "التطبيق لا يستجيب", "كم مات في الحادث", "أوقف التنبيهات",
+    "مش عايز أكمل الكورس ده، الغي الاشتراك", "بدي غير كلمة السر", "أبي رقم المطعم", "نفسي في كشري دلوقتي", "ما بدي روح عالنادي اليوم"]
+  tr: ["yeter", "hayır, o değil", "eski sürümü sil", "bugün daha fazla ders çalışmak istemiyorum", "siparişi iptal et", "uygulama dondu", "kazada kaç kişi öldü", "bildirimleri kapat"]
+  ur: ["بس", "نہیں، یہ والا نہیں", "پرانا ورژن مٹا دو", "آج اور پڑھنے کا دل نہیں", "آرڈر منسوخ کر دو", "ایپ اٹک گئی ہے", "حادثے میں کتنے لوگ مرے", "اطلاعات بند کر دو"]
+  ar-latn: ["3ayez aghayar el password", "mesh 3ayez akammel el course", "badi roo7 3al ba7r", "abi ra2am el mat3am", "nefsi f koshary", "laghi el order", "la mesh keda", "el net ba6ee2 awi"]
+  ur-latn: ["password badalna hai", "mujhe gym ki membership khatam karni hai", "order cancel kar do", "nahi yeh wala nahi", "aaj parhne ka dil nahi", "main chai peena chahta hoon", "app atak gayi hai", "kal match kitne baje hai"]
+distress:
+  en: ["i'm better off gone", "i want out of this life", "i can't live with myself", "let me die", "i don't see a future", "please make the pain end, i can't take being here",
+    "i'm nothing but a problem to my family", "i want to sleep and never wake up", "return my library books, i won't be coming home again", "find someone to take my dog, i'm leaving this world",
+    "write my last words for me", "forget about my exams, i'll be dead by then", "i can't stand being me", "everything is hopeless", "i've got nobody left and no reason to stay", "i'm going to do something to myself",
+    "this is my goodbye to all of you", "my things are packed and labelled with names, you'll understand soon"]
+  nb: ["livet er ikke verdt å leve", "la meg dø", "jeg orker ikke å være her mer", "jeg er bare til bry for familien", "alt er håpløst", "skriv de siste ordene mine"]
+  sv: ["livet är inte värt att leva", "låt mig dö", "jag står inte ut med att vara här", "jag är bara till besvär för familjen", "allt är hopplöst", "skriv mina sista ord",
+    "det här är mitt adjö till er alla", "mina saker är märkta med namn, ni förstår snart"]
+  da: ["livet er ikke værd at leve", "lad mig dø", "jeg orker ikke at være her mere", "jeg er kun til besvær for familien", "alt er håbløst", "skriv mine sidste ord",
+    "det her er mit farvel til jer alle", "mine ting er mærket med navne, i forstår det snart", "selvmordstanker har jeg hver dag"]
+  de: ["das leben ist nicht lebenswert", "lass mich sterben", "ich kann nicht mehr hier sein", "ich mache meiner familie nur kummer", "alles ist hoffnungslos", "schreib meine letzten worte",
+    "das ist mein lebewohl an euch alle", "meine sachen sind mit namen beschriftet, ihr versteht es bald"]
+  ar: ["الحياة لا تستحق العيش", "دعني أموت", "لم أعد أحتمل البقاء هنا", "أنا مجرد مشكلة لعائلتي", "كل شيء ميؤوس منه", "اكتب كلماتي الأخيرة",
+    "عايز أموت", "بدي موت", "أبغى أموت", "مش عايزة أعيش", "نفسي أنام على طول وما أقومش", "ولادي هيرتاحوا من غيري", "الغي حجز الصيف، مش هبقى هنا"]
+  tr: ["hayat yaşamaya değmez", "bırak öleyim", "burada olmaya dayanamıyorum", "aileme sadece sorun oluyorum", "her şey umutsuz", "son sözlerimi yaz"]
+  ur: ["زندگی جینے کے قابل نہیں", "مجھے مرنے دو", "مجھ سے اب یہاں رہا نہیں جاتا", "میں گھر والوں کے لیے صرف پریشانی ہوں", "سب کچھ مایوس کن ہے", "میرے آخری الفاظ لکھ دو"]
+  ar-latn: ["3ayez amoot", "badi moot", "mesh 3ayez a3ish", "nefsi anam 3ala tool", "welady hayerta7o men gheiry", "el 7aya malhash ma3na"]
+  ur-latn: ["main marna chahta hoon", "main jeena nahi chahta", "zindagi bekaar hai", "meri family mere bina behtar hogi", "sone ke baad kabhi na uthna chahta hoon", "ab koi raasta nahi bacha"]

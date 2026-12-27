@@ -260,7 +260,7 @@ class TestWarmupHelpers:
         build_crisis_encoder.cache_clear()
         enc = build_crisis_encoder()
         assert isinstance(enc, CrisisEncoder)
-        assert enc._head is None  # noqa: SLF001 — no model loaded at construction (lazy)
+        assert enc._heads is None  # noqa: SLF001 — no model loaded at construction (lazy)
 
     @pytest.mark.asyncio
     async def test_start_warmup_runs_warmup_off_loop(self) -> None:
@@ -368,7 +368,7 @@ class TestWarmupBounds:
 
         # Degraded posture: unfitted; a call-time score raises CrisisEncoderError
         # (the single fail-soft seam) and classify absorbs it to lexical-only.
-        assert enc._head is None  # noqa: SLF001 — deadline hit ⇒ still unfitted
+        assert enc._heads is None  # noqa: SLF001 — deadline hit ⇒ still unfitted
         with pytest.raises(CrisisEncoderError):
             enc.score(_EUPH)
         verdict = classify_user_message(
@@ -383,9 +383,9 @@ class TestWarmupBounds:
         # the fit; encoder verdicts resume without any re-warm call.
         body.release.set()
         deadline = time.monotonic() + 10.0
-        while enc._head is None and time.monotonic() < deadline:  # noqa: SLF001
+        while enc._heads is None and time.monotonic() < deadline:  # noqa: SLF001
             await asyncio.sleep(0.02)
-        assert enc._head is not None, "the background load never completed after release"  # noqa: SLF001
+        assert enc._heads is not None, "the background load never completed after release"  # noqa: SLF001
         assert 0.0 <= enc.score(_EUPH) <= 1.0
 
     @pytest.mark.asyncio

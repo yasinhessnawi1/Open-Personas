@@ -77,7 +77,11 @@ vi.mock("livekit-client", () => ({
   },
   DisconnectReason: { CLIENT_INITIATED: "CLIENT_INITIATED" },
   Track: { Source: { Microphone: "microphone" } },
-  createAudioAnalyser: () => ({ calculateVolume: () => 0, cleanup: vi.fn() }),
+  createAudioAnalyser: () => ({
+    calculateVolume: () => 0,
+    cleanup: vi.fn(),
+    analyser: { fftSize: 1024, frequencyBinCount: 512, context: {} },
+  }),
 }));
 
 // R9-012: the provider refreshes the sidebar at call end via useSidebarRefresh.

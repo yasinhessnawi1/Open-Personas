@@ -50,6 +50,9 @@ class TokenUsage(BaseModel):
             and any absent/malformed value (never a guess). ``0.0`` is a valid
             actual (``:free`` routes). Additive-optional: pre-M2 constructors
             are untouched.
+        cached_tokens: How many of ``prompt_tokens`` the provider read from its prompt
+            cache. ``None`` when it did not say, which is not the same as none.
+        cache_write_tokens: How many of ``prompt_tokens`` it stored there. ``None`` as above.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -58,6 +61,8 @@ class TokenUsage(BaseModel):
     completion_tokens: int = Field(ge=0)
     total_tokens: int = Field(ge=0)
     cost_usd: float | None = Field(default=None, ge=0.0)
+    cached_tokens: int | None = Field(default=None, ge=0)
+    cache_write_tokens: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _total_matches_sum(self) -> TokenUsage:

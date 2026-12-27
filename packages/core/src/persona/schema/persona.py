@@ -296,22 +296,47 @@ class HologramDesign(_HologramRecord):
         return value
 
 
+_FaceNumber = Annotated[float, Field(strict=True, ge=-3.0, le=3.0, allow_inf_nan=False)]
+
+
+class HologramLook(_HologramRecord):
+    """What a ``human`` figure looks like (Spec HG0).
+
+    Someone picks it; it is never worked out from a name, a gender or an origin, and there is
+    no way to make one from a photo. The lists only ever grow: stored personas name them.
+
+    Attributes:
+        face: 32 numbers that move the points of an average head; 0 is the average.
+        hair: The hair style.
+        top: What the figure wears.
+        shoulders: How broad the shoulders are; 1 is the average.
+    """
+
+    face: tuple[_FaceNumber, ...] = Field(min_length=32, max_length=32)
+    hair: Literal["bald", "buzz", "short", "swept", "bob", "long", "curls", "bun"]
+    top: Literal["round", "roll", "shirt", "hoodie"]
+    shoulders: float = Field(default=1.0, strict=True, ge=0.8, le=1.25, allow_inf_nan=False)
+
+
 class PersonaHologram(_HologramRecord):
     """Which 3D figure stands for this persona (Spec HG0).
 
-    A figure is one from the library we made, or ``made``: a :class:`HologramDesign` of
-    simple solids a language model wrote from the persona's identity. Neither can carry a
-    picture, a link or a description for a generator, so no real person can be copied
-    through it. Like :class:`PersonaPresentation` it is never derived from a name.
+    A figure is one from the library we made; ``human``: a person with the
+    :class:`HologramLook` someone picked; or ``made``: a :class:`HologramDesign` of simple
+    solids a language model wrote from the persona's identity. None can carry a picture, a
+    link or a description for a generator, so no real person can be copied through it.
+    Like :class:`PersonaPresentation` it is never derived from a name.
 
     Attributes:
-        figure: The library figure's id, or ``made``. A figure is only ever added here,
+        figure: The library figure's id, ``human`` or ``made``. A figure is only ever added here,
             never renamed or removed: stored personas name it.
         design: The made figure. Needed when ``figure`` is ``made``, refused otherwise.
+        look: The human figure. Needed when ``figure`` is ``human``, refused otherwise.
     """
 
-    figure: Literal["person", "robot", "oak", "star", "made"]
+    figure: Literal["person", "robot", "oak", "star", "human", "made"]
     design: HologramDesign | None = None
+    look: HologramLook | None = None
 
     @model_validator(mode="after")
     def _only_a_made_figure_has_a_design(self) -> PersonaHologram:
@@ -321,6 +346,17 @@ class PersonaHologram(_HologramRecord):
             raise ValueError(msg)
         if self.figure != "made" and self.design is not None:
             msg = "only a made figure has a design"
+            raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _only_a_human_has_a_look(self) -> PersonaHologram:
+        """Keep ``figure`` and ``look`` saying the same thing."""
+        if self.figure == "human" and self.look is None:
+            msg = "a human figure needs a look"
+            raise ValueError(msg)
+        if self.figure != "human" and self.look is not None:
+            msg = "only a human figure has a look"
             raise ValueError(msg)
         return self
 

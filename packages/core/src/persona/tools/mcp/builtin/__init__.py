@@ -1,8 +1,8 @@
 """Built-in MCP servers (Spec 27, D-27-1 / D-27-2).
 
-Persona authors a small set of MCP servers as thin FastMCP apps served over
+Persona authors a small set of MCP servers as thin ``MCPServer`` apps served over
 Streamable HTTP and bound to loopback only. Each server module exposes a
-``build(host, port) -> FastMCP`` factory; this package assembles them into
+``build() -> MCPServer`` factory; this package assembles them into
 :data:`SERVER_BUILDERS`, the registry the ``python -m persona.tools.mcp.builtin``
 entrypoint (:mod:`persona.tools.mcp.builtin.__main__`) and the API launcher
 dispatch against by name.
@@ -48,7 +48,7 @@ __all__ = [
     "serve",
 ]
 
-#: Registry of built-in server name → ``(host, port) -> FastMCP`` builder.
+#: Registry of built-in server name → ``() -> MCPServer`` builder.
 #: Keys MUST match the catalog's authored (``kind="builtin"``) names.
 SERVER_BUILDERS: dict[str, ServerBuilder] = {
     "time": _build_time,

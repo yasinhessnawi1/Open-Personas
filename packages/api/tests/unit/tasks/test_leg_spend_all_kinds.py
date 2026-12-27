@@ -136,14 +136,14 @@ def _mcp_adapter() -> MCPToolAdapter:
     call_tool = AsyncMock(
         return_value=SimpleNamespace(
             content=[SimpleNamespace(text="found", type="text")],
-            isError=False,
-            structuredContent=None,
+            is_error=False,
+            structured_content=None,
         )
     )
     return MCPToolAdapter(
         server_name="crm",
         session=SimpleNamespace(call_tool=call_tool),  # type: ignore[arg-type]
-        tool_def=SimpleNamespace(name="lookup", description="", inputSchema={}),  # type: ignore[arg-type]
+        tool_def=SimpleNamespace(name="lookup", description="", input_schema={}),  # type: ignore[arg-type]
     )
 
 

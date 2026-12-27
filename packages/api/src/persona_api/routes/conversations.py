@@ -55,6 +55,7 @@ from persona_api.services import (
     worker_gate,
 )
 from persona_api.services.approval_reply import answer_approval
+from persona_api.services.message_metadata import channel_for_client
 from persona_api.services.origination_adapters import approvals_page_url
 
 if TYPE_CHECKING:
@@ -133,7 +134,7 @@ def _message_view(m: dict[str, Any]) -> MessageView:
         role=str(m["role"]),
         content=str(m["content"]),
         created_at=m["created_at"],
-        channel=m.get("channel"),
+        channel=channel_for_client(m.get("channel")),
         # Spec 35 D-35-2: persisted routing tier for the per-message chip.
         tier_used=cast("str | None", m.get("tier_used")),
         # Spec P3 (P3-D-2): project the persisted ordered rich event log
@@ -512,6 +513,16 @@ async def post_message(
     )
     if help_text is not None:
         return _help_response(help_text)
+    async with request.app.state.crisis_help.beside_refusal(
+        conversation_id=conversation_id, message=body.content
+    ):
+        return await _send(conversation_id, body, request, user)
+
+
+async def _send(
+    conversation_id: str, body: PostMessageRequest, request: Request, user: AuthenticatedUser
+) -> StreamingResponse:
+    """The send, once the message is no clear crisis. Raises before the stream starts."""
     enforce_rate_limit(request, user.id, "messages")
     # Pre-flight the conversation existence/ownership BEFORE streaming begins, so
     # a missing/cross-tenant conversation returns a clean 404 (RLS-scoped) rather
@@ -670,6 +681,14 @@ async def regenerate_message(
     )
     if help_text is not None:
         return _help_response(help_text)
+    async with request.app.state.crisis_help.beside_refusal(conversation_id=conversation_id):
+        return await _retry(conversation_id, assistant_message_id, request, user)
+
+
+async def _retry(
+    conversation_id: str, assistant_message_id: str, request: Request, user: AuthenticatedUser
+) -> StreamingResponse:
+    """The Retry, once the last message is no clear crisis."""
     enforce_rate_limit(request, user.id, "messages")
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
@@ -728,6 +747,20 @@ async def edit_message(
     )
     if help_text is not None:
         return _help_response(help_text)
+    async with request.app.state.crisis_help.beside_refusal(
+        conversation_id=conversation_id, message=body.content
+    ):
+        return await _edit(conversation_id, message_id, body, request, user)
+
+
+async def _edit(
+    conversation_id: str,
+    message_id: str,
+    body: EditMessageRequest,
+    request: Request,
+    user: AuthenticatedUser,
+) -> StreamingResponse:
+    """The edit, once the new text is no clear crisis."""
     enforce_rate_limit(request, user.id, "messages")
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id

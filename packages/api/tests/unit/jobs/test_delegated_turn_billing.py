@@ -245,7 +245,7 @@ class _Factory:
         self._broken = broken
         self.builds = 0
 
-    async def build_conversation_loop(self, _persona_id: str) -> object:
+    async def build_conversation_loop(self, _persona_id: str, **_kwargs: object) -> object:
         self.builds += 1
         if self._broken:
             raise RuntimeError("no model configured")

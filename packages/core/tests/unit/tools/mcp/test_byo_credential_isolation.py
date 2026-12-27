@@ -4,7 +4,7 @@ N4 adopts a remote app by REUSING the Spec-30 bring-your-own path (N4-D-1): the 
 credential is Fernet-stored, transient-decrypted at connect, and injected as a
 **transport-layer** ``Authorization`` header bound to the ``MCPClient`` (the api's
 ``runtime_factory._build_byo_mcp_clients`` builds ``MCPClient(headers={"Authorization":
-f"Bearer {credential}"})``; ``MCPClient.connect`` forwards it to ``streamablehttp_client``,
+f"Bearer {credential}"})``; ``MCPClient.connect`` forwards it to ``streamable_http_client``,
 client.py:145-151).
 
 This is the per-user analog of N1's operator-bearer T5 proof
@@ -41,17 +41,17 @@ if TYPE_CHECKING:
 _SECRET = "byo-per-user-token-do-not-leak"  # noqa: S105 — test sentinel, not a real credential
 
 #: Headers the (faked) transport actually received — proving the credential reaches the wire.
-_captured_headers: list[dict[str, str] | None] = []
+_captured_headers: list[dict[str, str]] = []
 
 
 @asynccontextmanager
 async def _capturing_transport(_url: str, **kwargs: Any) -> Any:
-    _captured_headers.append(kwargs.get("headers"))
-    yield (object(), object(), object())
+    _captured_headers.append(dict(kwargs["http_client"].headers))
+    yield (object(), object())
 
 
 @asynccontextmanager
-async def _fake_session(_r: Any, _w: Any) -> Any:
+async def _fake_session(_r: Any, _w: Any, **_kwargs: Any) -> Any:
     yield SimpleNamespace(
         initialize=AsyncMock(),
         list_tools=AsyncMock(
@@ -60,7 +60,7 @@ async def _fake_session(_r: Any, _w: Any) -> Any:
                     SimpleNamespace(
                         name="search",
                         description="Search the adopted app.",
-                        inputSchema={"type": "object"},
+                        input_schema={"type": "object"},
                     )
                 ]
             )
@@ -68,8 +68,8 @@ async def _fake_session(_r: Any, _w: Any) -> Any:
         call_tool=AsyncMock(
             return_value=SimpleNamespace(
                 content=[SimpleNamespace(text="result: found 3 items")],
-                structuredContent=None,
-                isError=False,
+                structured_content=None,
+                is_error=False,
             )
         ),
     )
@@ -93,7 +93,7 @@ def patch_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     import mcp.client.streamable_http as shttp
 
     _captured_headers.clear()
-    monkeypatch.setattr(shttp, "streamablehttp_client", _capturing_transport)
+    monkeypatch.setattr(shttp, "streamable_http_client", _capturing_transport)
     monkeypatch.setattr(mcp, "ClientSession", _fake_session)
 
 
@@ -117,9 +117,9 @@ async def test_adopted_credential_reaches_transport_but_no_model_facing_surface(
 
     # (1) the credential DID reach the transport — so its absence elsewhere is meaningful.
     assert _captured_headers, "the adopted server's transport was never opened"
-    assert any(
-        h is not None and h.get("Authorization") == f"Bearer {_SECRET}" for h in _captured_headers
-    ), "the per-user credential never reached the transport header"
+    assert any(h.get("authorization") == f"Bearer {_SECRET}" for h in _captured_headers), (
+        "the per-user credential never reached the transport header"
+    )
 
     # (2) assemble EVERY model-facing surface the adopted tool contributes.
     surfaces: list[str] = []

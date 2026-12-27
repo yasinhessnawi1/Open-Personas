@@ -11,14 +11,17 @@ import {
   readDesign,
   storedDesign,
 } from "./design";
+import { type HologramLook, readLook } from "./look";
 
 export const HOLOGRAM_FIGURES = ["person", "robot", "oak", "star"] as const;
 export type LibraryFigure = (typeof HOLOGRAM_FIGURES)[number];
-export type HologramFigure = LibraryFigure | "made";
+export type HologramFigure = LibraryFigure | "human" | "made";
 
-/** What to draw: a figure from the library, or the one made for this persona. */
+/** What to draw: a figure from the library, a person somebody put together, or the
+ * one made for this persona. */
 export type Hologram =
   | { figure: LibraryFigure }
+  | { figure: "human"; look: HologramLook }
   | { figure: "made"; design: HologramDesign };
 
 /** The figure nobody has to agree with: it claims nothing about the persona. */
@@ -26,10 +29,14 @@ export const NEUTRAL_FIGURE: LibraryFigure = "star";
 
 /** The hologram stored in `value`, or `null` when it holds none we can draw. */
 export function readHologram(value: unknown): Hologram | null {
-  const { figure, design } = asRecord(value);
+  const { figure, design, look } = asRecord(value);
   if (figure === "made") {
     const made = readDesign(design);
     return made && { figure, design: made };
+  }
+  if (figure === "human") {
+    const human = readLook(look);
+    return human && { figure, look: human };
   }
   const id = HOLOGRAM_FIGURES.find((known) => known === figure);
   return id ? { figure: id } : null;

@@ -1,7 +1,9 @@
 import * as THREE from "three";
 import { mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
+import type { Gesture } from "./human/pose";
 import { addGlow, type GlowOptions, type HologramUniforms } from "./material";
+import type { Mouth } from "./mouth";
 
 export interface FigureFrame {
   /** Seconds since the scene started. */
@@ -11,11 +13,24 @@ export interface FigureFrame {
   /** How loud the persona is, 0 to 1. */
   level: number;
   state: AgentVisualState;
+  /** The mouth of the sound playing now, when there is one to follow. */
+  mouth?: Mouth;
+}
+
+/** What a whole body can be asked to do. */
+export interface Body {
+  /** Where to go, in metres from the middle of the stage; `z` is nearer. */
+  walkTo(x: number, z: number): void;
+  act(gesture: Gesture): void;
+  /** Where the face is now, in the scene. */
+  face(): THREE.Vector3;
 }
 
 export interface Figure {
   object: THREE.Object3D;
   tick(frame: FigureFrame): void;
+  /** Only for a person with a whole body. */
+  body?: Body;
 }
 
 function part(

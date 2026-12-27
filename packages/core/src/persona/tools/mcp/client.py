@@ -25,8 +25,12 @@ disconnect / server_unavailable lifecycle events emit audit lines.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from pydantic import ValidationError
 
 from persona.errors import MCPConnectionError, MCPServerUnavailableError
 from persona.logging import get_logger
@@ -35,7 +39,7 @@ from persona.tools.mcp.adapter import MCPToolAdapter
 from persona.tools.mcp.connection import DISCONNECTED, MCPConnection
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 
     from mcp.types import CallToolResult
 
@@ -51,6 +55,75 @@ __all__ = ["MCPClient", "disconnect_all", "load_mcp_clients"]
 
 _logger = get_logger("tools.mcp.client")
 
+_USED_OF_A_TOOL = ("name", "description", "inputSchema", "outputSchema")
+#: How much of a tool's name goes into the log when the tool cannot be read.
+_NAME_IN_LOG = 100
+
+
+def _object_schema(schema: Any) -> Any:  # noqa: ANN401 - whatever the server sent
+    """``schema`` with what a server left out or wrote oddly, where only one thing can be meant.
+
+    No ``type``, or one that also allows null, is an object: arguments always are. An empty list
+    as ``properties`` is how PHP writes an empty object. Anything else stays as it is.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    kind = schema.get("type")
+    if kind is None or (isinstance(kind, list) and "object" in kind):
+        schema = {**schema, "type": "object"}
+    if schema.get("properties") == []:
+        schema = {**schema, "properties": {}}
+    return schema
+
+
+def _is_readable(tool: dict[str, Any]) -> bool:
+    """Whether the library takes a list with this tool in it."""
+    from mcp.types import ListToolsResult
+    from mcp_types.methods import validate_server_result
+    from mcp_types.version import LATEST_HANDSHAKE_VERSION
+
+    listed = {"tools": [tool]}
+    try:
+        validate_server_result("tools/list", LATEST_HANDSHAKE_VERSION, listed)
+        ListToolsResult.model_validate(listed)
+    except ValidationError:
+        return False
+    return True
+
+
+async def _keep_good_tools(
+    server_name: str,
+    message: Any,  # noqa: ANN401 - the library's own
+    call_next: Callable[[Any], Awaitable[Any]],
+) -> Any:  # noqa: ANN401
+    """Middleware of the library: leave out a tool that cannot be read, not the whole server.
+
+    The library refuses the whole list when one tool in it is odd. Its version 1 took nearly
+    everything, so servers like that are in use. A tool whose arguments we would have to guess
+    is left out: the model would call it wrongly.
+    """
+    result = await call_next(message)
+    if message.method != "tools/list" or not isinstance(result.get("tools"), list):
+        return result
+    kept: list[dict[str, Any]] = []
+    for sent in result["tools"]:
+        # What we use of a tool. An odd icon or title is no reason to lose it.
+        tool = {k: sent[k] for k in _USED_OF_A_TOOL if k in sent} if isinstance(sent, dict) else {}
+        for key in ("inputSchema", "outputSchema"):
+            if key in tool:
+                tool[key] = _object_schema(tool[key])
+        name = str(tool.get("name"))[:_NAME_IN_LOG]
+        if not _is_readable(tool) and "outputSchema" in tool:
+            # Only for checking results, and the model never sees it.
+            del tool["outputSchema"]
+            if _is_readable(tool):
+                _logger.warning("mcp tool results go unchecked", server=server_name, tool=name)
+        if _is_readable(tool):
+            kept.append(tool)
+        else:
+            _logger.warning("mcp tool left out: unreadable", server=server_name, tool=name)
+    return {**result, "tools": kept}
+
 
 class MCPClient:
     """MCP client over Streamable HTTP, for one turn, run, step or voice call.
@@ -64,7 +137,7 @@ class MCPClient:
         audit_logger: Optional :class:`ToolAuditLogger` for lifecycle events.
         persona_id: Persona identifier for audit records.
         enforce_ssrf: Spec 30 (D-30-4) — when True, connect through the
-            SSRF-pinned httpx client (:func:`persona.tools.mcp.ssrf.pinned_httpx_client_factory`)
+            SSRF-pinned httpx2 client (:func:`persona.tools.mcp.ssrf.pinned_mcp_client_factory`)
             so the user-supplied URL is resolve-then-pinned + re-validated on
             every request. Set True for **bring-your-own** servers (untrusted
             user URLs). Left False (default) for built-in / operator-configured
@@ -219,27 +292,47 @@ class MCPClient:
         """
         # Import locally so unit tests can patch `mcp.client.streamable_http`
         # without forcing every import of this module to materialise the SDK.
+        import httpx2
         from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
-        from mcp.shared._httpx_utils import create_mcp_http_client
+        from mcp.client.streamable_http import streamable_http_client
+        from mcp.shared._httpx_utils import (
+            MCP_DEFAULT_SSE_READ_TIMEOUT,
+            MCP_DEFAULT_TIMEOUT,
+            create_mcp_http_client,
+        )
 
         old, self._session = self._session, None
         if old is not None:
             await old.close()
         connection = MCPConnection(self._server_name)
-        # Spec 30 (D-30-4): bring-your-own servers connect through the SSRF-pinned httpx
+        # Spec 30 (D-30-4): bring-your-own servers connect through the SSRF-pinned httpx2
         # client so the untrusted user URL is resolve-then-pinned + re-validated on every
         # request. Built-in / operator servers (loopback, trusted) use the SDK default.
         make_client = create_mcp_http_client
         if self._enforce_ssrf:
-            from persona.tools.mcp.ssrf import pinned_httpx_client_factory
+            from persona.tools.mcp.ssrf import pinned_mcp_client_factory
 
-            make_client = pinned_httpx_client_factory
-        connect_kwargs: dict[str, Any] = {"httpx_client_factory": connection.watch(make_client)}
-        if self._headers is not None:
-            connect_kwargs["headers"] = self._headers
+            make_client = pinned_mcp_client_factory
+
+        @asynccontextmanager
+        async def transport() -> AsyncIterator[tuple[Any, Any]]:
+            """The library's transport over a client of our own, closed with it."""
+            async with (
+                connection.watch(make_client)(
+                    headers=self._headers,
+                    timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+                ) as http_client,
+                # No limit for one event: a tool may send back a large picture, and an answer
+                # that is plain JSON has no limit either.
+                streamable_http_client(
+                    self._server_url, http_client=http_client, max_sse_event_size=None
+                ) as streams,
+            ):
+                yield streams
+
         await connection.open(
-            streamablehttp_client(self._server_url, **connect_kwargs), ClientSession
+            transport(),
+            partial(ClientSession, middleware=[partial(_keep_good_tools, self._server_name)]),
         )
         if self._closed:
             # Closed while this connection was being opened (another task's call reopened it).

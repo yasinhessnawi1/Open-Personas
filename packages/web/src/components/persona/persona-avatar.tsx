@@ -106,6 +106,8 @@ export function PersonaAvatar(props: PersonaAvatarProps) {
     <HologramAvatar
       personaId={persona.id}
       name={persona.name}
+      // Smaller than this, a face on half a body is too small to know.
+      half={size === "lg"}
       className={cn(SIZE_CLASSES[size], className)}
       fallback={<PictureOrInitials {...props} />}
     />

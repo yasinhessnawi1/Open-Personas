@@ -159,7 +159,7 @@ class TestOfflineBootDegrades:
                 f"expected the offline cold-cache load to fail fast and WARN within "
                 f"{poll_s:.0f}s (boot took {boot_s:.1f}s); got {loguru_capture}"
             )
-            assert fresh._head is None  # noqa: SLF001 — degraded: unfitted, lexical-only
+            assert fresh._heads is None  # noqa: SLF001 — degraded: unfitted, lexical-only
             # Degraded ≠ down: the app keeps serving while lexical-only.
             assert client.get("/openapi.json").status_code == 200
         # The guarantee, stated from the app's own record rather than a stopwatch: the

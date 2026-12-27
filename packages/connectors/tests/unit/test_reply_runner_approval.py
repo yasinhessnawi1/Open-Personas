@@ -625,3 +625,24 @@ def test_a_person_in_crisis_does_not_wait_for_a_reply_still_being_written(
         return help_text, still_writing, await first
 
     assert asyncio.run(_both()) == (safe_completion(None).chat_text, True, "Tomato soup.")
+
+
+def test_a_person_in_distress_gets_the_model_and_the_question_stays_open(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+) -> None:
+    """ "no, ..." opens like an answer. It got "Just to be sure: should I send the email?"."""
+    assert say("no, i can't go on") == "Tomato soup."
+
+    assert runtime.asked == ["no, i can't go on"]
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
+
+
+def test_an_ordinary_unclear_no_is_still_asked_back(
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+) -> None:
+    assert say("no, wait with it") == _ASKED_AGAIN
+    assert runtime.asked == []

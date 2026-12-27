@@ -4,6 +4,7 @@ import { Lock, Mic, Plus, ShieldCheck, Wrench, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import type { ComponentType } from "react";
 import { HologramPicker } from "@/components/hologram/hologram-picker";
+import { useTriedPeople } from "@/components/hologram/use-tried-people";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 // Spec V6 C2 — the voice-selector contribution (F5/Spec 10 own the screen).
@@ -141,6 +142,8 @@ export function PersonaForm({
   openAll?: boolean;
 }) {
   const t = useTranslations("author");
+  const hologram = chosenHologram(doc);
+  const tried = useTriedPeople(hologram);
   const tApps = useTranslations("apps");
   const tSpecialities = useTranslations("specialities");
   const identity = readIdentity(doc);
@@ -204,10 +207,13 @@ export function PersonaForm({
               {t("figureHint")}
             </p>
             <HologramPicker
-              personaId={identity.name}
+              // One colour for all: with the name's own colour, every letter
+              // typed would draw all the pictures again.
+              personaId="new"
               made={null}
-              value={chosenHologram(doc)}
-              onChange={(hologram) => onChange(writeHologram(doc, hologram))}
+              tried={tried}
+              value={hologram}
+              onChange={(next) => onChange(writeHologram(doc, next))}
               allowAutomatic
             />
           </div>

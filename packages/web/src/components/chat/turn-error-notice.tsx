@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { readRefusal } from "@/lib/api/refusal";
+import { readHelpLine, readRefusal } from "@/lib/api/refusal";
 import { isAnswerDelivered, type TurnError } from "@/lib/chat/turn-error";
 
 /**
@@ -16,17 +16,39 @@ import { isAnswerDelivered, type TurnError } from "@/lib/chat/turn-error";
  * R9-430: a refused message, and a failed turn whose sentence the server marked
  * as meant for people, say why. Any other failure keeps the generic line, which
  * says that the conversation was reloaded only when it was.
+ *
+ * R9-493: a refused message that may show distress brings a help line. It stands
+ * first and calm, not in the colour of an error.
  */
 export function TurnErrorNotice({
-  turnError,
-  cause,
-  reloaded = false,
-}: {
+  over = false,
+  ...failure
+}: FailureProps & {
+  /** What refused the message is over; its help line is not. */
+  over?: boolean;
+}) {
+  const helpLine = readHelpLine(failure.cause);
+  if (!helpLine) return <Reason {...failure} />;
+  return (
+    <div className="flex flex-col gap-2">
+      <p dir="auto" data-slot="help-line" className="text-sm text-foreground">
+        {helpLine}
+      </p>
+      {over && !failure.turnError ? null : (
+        <Reason {...failure} cause={over ? undefined : failure.cause} />
+      )}
+    </div>
+  );
+}
+
+interface FailureProps {
   turnError: TurnError | null;
   /** What the request threw, when it was refused or broke off. */
   cause?: unknown;
   reloaded?: boolean;
-}) {
+}
+
+function Reason({ turnError, cause, reloaded = false }: FailureProps) {
   const t = useTranslations("chat");
   if (turnError && isAnswerDelivered(turnError)) {
     const text =

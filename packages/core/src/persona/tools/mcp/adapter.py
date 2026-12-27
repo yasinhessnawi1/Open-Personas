@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Protocol
 
-import httpx
+import httpx2
 from pydantic import ValidationError
 
 from persona.errors import MCPConnectionError
@@ -51,9 +51,8 @@ _logger = get_logger("tools.mcp.adapter")
 def _is_auth_error(exc: BaseException) -> bool:
     """True iff ``exc`` (or its cause/context chain) is an HTTP 401 (Spec R8, R8-D-5).
 
-    The MCP SDK surfaces a transport 401 wrapped in its own error types, so walk the
-    ``__cause__``/``__context__`` chain and check for a ``response.status_code == 401``,
-    a ``status_code == 401`` attribute, or a ``401``/``Unauthorized`` marker in the text.
+    Only the status counts, never the text of an error. The call is sent again after this, and
+    a tool that did its work can also fail with a text that says 401.
     """
     seen: set[int] = set()
     cur: BaseException | None = exc
@@ -64,9 +63,6 @@ def _is_auth_error(exc: BaseException) -> bool:
             return True
         if getattr(cur, "status_code", None) == 401:
             return True
-        text = str(cur)
-        if "401" in text or "Unauthorized" in text:
-            return True
         cur = cur.__cause__ or cur.__context__
     return False
 
@@ -74,22 +70,24 @@ def _is_auth_error(exc: BaseException) -> bool:
 def _plain_text(exc: BaseException) -> str:
     """What the persona is told about a call that failed.
 
-    An ``httpx`` error is never passed on as it is worded: it holds the full address of the
+    An ``httpx2`` error is never passed on as it is worded: it holds the full address of the
     server, and people's servers often carry their key in the address.
     """
     if isinstance(exc, MCPConnectionError):
         return str(exc)
-    if isinstance(exc, httpx.HTTPStatusError):
+    if isinstance(exc, httpx2.HTTPStatusError):
         status = f"{exc.response.status_code} {exc.response.reason_phrase}".strip()
         return f"MCP server answered {status}"
-    if isinstance(exc, httpx.TimeoutException | TimeoutError):
+    if isinstance(exc, httpx2.TimeoutException | TimeoutError):
         return "MCP server did not answer in time"
     if isinstance(exc, ValidationError):
         return "MCP server sent an answer that could not be read"
     err_type = type(exc).__name__
     # Disconnection-like errors get the canonical message.
     disconnect_markers = ("ClosedResource", "BrokenResource", "EndOfStream", "Disconnect")
-    if isinstance(exc, httpx.HTTPError) or any(marker in err_type for marker in disconnect_markers):
+    if isinstance(exc, httpx2.HTTPError) or any(
+        marker in err_type for marker in disconnect_markers
+    ):
         return DISCONNECTED
     return f"{err_type}: {exc}"
 
@@ -136,9 +134,9 @@ class MCPToolAdapter:
         # accept either properties or plain attributes.
         self.name = f"mcp:{server_name}:{tool_def.name}"
         self.description = tool_def.description or ""
-        # MCP gives us a JSON-Schema dict (`inputSchema`). Anthropic + OpenAI
+        # MCP gives us a JSON-Schema dict (``inputSchema`` on the wire). Anthropic + OpenAI
         # accept this dialect directly (research §3.5 / §4.2).
-        self.parameters_schema: dict[str, Any] = dict(tool_def.inputSchema or {})
+        self.parameters_schema: dict[str, Any] = dict(tool_def.input_schema or {})
 
     async def execute(self, **kwargs: Any) -> ToolResult:  # noqa: ANN401
         try:
@@ -198,7 +196,7 @@ class MCPToolAdapter:
 
         content = "\n".join(text_parts) if text_parts else ""
         data: dict[str, Any] | None = None
-        structured = getattr(result, "structuredContent", None)
+        structured = getattr(result, "structured_content", None)
         if structured:
             data = dict(structured) if isinstance(structured, dict) else {"value": structured}
 
@@ -206,5 +204,5 @@ class MCPToolAdapter:
             tool_name=self.name,
             content=content,
             data=data,
-            is_error=bool(getattr(result, "isError", False)),
+            is_error=bool(getattr(result, "is_error", False)),
         )

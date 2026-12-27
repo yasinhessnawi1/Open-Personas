@@ -47,6 +47,7 @@ import {
   useState,
 } from "react";
 import { useAuth } from "@/auth";
+import type { Mouth } from "@/lib/hologram/mouth";
 import { useSidebarRefresh } from "@/lib/hooks/use-sidebar-refresh";
 import {
   clearPersistedCall,
@@ -151,6 +152,8 @@ export interface CallSession {
   getMicLevel: () => number;
   /** Current persona TTS level 0..1 — the orb polls this. */
   getPersonaLevel: () => number;
+  /** Poll the mouth of the persona's voice; `null` while there is no voice. */
+  getPersonaMouth: () => Mouth | null;
 }
 
 const CallSessionContext = createContext<CallSession | null>(null);
@@ -204,6 +207,7 @@ export function CallSessionProvider({
     enableAudio,
     getMicLevel,
     getPersonaLevel,
+    getPersonaMouth,
   } = call;
 
   // Fire the pending start once the new target is live in the hook's options.
@@ -470,6 +474,7 @@ export function CallSessionProvider({
       enableAudio,
       getMicLevel,
       getPersonaLevel,
+      getPersonaMouth,
     }),
     [
       call.state,
@@ -494,6 +499,7 @@ export function CallSessionProvider({
       enableAudio,
       getMicLevel,
       getPersonaLevel,
+      getPersonaMouth,
     ],
   );
 

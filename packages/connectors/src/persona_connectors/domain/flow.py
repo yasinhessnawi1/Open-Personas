@@ -521,5 +521,6 @@ def _failure_text(exc: Exception) -> str:
     context = getattr(exc, "context", None)
     if not isinstance(context, dict) or context.get("user_facing") != "true":
         return TURN_FAILED_MESSAGE
-    detail = str(context.get("detail") or "").strip()
-    return detail or TURN_FAILED_MESSAGE
+    detail = str(context.get("detail") or "").strip() or TURN_FAILED_MESSAGE
+    help_line = getattr(exc, "help_line", None)
+    return f"{detail}\n\n{help_line}" if help_line else detail

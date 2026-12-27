@@ -31,3 +31,8 @@ export function readRefusal(error: unknown, tooMany: string): Refusal | null {
   }
   return error.isRateLimited ? { message: tooMany } : null;
 }
+
+/** The help line the API puts beside a refused message that may show distress (R9-493). */
+export function readHelpLine(error: unknown): string | null {
+  return error instanceof ApiError ? (error.context?.help_line ?? null) : null;
+}

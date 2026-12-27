@@ -1,6 +1,6 @@
 """Built-in ``time`` MCP server (Spec 27 T6, D-27-2).
 
-A thin FastMCP Streamable-HTTP server that exposes the in-tree ``datetime`` tool
+A thin ``MCPServer`` Streamable-HTTP server that exposes the in-tree ``datetime`` tool
 over MCP. It does NOT re-implement date logic: it delegates to
 :func:`persona.tools.builtin.datetime.make_datetime_tool` (the Spec-26
 stdlib + ``tzdata`` implementation) and maps its :class:`ToolResult` to the MCP
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Literal
 from persona.tools.builtin.datetime import make_datetime_tool
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
 __all__ = ["CHILD_ENV", "build"]
 
@@ -30,11 +30,12 @@ CHILD_ENV: frozenset[str] = frozenset()
 _DATETIME_TOOL = make_datetime_tool()
 
 
-def build(host: str, port: int) -> FastMCP:
-    """Build (do not run) the ``time`` FastMCP server bound to ``host:port``."""
-    from mcp.server.fastmcp import FastMCP
+def build() -> MCPServer:
+    """Build (do not run) the ``time`` server."""
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 
-    server = FastMCP("time", host=host, port=port)
+    server = MCPServer("time")
 
     @server.tool()
     async def datetime(
@@ -62,9 +63,9 @@ def build(host: str, port: int) -> FastMCP:
             end=end,
         )
         if result.is_error:
-            # Surface as an MCP tool error (FastMCP maps a raised exception to an
+            # Surface as an MCP tool error (MCPServer maps a raised ToolError to an
             # isError result; the adapter turns that back into ToolResult.is_error).
-            raise ValueError(result.content)
+            raise ToolError(result.content)
         return result.content
 
     return server
