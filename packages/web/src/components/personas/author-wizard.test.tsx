@@ -211,7 +211,8 @@ describe("AuthorWizard — prebuilt starter → quick-edit", () => {
     fireEvent.click(bySlot(container, "quick-create"));
     const reason = await findByRole("alert");
     expect(reason.textContent).toBe("That name is too long.");
-    expect(document.activeElement).toBe(reason);
+    // The focus moves just after the element appears.
+    await waitFor(() => expect(document.activeElement).toBe(reason));
   });
 
   it("carries quick edits into the full editor (Open full editor)", () => {
@@ -460,7 +461,8 @@ describe("AuthorWizard: a refused draft says why (R9-430)", () => {
     // The button that was pressed was gone while it drafted, so the focus was lost.
     const reason = await findByRole("alert");
     expect(reason.textContent).toBe(messages.author.authorLost);
-    expect(document.activeElement).toBe(reason);
+    // The focus moves just after the element appears.
+    await waitFor(() => expect(document.activeElement).toBe(reason));
   });
 });
 
