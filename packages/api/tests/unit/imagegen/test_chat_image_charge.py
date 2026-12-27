@@ -243,13 +243,14 @@ class _Ledger:
         self._leave("capture_up_to_idempotent")
         return taken, self.balance
 
-    def grant_idempotent(self, **kw: Any) -> int:
-        self._enter("grant_idempotent")
+    def refund(self, **kw: Any) -> int:
+        self._enter("refund")
+        assert kw["hold_key"] in self.keys, "gives back a hold that was never taken"
         if kw["billing_key"] in self.keys:
             return self.balance
         self.keys.add(kw["billing_key"])
-        self._row("grant_idempotent", int(kw["amount"]), kw)
-        self._leave("grant_idempotent")
+        self._row("refund", int(kw["amount"]), kw)
+        self._leave("refund")
         return self.balance
 
 
@@ -545,7 +546,7 @@ async def test_fewer_images_returned_than_asked_are_charged_as_returned() -> Non
 
     assert result.is_error is False
     assert ledger.image_charged == _ONE_IMAGE
-    (trueup,) = [r for r in ledger.image_rows() if r["method"] == "grant_idempotent"]
+    (trueup,) = [r for r in ledger.image_rows() if r["method"] == "refund"]
     assert trueup["amount"] == _TWO_IMAGES - _ONE_IMAGE
     assert trueup["cost_cents"] == pytest.approx(_ONE_IMAGE_CENTS)
 
@@ -622,8 +623,8 @@ async def test_a_stop_pressed_during_the_true_up_still_finishes_it() -> None:
 @pytest.mark.usefixtures("owner_context")
 async def test_a_stop_pressed_during_the_release_still_finishes_it() -> None:
     ledger = _Ledger()
-    ledger.gated.add("grant_idempotent")
-    ledger.fails_once.add("grant_idempotent")
+    ledger.gated.add("refund")
+    ledger.fails_once.add("refund")
     backend = _Backend(side_effect=ImageProviderError("upstream 503", context={"reason": "x"}))
     task = asyncio.create_task(_tool(ledger, backend).execute(prompt="a lighthouse at dusk"))
 
@@ -751,8 +752,8 @@ async def test_a_stop_pressed_during_the_hold_gives_the_hold_back(
     assert backend.calls == [], "a cancelled call reached the provider"
     assert ledger.net_charged == 0, "the hold was stranded by the cancel"
     methods = [r["method"] for r in ledger.image_rows()]
-    assert methods == ["deduct_idempotent", "grant_idempotent"]
-    (release,) = [r for r in ledger.image_rows() if r["method"] == "grant_idempotent"]
+    assert methods == ["deduct_idempotent", "refund"]
+    (release,) = [r for r in ledger.image_rows() if r["method"] == "refund"]
     assert release["billing_key"].endswith(":release")
     assert audit_rows == []
 
@@ -780,7 +781,7 @@ async def test_a_double_clicked_stop_during_the_hold_still_gives_it_back(
 
     assert backend.calls == []
     assert ledger.net_charged == 0, "the second cancel stranded the hold"
-    assert [r["method"] for r in ledger.image_rows()] == ["deduct_idempotent", "grant_idempotent"]
+    assert [r["method"] for r in ledger.image_rows()] == ["deduct_idempotent", "refund"]
     assert audit_rows == []
 
 
@@ -892,7 +893,7 @@ async def test_a_provider_failure_charges_nothing() -> None:
     assert len(backend.calls) == 1
     assert ledger.net_charged == 0, "the hold was not given back"
     methods = [r["method"] for r in ledger.image_rows()]
-    assert methods == ["deduct_idempotent", "grant_idempotent"]
+    assert methods == ["deduct_idempotent", "refund"]
 
 
 @pytest.mark.asyncio

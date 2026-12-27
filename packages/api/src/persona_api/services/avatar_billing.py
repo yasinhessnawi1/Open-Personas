@@ -11,7 +11,8 @@ is the ONE place that money moves and the two cannot drift.
 * **Settle, once the persona shows the picture.** Whoever writes ``avatar_url`` settles right
   after it. The hold is trued up to the real price; what is above it is taken as far as the
   balance and the daily limit go, because the person has the picture.
-* **Release, when the persona did not get it.** The whole hold goes back.
+* **Release, when the persona did not get it.** The whole hold goes back, to where it came
+  from (R9-487).
 
 **Tries and crashes.** A job runs at least once, so one ``billing_key`` can see several tries.
 The ledger ignores a key it has seen, so each try holds under a key of its own
@@ -220,20 +221,22 @@ class AvatarPayment:
             markup=BillingConfig().credit_markup,
             floor=self._floor,
         )
-        if self._hold_key is None:  # an earlier try was paid for
+        hold_key = self._hold_key
+        if hold_key is None:  # an earlier try was paid for
             self.charge = AvatarCharge(credits=0, cost_cents=cost_cents, cost_basis=str(basis))
             return
         above = real - self._held
 
         def write(amount: int) -> None:
-            key = f"{self._hold_key}{_CLOSE}"
+            key = f"{hold_key}{_CLOSE}"
             if amount < 0:
                 _twice(
-                    lambda: policy.grant_idempotent(
+                    lambda: policy.refund(
                         rls_engine=self._engine,
                         user_id=self._owner_id,
                         amount=-amount,
                         reason=f"avatar_gen_trueup:{basis}",
+                        hold_key=hold_key,
                         billing_key=key,
                         cost_cents=cost_cents,
                         cost_basis=basis,
@@ -296,7 +299,7 @@ class AvatarHoldSweep:
     hour, the first time at the start.
 
     ``platform_engine`` sees every owner's rows; the credits go back on ``rls_engine`` in the
-    owner's own scope, as every other grant does.
+    owner's own scope, as every other return does.
     """
 
     GRACE = timedelta(hours=1)
@@ -357,11 +360,12 @@ def _give_back(
     policy: CreditsPolicy, engine: Engine, owner_id: str, hold_key: str, amount: int
 ) -> None:
     _twice(
-        lambda: policy.grant_idempotent(
+        lambda: policy.refund(
             rls_engine=engine,
             user_id=owner_id,
             amount=amount,
             reason=_RELEASE_REASON,
+            hold_key=hold_key,
             billing_key=f"{hold_key}{_CLOSE}",
         )
     )

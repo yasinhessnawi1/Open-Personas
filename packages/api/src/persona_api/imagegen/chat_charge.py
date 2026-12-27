@@ -26,9 +26,9 @@ keyed so a retry or a redelivery cannot move it twice:
   ``generation_cost_cents``, the one place an image call is priced (R9-198), and the person
   pays for the ones that were SAVED (R9-310), which is nothing when none was. Anything above
   the hold is captured (``capture_up_to_idempotent``, floored at the balance, since the
-  image exists); anything below it is given back (``grant_idempotent``, which credits the
-  allowance bucket exactly as ``refund`` does, but keyed). The true-up row carries the
-  call's ``cost_cents`` and basis even when the adjustment is zero.
+  image exists); anything below it is given back (``refund``, which puts it back
+  where the hold took it from: the monthly amount or bought credits, R9-487). The true-up row
+  carries the call's ``cost_cents`` and basis even when the adjustment is zero.
 * **Release, after a failure.** The whole hold is given back under its own key.
 
 Each write is retried once with the same key. If it still fails, a durable
@@ -169,6 +169,7 @@ class ChatImageCharge:
         self._floor = floor
         self.owner_id = owner_id
         self.billing_key = billing_key
+        self._hold_key = f"{billing_key}:pre"
         self.held = held
 
     async def hold(self) -> None:
@@ -194,7 +195,7 @@ class ChatImageCharge:
                 self._policy.deduct_idempotent,
                 amount=self.held,
                 reason=f"{CHAT_IMAGE_REASON}_pre",
-                billing_key=f"{self.billing_key}:pre",
+                billing_key=self._hold_key,
             )
         except CreditsExhaustedError as exc:
             raise _refusal(
@@ -315,9 +316,10 @@ class ChatImageCharge:
                 )
             else:
                 await self._write(
-                    self._policy.grant_idempotent,
+                    self._policy.refund,
                     amount=-delta,
                     reason=f"{CHAT_IMAGE_REASON}_trueup:{basis}",
+                    hold_key=self._hold_key,
                     billing_key=key,
                     cost_cents=cost_cents,
                     cost_basis=basis,
@@ -351,9 +353,10 @@ class ChatImageCharge:
     async def _release(self) -> None:
         try:
             await self._write(
-                self._policy.grant_idempotent,
+                self._policy.refund,
                 amount=self.held,
                 reason=f"{CHAT_IMAGE_REASON}_refund:provider_failure",
+                hold_key=self._hold_key,
                 billing_key=f"{self.billing_key}:release",
             )
         except _LedgerWriteFailedError as exc:

@@ -1136,6 +1136,11 @@ credit_transactions = Table(
     Column("cost_cents", Float),
     Column("cost_basis", Text),
     Column("billing_key", Text),
+    # R9-487 (migration 081), on the row of a hold: which part came from the monthly amount,
+    # which from which pack and the day it was counted (``persona.credits.source.HoldSource``;
+    # NULL on every other row), and how many of its credits were given back.
+    Column("taken_from", _json()),
+    Column("given_back", Integer, nullable=False, server_default=text("0")),
     Index("idx_credit_tx_user", "user_id"),
     # One person's month (R9-094, migration 076), added up before background work starts.
     Index("idx_credit_tx_user_created", "user_id", "created_at"),
@@ -1181,8 +1186,8 @@ day_spend = Table(
     Column("spent", Integer, nullable=False, server_default=text("0")),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     PrimaryKeyConstraint("user_id", "utc_day"),
-    # A booked counter is never negative (refunds don't decrement the day counter —
-    # a refund reverses the *balance*, not the day's spend commitment; R7-D-3). The
+    # A booked counter is never negative. A hold that is given back takes what it booked off
+    # again (R9-487, the owner's decision; R7-D-3 kept it counted), never below zero. The
     # DB-level floor is belt-and-braces against any future write path.
     CheckConstraint("spent >= 0", name="day_spend_nonneg_check"),
 )

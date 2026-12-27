@@ -20,6 +20,10 @@ Per-spec entries are added by the close-out phase of each spec.
   The two shipped transports do this. **Migration for a custom transport:** accept the three
   arguments, and before writing, check them the way `persona.stores.guarded.guarded_batch`
   does (or call it, and write the batch it returns in one operation).
+- **persona-core (MIT): `persona.credits.refund` gives a hold back, not a loose amount (R9-487).**
+  It now needs `hold_key`, the `billing_key` the credits were taken under with
+  `deduct_idempotent`, and a `billing_key` of its own. **Migration:** take the credits with
+  `deduct_idempotent` and pass its key. Credits taken with `deduct` cannot be refunded.
 
 ### Added
 - **A help line beside a refused message in distress (R9-493).** When a message may show distress
@@ -214,6 +218,13 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **Credits for a picture that fails go back to where they came from (R9-487).** When a picture is
+  not made, or costs less than was set aside for it, credits you bought are bought credits again
+  and still run out 12 months after you bought them. What came from your monthly credits goes back
+  there. Before, all of it went to the monthly credits, which are replaced at the next reset. Your
+  daily limit gets back what the picture had counted. If a pack ran out while the picture was being
+  made, its credits are added to your monthly ones. This holds for pictures in chat, pictures you
+  ask for and persona pictures. **Upgrading:** run migration 081 before the new version starts.
 - **A task that stops to ask for your approval keeps the work it did before the question
   (R9-419).** The next step starts from what was already searched, read and written. That work is
   charged once at its real cost and counts toward the task's budget, whether you approve or deny.

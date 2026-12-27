@@ -7,7 +7,7 @@ preceding tasks delivered:
 * **Concurrency cap** (T14 :func:`persona_api.imagegen.concurrency.acquire_user_concurrency`)
   — Postgres advisory transactional lock keyed by ``hash(user_id)``;
   multi-worker-correct from day one (D-15-X-concurrency-cap).
-* **Pre-deduct credits** (T13 :func:`persona_api.services.credits_service.deduct`)
+* **Pre-deduct credits** (:func:`persona.credits.deduct_idempotent`)
   — credits acquired BEFORE the provider call so a parallel-fire
   denial-of-wallet attacker cannot burn N generations before the first
   deduction lands (D-15-X-pre-deduct-credits).
@@ -23,7 +23,8 @@ preceding tasks delivered:
   produces so the existing ``GET /v1/personas/:id/uploads/:ref`` route
   serves generated images provenance-blindly (D-15-X-workspace-coordination).
 * **Refund-on-failure** (T13 :func:`persona_api.services.credits_service.refund`)
-  — reverse-deduct ledger entry on backend or post-gen moderation failure;
+  gives the hold back to where it was taken from (R9-487), with a reverse-deduct
+  ledger entry, on backend or post-gen moderation failure;
   pattern (a) per D-15-X-credit-flow-semantics (no Alembic migration
   required; ``credit_transactions.delta`` is ``Integer, nullable=False``
   with no ``CheckConstraint`` so positive deltas are physically allowed).
@@ -61,10 +62,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import uuid
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from persona.billing import BillingConfig
 from persona.errors import CreditsExhaustedError, DailySpendCapExceededError
@@ -121,6 +123,9 @@ _AVATAR_OPTIONS: ImageGenOptions = ImageGenOptions(size="1024x1024", count=1, qu
 
 
 _LOG = get_logger("imagegen.service")
+
+#: What a hold's key becomes when it is trued up or given back, so only one of them counts.
+_CLOSE: Final = ":close"
 
 
 #: Fallback per-image CEILING pre-deducted before the provider call (Spec M3,
@@ -296,6 +301,8 @@ async def generate(
     # object holding a server-side transaction; nothing about ``await``
     # closes it). On either branch the ``with`` exits, releasing the
     # lock — commit on success, rollback on exception.
+    # The hold has a key so that what is not used goes back to where it came from (R9-487).
+    hold_key = f"image_gen:{uuid.uuid4().hex}:pre"
     deduct_succeeded = False
     try:
         with (
@@ -315,16 +322,17 @@ async def generate(
             # Pre-deduct credits inside the same transaction. The
             # deduct opens its own ``rls_engine.begin()`` internally;
             # that nested transaction commits immediately because
-            # ``credits_service.deduct`` uses a fresh connection from
+            # the ledger's own ``deduct_idempotent`` uses a fresh connection from
             # the pool so the deduct lands in its own transaction. The
             # TWO transactions share the same engine + the same RLS
             # scope; if the backend call later raises, we manually
             # refund (the deduct's transaction already committed).
-            credits_policy.deduct(
+            credits_policy.deduct_idempotent(
                 rls_engine=rls_engine,
                 user_id=user_id,
                 amount=ceiling_total,
                 reason="image_gen_pre",
+                billing_key=hold_key,
             )
             deduct_succeeded = True
 
@@ -355,6 +363,8 @@ async def generate(
                 user_id=user_id,
                 amount=ceiling_total,
                 reason="image_gen_refund:backend_failure",
+                hold_key=hold_key,
+                billing_key=f"{hold_key}{_CLOSE}",
             )
         raise
 
@@ -378,6 +388,7 @@ async def generate(
         user_id,
         result=result,
         saved=len(stored_images),
+        hold_key=hold_key,
         ceiling=ceiling_total,
         floor=floor,
         cost_source=cost_source,
@@ -406,6 +417,7 @@ def _true_up_image_charge(
     *,
     result: GenerationResult,
     saved: int,
+    hold_key: str,
     ceiling: int,
     floor: int,
     cost_source: CostSource | None,
@@ -472,6 +484,8 @@ def _true_up_image_charge(
             user_id=user_id,
             amount=-delta,
             reason=f"image_gen_trueup:{basis}",
+            hold_key=hold_key,
+            billing_key=f"{hold_key}{_CLOSE}",
             cost_cents=cost_cents,
             cost_basis=basis,
         )

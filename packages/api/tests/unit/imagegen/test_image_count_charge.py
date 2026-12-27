@@ -102,8 +102,8 @@ class _Ledger:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    def deduct(self, **kw: Any) -> int:
-        self.calls.append(("deduct", kw))
+    def deduct_idempotent(self, **kw: Any) -> int:
+        self.calls.append(("deduct_idempotent", kw))
         return 0
 
     def capture_up_to(self, **kw: Any) -> tuple[int, int]:
@@ -111,6 +111,7 @@ class _Ledger:
         return int(kw["amount"]), 0
 
     def refund(self, **kw: Any) -> int:
+        assert kw["hold_key"] == self.calls[0][1]["billing_key"], "not the hold that was taken"
         self.calls.append(("refund", kw))
         return 0
 
@@ -174,7 +175,7 @@ async def test_two_images_returned_cost_twice_one(tmp_path: Path) -> None:
     assert one_kw["cost_cents"] == pytest.approx(4.2)
     assert two_kw["cost_cents"] == pytest.approx(8.4), "a two-image call billed one image"
     # Two ceilings pre-deducted (100), 9 credits real: 91 back.
-    assert two.calls[0][0] == "deduct"
+    assert two.calls[0][0] == "deduct_idempotent"
     assert two.calls[0][1]["amount"] == 2 * _CEILING
     assert two.calls[-1][0] == "refund"
     assert two_kw["amount"] == 91
@@ -209,7 +210,7 @@ async def test_a_chain_whose_models_all_fail_gives_every_credit_back(tmp_path: P
     with pytest.raises(AllModelsFailedError):
         await _generate(ledger, LocalFileStorage(tmp_path / "ws"), chain, requested=2)
 
-    assert ledger.moves == [("deduct", 2 * _CEILING), ("refund", 2 * _CEILING)]
+    assert ledger.moves == [("deduct_idempotent", 2 * _CEILING), ("refund", 2 * _CEILING)]
 
 
 class _SilentBackend(_Backend):
@@ -240,7 +241,7 @@ async def test_a_cancelled_request_gives_every_credit_back(tmp_path: Path, count
     with pytest.raises(asyncio.CancelledError):
         await request
 
-    assert ledger.moves == [("deduct", count * _CEILING), ("refund", count * _CEILING)]
+    assert ledger.moves == [("deduct_idempotent", count * _CEILING), ("refund", count * _CEILING)]
 
 
 # --- R9-310: only an image that was saved is paid for -------------------------------------
@@ -256,7 +257,7 @@ async def test_images_that_cannot_be_saved_cost_nothing(tmp_path: Path, count: i
     with pytest.raises(OSError, match="no space left"):
         await _generate(ledger, storage, _Backend(returns=count), requested=count)
 
-    assert ledger.moves == [("deduct", count * _CEILING), ("refund", count * _CEILING)]
+    assert ledger.moves == [("deduct_idempotent", count * _CEILING), ("refund", count * _CEILING)]
     assert ledger.calls[-1][1]["cost_cents"] == pytest.approx(4.2 * count), "our cost is on record"
 
 
@@ -272,7 +273,7 @@ async def test_one_of_two_images_saved_is_paid_as_one(tmp_path: Path, lost: int)
     (image,) = result.images
     assert storage.get(f"u_count/p_count/{image.workspace_path}") == _TINY_PNG + bytes([1 - lost])
     # One image at 4.2 cents is 5 credits, so 95 of the 100 held come back, in one move.
-    assert ledger.moves == [("deduct", 2 * _CEILING), ("refund", 95)]
+    assert ledger.moves == [("deduct_idempotent", 2 * _CEILING), ("refund", 95)]
     assert ledger.calls[-1][1]["cost_cents"] == pytest.approx(8.4), "the provider billed us two"
 
 
@@ -287,5 +288,5 @@ async def test_a_price_for_the_whole_call_is_shared_by_its_images(
 
     await _generate(ledger, storage, _OneBillBackend(returns=2, cost_usd=0.10), requested=2)
 
-    assert ledger.moves == [("deduct", 2 * _CEILING), ("refund", given_back)]
+    assert ledger.moves == [("deduct_idempotent", 2 * _CEILING), ("refund", given_back)]
     assert ledger.calls[-1][1]["cost_cents"] == pytest.approx(10.0)
