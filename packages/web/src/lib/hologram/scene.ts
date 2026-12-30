@@ -8,6 +8,7 @@ import { buildFigure, disposeTree, uniformsFor } from "./build";
 import { FIELD, viewOf } from "./camera";
 import type { Hologram } from "./figure";
 import { createDirector, type Role, type Shot } from "./human/director";
+import { type Feeling, Mood } from "./human/feelings";
 import type { Mouth } from "./mouth";
 import type { Body, Figure } from "./shapes";
 import { createStage } from "./stage";
@@ -16,6 +17,8 @@ export interface HologramScene {
   /** Resolves once the figure is on the canvas. */
   ready: Promise<void>;
   setState(state: AgentVisualState): void;
+  /** Shows a feeling, which fades by itself. A still picture stays calm. */
+  feel(feeling: Feeling): void;
   /** Turns the figure by hand, in radians. */
   turn(by: number): void;
   resize(width: number, height: number): void;
@@ -71,6 +74,7 @@ export function createHologram(
   let last = 0;
   let level = 0;
   let shot: Shot = "whole";
+  const mood = new Mood();
   const direct = body && createDirector(body);
   /** What the camera looks at now. */
   const look = new THREE.Vector3();
@@ -106,7 +110,10 @@ export function createHologram(
       shared.reveal.value = Math.min(1, shared.reveal.value + delta / REVEAL_S);
     }
     const mouth = (speaking && getMouth?.()) || undefined;
-    const frame = { time, delta, level, state, mouth };
+    mood.tick(delta);
+    // A still picture looks straight ahead, or it would stop in mid glance.
+    const alive = still ? {} : { mood, viewer: camera.position };
+    const frame = { time, delta, level, state, mouth, ...alive };
     if (figure?.body && direct && !still) {
       const { goal, gesture, shot: next } = direct(frame);
       shot = next;
@@ -152,6 +159,9 @@ export function createHologram(
     setState(next) {
       state = next;
       redraw();
+    },
+    feel(feeling) {
+      mood.feel(feeling);
     },
     turn(by) {
       yaw += by;

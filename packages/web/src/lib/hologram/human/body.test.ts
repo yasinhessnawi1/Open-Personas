@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PEOPLE, TOPS } from "../look";
 import { createUniforms } from "../material";
 import type { FigureFrame } from "../shapes";
+import { Mood } from "./feelings";
 
 const HOLOGRAM = { figure: "human", look: PEOPLE[1] } as const;
 const signal = new AbortController().signal;
@@ -130,7 +131,10 @@ it("loads the head and the body once for everyone, and only for people", async (
   await whole();
   await whole();
   const urls = fetched.mock.calls.map(([url]) => url);
-  expect(urls.sort()).toEqual(["/holograms/body-2.bin", "/holograms/head.bin"]);
+  expect(urls.sort()).toEqual([
+    "/holograms/body-2.bin",
+    "/holograms/head-2.bin",
+  ]);
 });
 
 it("stops when it is no longer wanted", async () => {
@@ -144,7 +148,7 @@ it("asks once for a head that does not come, and shows nobody", async () => {
   fetched.mockImplementation(async () => new Response(null, { status: 404 }));
   await expect(
     buildFigure(HOLOGRAM, createUniforms(), signal, 0.2),
-  ).rejects.toThrow("head.bin");
+  ).rejects.toThrow("head-2.bin");
   expect(fetched).toHaveBeenCalledTimes(2);
 });
 
@@ -190,4 +194,16 @@ it("dresses each person in their own top, near and far", async () => {
       expect(far.fabrics).toContain(FABRICS[cloth]);
     }
   }
+});
+
+it("opens up when proud and closes when sad", async () => {
+  const width = async (feeling: "pride" | "sadness") => {
+    const { play } = await whole();
+    const mood = new Mood();
+    mood.feel(feeling);
+    for (let i = 0; i < 90; i++) mood.tick(1 / 30);
+    const at = play(2, { mood });
+    return at("right_hand").distanceTo(at("left_hand"));
+  };
+  expect(await width("pride")).toBeGreaterThan((await width("sadness")) + 0.1);
 });

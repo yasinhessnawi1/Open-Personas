@@ -7,6 +7,7 @@ import { createHologram } from "./scene";
 const gl = {
   loop: null as ((now: number) => void) | null,
   camera: null as THREE.PerspectiveCamera | null,
+  scene: null as THREE.Scene | null,
 };
 vi.mock("three", async (original) => ({
   ...(await original<typeof import("three")>()),
@@ -16,7 +17,8 @@ vi.mock("three", async (original) => ({
     setAnimationLoop(loop: typeof gl.loop) {
       gl.loop = loop;
     }
-    render(_: unknown, camera: THREE.PerspectiveCamera) {
+    render(scene: THREE.Scene, camera: THREE.PerspectiveCamera) {
+      gl.scene = scene;
       gl.camera = camera.clone();
     }
     dispose() {}
@@ -33,6 +35,18 @@ beforeEach(() => {
   );
 });
 afterEach(() => vi.unstubAllGlobals());
+
+/** The place of the smile among the shapes of the face. */
+const SMILE = 5;
+function face(): THREE.Mesh | undefined {
+  let found: THREE.Mesh | undefined;
+  gl.scene?.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    // The eyebrows have shapes too, but fewer.
+    if ((mesh.morphTargetInfluences?.length ?? 0) > 10) found ??= mesh;
+  });
+  return found;
+}
 
 async function start(still: boolean) {
   const scene = createHologram(document.createElement("canvas"), {
@@ -77,5 +91,29 @@ it("stands still from head to shoes under reduced motion", async () => {
   scene.setState("thinking");
   scene.setState("speaking");
   expect(far()).toBeCloseTo(before, 5);
+  scene.dispose();
+});
+
+it("shows a feeling, and only while it is drawn", async () => {
+  const { scene, play } = await start(false);
+  const smile = () => face()?.morphTargetInfluences?.[SMILE] ?? 0;
+  play(3);
+  const calm = smile();
+  scene.feel("joy");
+  play(1);
+  expect(smile()).toBeGreaterThan(calm + 1);
+  scene.setVisible(false);
+  expect(gl.loop).toBeNull();
+  scene.dispose();
+});
+
+it("keeps a still picture calm, with its eyes ahead", async () => {
+  const { scene } = await start(true);
+  const before = [...(face()?.morphTargetInfluences ?? [])];
+  scene.feel("surprise");
+  scene.setState("listening");
+  expect(face()?.morphTargetInfluences).toHaveLength(19);
+  expect(face()?.morphTargetInfluences?.slice(10)).toEqual(before.slice(10));
+  expect(before.slice(10).every((value) => value === 0)).toBe(true);
   scene.dispose();
 });

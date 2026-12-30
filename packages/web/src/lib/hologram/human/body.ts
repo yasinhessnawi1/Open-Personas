@@ -4,9 +4,11 @@ import { addGlow, type HologramUniforms } from "../material";
 import type { Body, Figure, FigureFrame } from "../shapes";
 import { dress } from "./dress";
 import type { Fabric } from "./fabric";
+import { type Bearing, CALM } from "./feelings";
 import { createHead, PIVOT } from "./human";
 import { untilAborted } from "./packed";
 import {
+  type Arm,
   type Gesture,
   gesture,
   type Pose,
@@ -15,7 +17,7 @@ import {
   toward,
   walk,
 } from "./pose";
-import { Bones, loadBody } from "./skeleton";
+import { Bones, loadBody, type Side } from "./skeleton";
 
 /** From metres to the stage, where a person of 1.7 m just fits. */
 const SCALE = 0.92;
@@ -62,19 +64,31 @@ function wantedPose(
   { time, level, state }: FigureFrame,
   { phase, going }: { phase: number; going: number },
   doing: Partial<Pose>,
+  { lean, tilt, side, open }: Bearing,
 ): Pose {
   const { swing, ...legs } = walk(phase, Math.min(1, going * 1.15));
   const elbow = 0.2 + going * 0.2;
+  // Hanging arms: open is out and back, closed is in and to the front.
+  const hanging = (arm: Arm, swing: number): Arm => ({
+    ...arm,
+    out: arm.out + open * 0.05,
+    forward: 0.03 + swing - open * 0.07,
+    turn: arm.turn - open * 0.28,
+    elbow,
+  });
   return {
     ...legs,
-    right: { ...REST.right, forward: 0.03 - swing, elbow },
-    left: { ...REST.left, forward: 0.03 + swing, elbow },
-    tilt: 0,
+    right: hanging(REST.right, -swing),
+    left: hanging(REST.left, swing),
     ...doing,
+    tilt: (doing.tilt ?? 0) + tilt + side * 0.15,
     twist: legs.twist + Math.sin(time * 0.4) * 0.03,
     weight: Math.sin(time * 0.31) * (1 - going),
     lean:
-      legs.lean + (doing.lean ?? 0) + (state === "speaking" ? level * 0.04 : 0),
+      legs.lean +
+      (doing.lean ?? 0) +
+      (state === "speaking" ? level * 0.04 : 0) +
+      lean,
   };
 }
 
@@ -95,6 +109,19 @@ function applyPose(bones: Bones, pose: Pose, breath: number) {
     tilt * 0.5 + roll,
   );
   bone.spine_3.rotation.set(lean * 0.3 - breath, twist * 0.4, 0);
+}
+
+/** Opens or closes the chest, and raises the shoulders, over a pose. */
+function applyBearing(
+  { bone }: Bones,
+  shoulders: Record<Side, THREE.Vector3>,
+  { open, lift }: Bearing,
+) {
+  bone.spine_3.rotation.x -= open * 0.05;
+  for (const side of ["right", "left"] as const) {
+    const { x, y, z } = shoulders[side];
+    bone[`${side}_arm`].position.set(x, y + lift, z - open * 0.01);
+  }
 }
 
 /** A person from head to shoes, who stands, walks and makes gestures. */
@@ -137,6 +164,10 @@ export async function createWhole(
   const wider = (look.shoulders - 1) * 0.16;
   bone.right_arm.position.x -= wider;
   bone.left_arm.position.x += wider;
+  const shoulders = {
+    right: bone.right_arm.position.clone(),
+    left: bone.left_arm.position.clone(),
+  };
 
   const object = new THREE.Group();
   object.add(person);
@@ -173,16 +204,19 @@ export async function createWhole(
           .add(new THREE.Vector3(0, FACE * scale, 0)),
     },
     tick(frame) {
-      const { time, delta } = frame;
+      const { time, delta, mood } = frame;
+      const bearing = mood?.bearing ?? CALM;
       since += delta;
       const steps = feet.step(delta);
-      const wanted = wantedPose(frame, steps, gesture(doing, since));
+      const wanted = wantedPose(frame, steps, gesture(doing, since), bearing);
       // The legs follow the steps exactly, or the feet would slide.
       if (bust) wanted.weight = 0;
       const { rightLeg, leftLeg } = wanted;
       const share = Math.min(1, delta * 7);
       pose = { ...toward(pose, wanted, share), rightLeg, leftLeg };
-      applyPose(bones, pose, Math.sin(time * 1.5) * 0.012);
+      const breath = Math.sin((mood?.clock ?? time) * 1.5) * 0.012;
+      applyPose(bones, pose, breath);
+      applyBearing(bones, shoulders, bearing);
       head.tick(frame);
       head.object.rotation.x -= pose.lean * 0.5;
       head.object.rotation.y -= pose.twist * 0.7;

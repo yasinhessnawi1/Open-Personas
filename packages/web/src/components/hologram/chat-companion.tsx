@@ -4,11 +4,13 @@
  * Spec HG0: the persona's hologram next to the conversation. It thinks until the
  * first words of a reply arrive and speaks while they keep coming, so its
  * movement follows the real reply; there is no sound to follow in a text chat.
+ * What it feels comes from the emoji its feeling marks became.
  */
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { feelingsIn } from "@/lib/hologram/feeling-emoji";
 import type { Hologram } from "@/lib/hologram/figure";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
-import { PersonaHologram } from "./persona-hologram";
+import { type Felt, PersonaHologram } from "./persona-hologram";
 
 /** How long the mouth keeps moving after the last words arrived. */
 const TRAILS_OFF_MS = 450;
@@ -21,13 +23,31 @@ export function companionState(
   return replyLength > 0 ? "speaking" : "thinking";
 }
 
+/** The newest feeling of a reply, as it is written. A reply that was there when
+ * the chat was opened is not felt again. */
+function useFelt(streaming: boolean, reply: string): Felt | null {
+  const [felt, setFelt] = useState<Felt | null>(null);
+  const isLive = useRef(false);
+  const count = useRef(0);
+  useEffect(() => {
+    // The last words can arrive together with the end of the stream.
+    if (streaming) isLive.current = true;
+    if (!isLive.current) return;
+    const feelings = feelingsIn(reply);
+    const newest = feelings.at(-1);
+    if (newest && feelings.length > count.current) setFelt({ feeling: newest });
+    count.current = feelings.length;
+  }, [streaming, reply]);
+  return felt;
+}
+
 export interface ChatCompanionProps {
   personaId: string;
   hologram: Hologram;
   label: string;
   streaming: boolean;
-  /** How many characters of the reply have arrived. */
-  replyLength: number;
+  /** The words of the reply that have arrived. */
+  reply: string;
   className?: string;
 }
 
@@ -36,19 +56,21 @@ export function ChatCompanion({
   hologram,
   label,
   streaming,
-  replyLength,
+  reply,
   className,
 }: ChatCompanionProps) {
   const spokeAt = useRef(Number.NEGATIVE_INFINITY);
   useEffect(() => {
-    if (streaming && replyLength > 0) spokeAt.current = performance.now();
-  }, [streaming, replyLength]);
+    if (streaming && reply) spokeAt.current = performance.now();
+  }, [streaming, reply]);
+  const felt = useFelt(streaming, reply);
   return (
     <PersonaHologram
       personaId={personaId}
       hologram={hologram}
       label={label}
-      state={companionState(streaming, replyLength)}
+      state={companionState(streaming, reply.length)}
+      felt={felt}
       getLevel={() => {
         const now = performance.now();
         const left = Math.max(0, 1 - (now - spokeAt.current) / TRAILS_OFF_MS);

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chance, HAIR_STYLES, newFace, PEOPLE, TOPS } from "../look";
 import { createUniforms } from "../material";
 import type { FigureFrame } from "../shapes";
+import { Mood } from "./feelings";
 
 const fetched = vi.fn(
   async (url: string) =>
@@ -193,3 +194,92 @@ it.each(["long", "bob"] as const)(
     expect(Math.min(...strips)).toBeGreaterThan(Math.max(...strips) * 0.2);
   },
 );
+
+it("shows a feeling on the face, and leaves the lips to speech", async () => {
+  const { object, tick } = await createBust(
+    PEOPLE[0],
+    createUniforms(),
+    signal,
+  );
+  const mood = new Mood();
+  mood.feel("joy");
+  for (let i = 0; i < 30; i++) mood.tick(1 / 30);
+  tick(frame({ state: "listening", mood }));
+  const glad = await shapesOf(object);
+  expect(glad.smile).toBeGreaterThan(1.5);
+  expect(glad.squint).toBeGreaterThan(0.5);
+  tick(frame({ level: 0.8, mouth: { open: 0.9, wide: 0 }, mood }));
+  const talking = await shapesOf(object);
+  expect(talking.smile).toBeLessThan(glad.smile * 0.6);
+  expect(talking.jaw).toBeGreaterThan(0.7);
+});
+
+it("bends the eyebrows with the skin under them", async () => {
+  const { object, tick } = await createBust(
+    PEOPLE[0],
+    createUniforms(),
+    signal,
+  );
+  const mood = new Mood();
+  mood.feel("sadness");
+  for (let i = 0; i < 60; i++) mood.tick(1 / 30);
+  tick(frame({ state: "listening", mood }));
+  const brows = meshesOf(object).find(
+    (m) => m.geometry.getAttribute("strand") && m.morphTargetInfluences,
+  );
+  expect(brows?.morphTargetInfluences?.[0]).toBeGreaterThan(1.5);
+  const [sad] = brows?.geometry.morphAttributes.position ?? [];
+  const at = brows?.geometry.getAttribute("position");
+  let inner = 0;
+  for (let i = 0; i < (at?.count ?? 0); i++) {
+    if (Math.abs(at?.getX(i) ?? 1) < 0.018)
+      inner = Math.max(inner, sad.getY(i));
+  }
+  expect(inner).toBeGreaterThan(0.003); // the inner ends go up
+});
+
+it("turns its eyes and its head to where you are", async () => {
+  const { object, tick } = await createBust(
+    PEOPLE[0],
+    createUniforms(),
+    signal,
+  );
+  const { shapes } = await (await import("./model")).loadModel();
+  const face = meshesOf(object).find((m) => m.morphTargetInfluences);
+  const looking = (x: number) => {
+    const viewer = new THREE.Vector3(x, 0.2, 3);
+    for (let i = 0; i < 40; i++) {
+      tick(
+        frame({ time: 1 + i / 30, delta: 1 / 30, state: "speaking", viewer }),
+      );
+      object.updateMatrixWorld(true);
+    }
+    const [left, right] = (face?.morphTargetInfluences ?? []).slice(
+      shapes.length,
+    );
+    return { left, right, head: face?.parent?.rotation.y ?? 0 };
+  };
+  const one = looking(2);
+  expect(one.left).toBeGreaterThan(0.2);
+  expect(one.right).toBe(0);
+  expect(one.head).toBeGreaterThan(0.2);
+  const other = looking(-2);
+  expect(other.right).toBeGreaterThan(0.2);
+  expect(other.head).toBeLessThan(-0.2);
+});
+
+it("keeps the old face when nobody says where they are or what it feels", async () => {
+  const { object, tick } = await createBust(
+    PEOPLE[0],
+    createUniforms(),
+    signal,
+  );
+  tick(frame({ time: 1, state: "listening" }));
+  const face = meshesOf(object).find((m) => m.morphTargetInfluences);
+  // The ten shapes there were, then the ones that only a feeling or a look uses.
+  const shown = face?.morphTargetInfluences ?? [];
+  expect(shown).toHaveLength(19);
+  expect(shown.slice(10).every((value) => value === 0)).toBe(true);
+  expect(shown[5]).toBeCloseTo(0.45, 5); // smile
+  expect(face?.parent?.rotation.y).toBeCloseTo(Math.sin(0.43) * 0.05, 1);
+});

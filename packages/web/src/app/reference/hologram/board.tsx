@@ -1,7 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { PersonaHologram } from "@/components/hologram/persona-hologram";
+import {
+  type Felt,
+  PersonaHologram,
+} from "@/components/hologram/persona-hologram";
 import { Button } from "@/components/ui/button";
 import {
   HOLOGRAM_FIGURES,
@@ -9,6 +12,7 @@ import {
   readHologram,
 } from "@/lib/hologram/figure";
 import type { Role } from "@/lib/hologram/human/director";
+import { FEELINGS } from "@/lib/hologram/human/feelings";
 import { PEOPLE } from "@/lib/hologram/look";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
@@ -43,6 +47,7 @@ function sampleLevel(): number {
 export function HologramBoard() {
   const [state, setState] = useState<AgentVisualState>("listening");
   const [body, setBody] = useState<Role | undefined>("call");
+  const [felt, setFelt] = useState<Felt | null>(null);
   return (
     <div className="flex flex-col gap-6">
       <h1 className="type-title">Holograms</h1>
@@ -71,6 +76,17 @@ export function HologramBoard() {
             {name}
           </Button>
         ))}
+        {FEELINGS.map((feeling) => (
+          <Button
+            key={feeling}
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setFelt({ feeling })}
+          >
+            {feeling}
+          </Button>
+        ))}
       </div>
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {SHOWN.map(([figure, hologram]) => (
@@ -83,6 +99,7 @@ export function HologramBoard() {
               hologram={hologram}
               label={figure}
               state={state}
+              felt={felt}
               body={body}
               getLevel={sampleLevel}
               fallback={<span className="text-white/70">Loading</span>}

@@ -26,6 +26,12 @@ Per-spec entries are added by the close-out phase of each spec.
   `deduct_idempotent` and pass its key. Credits taken with `deduct` cannot be refunded.
 
 ### Added
+- **People as holograms show what they feel, and look at you.** While a persona writes in a chat, its
+  person beside the conversation shows the feeling in its words: joy, warmth, pride, curiosity, care,
+  worry, sadness, surprise or thought, in the face, the shoulders and the head. It comes quickly and
+  fades to its own calm. It comes from the emoji the persona already uses, so it costs nothing. Everywhere a
+  person moves, in calls too, its eyes now rest on you, wander off while it thinks and come back when
+  it speaks. With reduced motion nothing changes. In a call the feelings do not show yet.
 - **Emails can be sent from an address of your own.** `PERSONA_CONNECTORS_EMAIL_FROM_ADDRESS` is the
   sender; answers still go to the inbound address. Without it nothing changes. Set it when the
   inbound address is one Postmark handed out (`...@inbound.postmarkapp.com`): Postmark refuses to

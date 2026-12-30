@@ -12,12 +12,19 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { oklchToSrgb } from "@/lib/contrast";
 import type { Hologram } from "@/lib/hologram/figure";
 import type { Role } from "@/lib/hologram/human/director";
+import type { Feeling } from "@/lib/hologram/human/feelings";
 import type { Mouth } from "@/lib/hologram/mouth";
 import type { HologramScene } from "@/lib/hologram/scene";
 import { derivePersonaIdentityColor } from "@/lib/persona-identity";
 import { cn } from "@/lib/utils";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { HOLOGRAM_BACKDROP } from "./hologram-still";
+
+/** Something the persona felt just now. Each new object is felt once, so the same
+ * feeling can come twice. */
+export interface Felt {
+  feeling: Feeling;
+}
 
 /** Radians per pixel dragged. */
 const DRAG_SPEED = 0.009;
@@ -31,6 +38,7 @@ export function PersonaHologram({
   hologram,
   label,
   state = "listening",
+  felt = null,
   body,
   getLevel,
   getMouth,
@@ -42,6 +50,8 @@ export function PersonaHologram({
   /** What the picture is, for people who do not see it. */
   label: string;
   state?: AgentVisualState;
+  /** The newest feeling. Only people show it. */
+  felt?: Felt | null;
   /** Shows a person's whole body, in this role; without one, head and shoulders. */
   body?: Role;
   /** Poll how loud the persona is, 0 to 1. */
@@ -79,6 +89,10 @@ export function PersonaHologram({
     stateRef.current = state;
     sceneRef.current?.setState(state);
   }, [state]);
+
+  useEffect(() => {
+    if (felt) sceneRef.current?.feel(felt.feeling);
+  }, [felt]);
 
   useEffect(() => {
     const stage = stageRef.current;

@@ -1,0 +1,35 @@
+import { readFileSync } from "node:fs";
+import { expect, it } from "vitest";
+import { FEELING_OF_EMOJI, feelingsIn } from "./feeling-emoji";
+import { FEELINGS } from "./human/feelings";
+
+it("knows every feeling mark the server turns into an emoji, and no other", () => {
+  const source = readFileSync(
+    "../runtime/src/persona_runtime/emotional/vocabulary.py",
+    "utf8",
+  );
+  const table = source.match(/^_FEELING_TAGS[^{]*\{([\s\S]*?)^\}/m)?.[1] ?? "";
+  const emoji = Array.from(
+    table.matchAll(/^\s+"\w+": "(.+)",$/gm),
+    ([, found]) => found,
+  );
+  expect(emoji.length).toBeGreaterThan(20);
+  expect(Object.keys(FEELING_OF_EMOJI).sort()).toEqual(emoji.sort());
+});
+
+it("can show every feeling", () => {
+  expect(new Set(Object.values(FEELING_OF_EMOJI))).toEqual(new Set(FEELINGS));
+});
+
+it("reads the feelings of a text in order", () => {
+  expect(feelingsIn("Oh no 😟, but you did it 👏☺️")).toEqual([
+    "worry",
+    "pride",
+    "warmth",
+  ]);
+});
+
+it("stays calm for anything it does not know", () => {
+  expect(feelingsIn("")).toEqual([]);
+  expect(feelingsIn("Just words, {{#happy}} and 🦊 or 😡.")).toEqual([]);
+});

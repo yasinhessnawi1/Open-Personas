@@ -6,13 +6,16 @@ import { ChatCompanion, companionState } from "./chat-companion";
 import { ChatCompanionPanel } from "./chat-companion-panel";
 
 let getLevel: () => number = () => 0;
+let felt: unknown;
 vi.mock("./persona-hologram", () => ({
   PersonaHologram: (props: {
     label: string;
     state: string;
     getLevel: () => number;
+    felt: unknown;
   }) => {
     getLevel = props.getLevel;
+    felt = props.felt;
     return <p>{`${props.label} ${props.state}`}</p>;
   },
 }));
@@ -22,7 +25,7 @@ const props = {
   hologram: { figure: "oak" as const },
   label: "Old Oak",
   streaming: true,
-  replyLength: 0,
+  reply: "",
 };
 
 beforeEach(() => {
@@ -40,7 +43,7 @@ it("listens, thinks until the first words, then speaks", () => {
 it("moves its mouth while words arrive and closes it when they stop", () => {
   const { rerender } = render(<ChatCompanion {...props} />);
   expect(getLevel()).toBe(0);
-  rerender(<ChatCompanion {...props} replyLength={12} />);
+  rerender(<ChatCompanion {...props} reply="Good morning" />);
   expect(getLevel()).toBeGreaterThan(0.2);
   act(() => void vi.advanceTimersByTime(1000));
   expect(getLevel()).toBe(0);
@@ -60,4 +63,36 @@ it("remembers that it was hidden", () => {
   expect(screen.queryByText(/Old Oak/)).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Show hologram" }));
   expect(screen.getByText(/Old Oak/)).toBeInTheDocument();
+});
+
+it("feels what the reply says, once for each feeling", () => {
+  const { rerender } = render(
+    <ChatCompanion {...props} reply="Well done 👏" />,
+  );
+  expect(felt).toEqual({ feeling: "pride" });
+  const first = felt;
+  rerender(<ChatCompanion {...props} reply="Well done 👏 and" />);
+  expect(felt).toBe(first);
+  rerender(
+    <ChatCompanion
+      {...props}
+      reply="Well done 👏 and wow 😲"
+      streaming={false}
+    />,
+  );
+  expect(felt).toEqual({ feeling: "surprise" });
+  rerender(<ChatCompanion {...props} reply="" />);
+  rerender(<ChatCompanion {...props} reply="Again 😲" />);
+  expect(felt).toEqual({ feeling: "surprise" });
+});
+
+it("does not feel an old reply again when the chat is opened", () => {
+  const { rerender } = render(
+    <ChatCompanion {...props} streaming={false} reply="So sad 😢" />,
+  );
+  expect(felt).toBeNull();
+  rerender(<ChatCompanion {...props} reply="" />);
+  expect(felt).toBeNull();
+  rerender(<ChatCompanion {...props} reply="Better 😊" />);
+  expect(felt).toEqual({ feeling: "joy" });
 });
