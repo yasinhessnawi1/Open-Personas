@@ -243,3 +243,16 @@ it("passes each new feeling on once", async () => {
   rerender(show({ felt: { ...felt } }));
   expect(scene.feel).toHaveBeenCalledTimes(2);
 });
+
+it("feels what came before the figure was there, once it is", async () => {
+  let arrive = () => {};
+  scene.ready = new Promise<undefined>((done) => {
+    arrive = () => done(undefined);
+  });
+  render(show({ felt: { feeling: "worry" } }));
+  await waitFor(() => expect(createHologram).toHaveBeenCalled());
+  await act(async () => {});
+  expect(scene.feel).not.toHaveBeenCalled();
+  await act(async () => arrive());
+  expect(scene.feel).toHaveBeenCalledExactlyOnceWith("worry");
+});

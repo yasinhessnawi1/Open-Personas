@@ -23,20 +23,38 @@ export function companionState(
   return replyLength > 0 ? "speaking" : "thinking";
 }
 
-/** The newest feeling of a reply, as it is written. A reply that was there when
- * the chat was opened is not felt again. */
+/**
+ * The newest feeling of a reply, as it is written. Only new words are felt, not a
+ * reply that was there before: Retry keeps the old one on screen until its
+ * request is out, and puts it back when it was refused.
+ */
 function useFelt(streaming: boolean, reply: string): Felt | null {
   const [felt, setFelt] = useState<Felt | null>(null);
-  const isLive = useRef(false);
+  const wasStreaming = useRef(false);
+  /** The reply from before this one, and whether it still shows. */
+  const old = useRef("");
+  const showsOld = useRef(false);
   const count = useRef(0);
   useEffect(() => {
+    const starts = streaming && !wasStreaming.current;
     // The last words can arrive together with the end of the stream.
-    if (streaming) isLive.current = true;
-    if (!isLive.current) return;
+    const writes = streaming || wasStreaming.current;
+    wasStreaming.current = streaming;
+    if (starts) showsOld.current = reply !== "";
+    if (starts && reply) old.current = reply;
+
     const feelings = feelingsIn(reply);
-    const newest = feelings.at(-1);
-    if (newest && feelings.length > count.current) setFelt({ feeling: newest });
+    const before = count.current;
     count.current = feelings.length;
+    const grew = reply !== old.current && reply.startsWith(old.current);
+    if (showsOld.current && (reply === "" || grew)) showsOld.current = false;
+    const isNew = writes && !showsOld.current && reply !== old.current;
+    const newest = feelings.at(-1);
+    if (isNew && newest && feelings.length > before) {
+      setFelt({ feeling: newest });
+    }
+    // Read again from the server, the old reply can differ a little.
+    if (reply && (showsOld.current || !streaming)) old.current = reply;
   }, [streaming, reply]);
   return felt;
 }

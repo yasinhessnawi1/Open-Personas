@@ -117,3 +117,27 @@ it("keeps a still picture calm, with its eyes ahead", async () => {
   expect(before.slice(10).every((value) => value === 0)).toBe(true);
   scene.dispose();
 });
+
+it("keeps its eyes on you when you turn it", async () => {
+  const { scene, play } = await start(false);
+  /** The shapes that turn the eyes come last: left, right, up, down. */
+  const sideways = () => {
+    const [left, right] = face()?.morphTargetInfluences?.slice(15) ?? [];
+    return left - right;
+  };
+  const average = () => {
+    let sum = 0;
+    for (let i = 0; i < 50; i++) {
+      play(0.05);
+      sum += sideways();
+    }
+    return sum / 50;
+  };
+  play(3);
+  // Turned to its left, it looks to its right, and the other way round.
+  scene.turn(0.6);
+  expect(average()).toBeLessThan(-0.2);
+  scene.turn(-1.2);
+  expect(average()).toBeGreaterThan(0.2);
+  scene.dispose();
+});

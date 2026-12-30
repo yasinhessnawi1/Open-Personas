@@ -33,3 +33,17 @@ it("stays calm for anything it does not know", () => {
   expect(feelingsIn("")).toEqual([]);
   expect(feelingsIn("Just words, {{#happy}} and 🦊 or 😡.")).toEqual([]);
 });
+
+it("reads an emoji that lost its variation selector", () => {
+  expect(feelingsIn("Dear you \u263A")).toEqual(["warmth"]);
+  expect(feelingsIn("Dear you \u263A\uFE0F")).toEqual(["warmth"]);
+});
+
+it("takes an emoji in code for an example", () => {
+  expect(feelingsIn("Type `😢` or\n```\nprint('😟')\n```\nDone 👏")).toEqual([
+    "pride",
+  ]);
+  // Its end is still to be written.
+  expect(feelingsIn("Look:\n```py\nx = '😢'\n")).toEqual([]);
+  expect(feelingsIn("Look: `😢")).toEqual([]);
+});

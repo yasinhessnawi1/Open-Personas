@@ -64,6 +64,9 @@ export function PersonaHologram({
   const stageRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<HologramScene | null>(null);
   const stateRef = useRef(state);
+  /** Whether the figure is there to feel something, and what came before it was. */
+  const isReadyRef = useRef(false);
+  const earlyRef = useRef<Feeling | null>(null);
   const levelRef = useRef(getLevel);
   const mouthRef = useRef(getMouth);
   const [status, setStatus] = useState<"loading" | "shown" | "failed">(
@@ -91,7 +94,9 @@ export function PersonaHologram({
   }, [state]);
 
   useEffect(() => {
-    if (felt) sceneRef.current?.feel(felt.feeling);
+    if (!felt) return;
+    if (isReadyRef.current) sceneRef.current?.feel(felt.feeling);
+    else earlyRef.current = felt.feeling;
   }, [felt]);
 
   useEffect(() => {
@@ -108,7 +113,10 @@ export function PersonaHologram({
     const release = () => {
       cancelled = true;
       for (const observer of observers) observer.disconnect();
-      if (sceneRef.current === scene) sceneRef.current = null;
+      if (sceneRef.current === scene) {
+        sceneRef.current = null;
+        isReadyRef.current = false;
+      }
       scene?.dispose();
       scene = null;
       canvas.remove();
@@ -148,6 +156,9 @@ export function PersonaHologram({
       observers.push(sizes, views);
       await scene.ready;
       if (cancelled) return;
+      isReadyRef.current = true;
+      if (earlyRef.current) scene.feel(earlyRef.current);
+      earlyRef.current = null;
       stage.prepend(canvas);
       shownAt = performance.now();
       setStatus("shown");

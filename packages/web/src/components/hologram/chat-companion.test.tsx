@@ -66,9 +66,8 @@ it("remembers that it was hidden", () => {
 });
 
 it("feels what the reply says, once for each feeling", () => {
-  const { rerender } = render(
-    <ChatCompanion {...props} reply="Well done 👏" />,
-  );
+  const { rerender } = render(<ChatCompanion {...props} />);
+  rerender(<ChatCompanion {...props} reply="Well done 👏" />);
   expect(felt).toEqual({ feeling: "pride" });
   const first = felt;
   rerender(<ChatCompanion {...props} reply="Well done 👏 and" />);
@@ -94,5 +93,18 @@ it("does not feel an old reply again when the chat is opened", () => {
   rerender(<ChatCompanion {...props} reply="" />);
   expect(felt).toBeNull();
   rerender(<ChatCompanion {...props} reply="Better 😊" />);
+  expect(felt).toEqual({ feeling: "joy" });
+});
+
+it("goes on feeling a reply that grows after the page came back to it", () => {
+  const { rerender } = render(<ChatCompanion {...props} reply="So sad 😢" />);
+  expect(felt).toBeNull();
+  rerender(<ChatCompanion {...props} reply="So sad 😢 but look 😲" />);
+  expect(felt).toEqual({ feeling: "surprise" });
+});
+
+it("feels a short reply that arrives together with its end", () => {
+  const { rerender } = render(<ChatCompanion {...props} />);
+  rerender(<ChatCompanion {...props} streaming={false} reply="Yes 😊" />);
   expect(felt).toEqual({ feeling: "joy" });
 });
