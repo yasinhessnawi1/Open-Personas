@@ -6,8 +6,9 @@ becomes that thing itself, as a small list of simple solids that the browser dra
 model writes is not trusted: harmless slips are repaired here, and the result must pass the
 persona schema (:class:`~persona.schema.persona.PersonaHologram`).
 
-A person's face and hair are never worked out from a name, a gender or an origin. The model may
-name the hair only when the persona's own words describe it.
+What a person looks like is never worked out from a name, a gender or an origin. The model does
+not get the name, the face is chance, and it can only choose the hair by quoting where the
+persona's own words describe it.
 
 The user is NEVER charged for this: no billing row and no credits, on any plan. That is why
 nothing here takes a credits policy and why the backend is composed unmetered. The limits
@@ -23,6 +24,7 @@ import asyncio
 import json
 import math
 import random
+import re
 import time
 from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
@@ -46,7 +48,7 @@ from persona_api.services.model_override import build_override_backend
 from persona_api.services.model_tiers import plan_scoped_background_backend
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from contextlib import AbstractContextManager
 
     from persona.backends.protocol import ChatBackend
@@ -89,6 +91,8 @@ _TURN = (-360.0, 360.0)
 _RADIUS = (0.0, _REACH)
 _MOVES = frozenset({"spin", "sway", "bob", "flap", "pulse", "talk"})
 
+#: What stands in the texts for the persona's name.
+_NAMELESS = "the persona"
 #: The clothes and hair a person can have (:class:`~persona.schema.persona.HologramLook`).
 _TOPS: Final[tuple[str, ...]] = get_args(HologramLook.model_fields["top"].annotation)
 _HAIR: Final[tuple[str, ...]] = get_args(HologramLook.model_fields["hair"].annotation)
@@ -268,11 +272,14 @@ plant or a thing. "form": "synthetic" always means something else.
 Reply with one JSON object and nothing else: no prose, no code fence, no comments.
 
 For a person:
-{"person": {"top": "shirt", "hair": null}}
+{"person": {"top": "shirt", "hair": null, "hair_words": null}}
 - top: what suits the work and the manner. shirt: exact, formal. roll: calm, thoughtful, \
 creative. hoodie: relaxed, young at heart, sport. round: plain, practical.
 - hair: null, unless the persona's own text describes the hair. Then the nearest of bald, buzz, \
-short, swept, bob, long, curls, bun. Never choose it from a name, a gender or an origin.
+short, swept, bob, long, curls, bun, and in hair_words the words that describe it, copied \
+exactly from the text.
+Never let a name, a gender, an origin or a faith decide the top, the hair or whether it is a \
+person.
 
 For something else you design the thing itself, never a tool it uses or a sign for its work. It \
 is drawn as glowing light, in one colour, from simple solids:
@@ -329,22 +336,31 @@ def _message(role: Any, content: str) -> ConversationMessage:  # noqa: ANN401 - 
     return ConversationMessage(role=role, content=content, created_at=datetime.now(UTC))
 
 
+def _texts(identity: PersonaIdentity) -> dict[str, str]:
+    """What the persona says about itself, with its name taken out."""
+    presentation = identity.presentation
+    texts = {
+        "role": identity.role,
+        "background": identity.background,
+        "visual_style": identity.visual_style,
+        "appearance": presentation.appearance if presentation is not None else None,
+    }
+    words = sorted({identity.name, *identity.name.split()}, key=len, reverse=True)
+    name = re.compile(
+        "|".join(rf"(?<!\w){re.escape(word)}(?!\w)" for word in words if len(word) > 1) or r"(?!)",
+        re.IGNORECASE,
+    )
+    return {key: name.sub(_NAMELESS, text)[:_MAX_TEXT] for key, text in texts.items() if text}
+
+
 def build_design_messages(identity: PersonaIdentity) -> list[ConversationMessage]:
     """The prompt for one design: the rules, two examples, and the persona as data.
 
     ``<`` is escaped inside the JSON, so persona text can never close its own tag.
     """
-    facts: dict[str, str] = {
-        "name": identity.name[:_MAX_TEXT],
-        "role": identity.role[:_MAX_TEXT],
-        "background": identity.background[:_MAX_TEXT],
-    }
-    if identity.visual_style:
-        facts["visual_style"] = identity.visual_style[:_MAX_TEXT]
+    facts = _texts(identity)
     if identity.presentation is not None:
         facts["form"] = identity.presentation.form
-        if identity.presentation.appearance:
-            facts["appearance"] = identity.presentation.appearance[:_MAX_TEXT]
     data = _compact(facts).replace("<", "\\u003c")
     system = _SYSTEM + "\n".join(_compact(example) for example in EXAMPLES)
     return [
@@ -512,19 +528,29 @@ def _known(value: object, names: tuple[str, ...]) -> str | None:
     return word if word in names else None
 
 
-def parse_reply(text: str, *, form: str | None = None) -> PersonaHologram:
-    """Read a model's reply into a hologram. ``form`` is what the persona is recorded as.
+def _quoted(value: object, texts: Iterable[str]) -> bool:
+    """Whether ``value`` stands word for word in one of ``texts``."""
+    quote = " ".join(value.split()).casefold() if isinstance(value, str) else ""
+    return bool(quote) and any(quote in " ".join(text.split()).casefold() for text in texts)
+
+
+def parse_reply(text: str, identity: PersonaIdentity) -> PersonaHologram:
+    """Read a model's reply into the hologram of ``identity``.
 
     Raises:
-        HologramDesignError: The reply holds neither, or not what ``form`` says it is.
+        HologramDesignError: The reply holds neither a person nor a design, or not the one that
+            the persona is recorded as.
     """
+    form = identity.presentation.form if identity.presentation is not None else None
     found = _find_reply(strip_fences(text))
     person = found.get("person")
-    if isinstance(person, dict):
+    has_parts = isinstance(found.get("parts"), list)
+    if isinstance(person, dict) and not (form == "synthetic" and has_parts):
         if form == "synthetic":
             msg = 'this persona is not a person: design the thing itself, with "name" and "parts"'
             raise HologramDesignError(msg)
-        return new_person(top=person.get("top"), hair=person.get("hair"))
+        described = _quoted(person.get("hair_words"), _texts(identity).values())
+        return new_person(top=person.get("top"), hair=person.get("hair") if described else None)
     if form == "human":
         msg = 'this persona is a person: reply with "person"'
         raise HologramDesignError(msg)
@@ -547,7 +573,7 @@ async def design_hologram(
     async with asyncio.timeout(timeout_s):
         reply = await backend.chat(messages, temperature=0.7, max_tokens=_MAX_TOKENS)
         try:
-            return parse_reply(reply.content, form=form)
+            return parse_reply(reply.content, identity)
         except HologramDesignError as exc:
             _LOG.info("hologram design needs a repair attempt", error=type(exc).__name__)
             repair = (
@@ -563,7 +589,7 @@ async def design_hologram(
                 max_tokens=_MAX_TOKENS,
             )
             try:
-                return parse_reply(reply.content, form=form)
+                return parse_reply(reply.content, identity)
             except HologramDesignError:
                 if form == "human":
                     return new_person()

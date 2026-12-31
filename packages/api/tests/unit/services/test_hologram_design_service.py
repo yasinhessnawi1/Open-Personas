@@ -300,17 +300,43 @@ def test_a_person_gets_the_clothes_the_model_picked_and_a_face_by_chance() -> No
     assert first.look.face != second.look.face
 
 
-def test_hair_is_what_the_text_says_and_otherwise_chance() -> None:
-    described = json.dumps({"person": {"top": "roll", "hair": " Curls "}})
-    looks = [service.parse_reply(described).look for _ in range(20)]
-    assert {look.hair for look in looks if look} == {"curls"}
-    looks = [service.parse_reply(_PERSON).look for _ in range(60)]
-    assert len({look.hair for look in looks if look}) > 3
+def _hair_of(identity: PersonaIdentity, **person: Any) -> set[str]:
+    reply = json.dumps({"person": {"top": "roll", **person}})
+    looks = [service.parse_reply(reply, identity).look for _ in range(60)]
+    return {look.hair for look in looks if look}
+
+
+def test_hair_the_persona_describes_is_kept() -> None:
+    she = _identity(background="She has a head full of\n  Red Curls and laughs a lot.")
+    assert _hair_of(she, hair=" Curls ", hair_words="red curls") == {"curls"}
+    grey = _identity(presentation={"form": "human", "appearance": "short grey hair"})
+    assert _hair_of(grey, hair="short", hair_words="short grey hair") == {"short"}
+
+
+@pytest.mark.parametrize("words", [None, "", "  ", "long black hair", 7, ["teacher"]])
+def test_hair_nobody_described_is_left_to_chance(words: object) -> None:
+    teacher = _identity(name="Fatima", role="maths teacher", background="Patient and exact.")
+    assert len(_hair_of(teacher, hair="long", hair_words=words)) > 3
+
+
+def test_the_model_never_sees_the_name_or_what_the_persona_presents_as() -> None:
+    identity = _identity(
+        name="Fatima Al Amin",
+        role="Fatima's maths class",
+        background="FATIMA teaches. Al Amin is patient, and almost never late.",
+        presentation={"form": "human", "presents": "feminine"},
+    )
+    system, user = service.build_design_messages(identity)
+    sent = f"{system.content} {user.content}".casefold()
+    assert "fatima" not in sent
+    assert "amin" not in sent
+    assert "feminine" not in sent
+    assert "almost never late" in sent
 
 
 def test_a_word_that_is_not_in_the_lists_is_left_to_chance() -> None:
     odd = json.dumps({"person": {"top": "armour", "hair": ["long"]}})
-    look = service.parse_reply(odd).look
+    look = service.parse_reply(odd, _identity()).look
     assert look is not None
     assert look.top in service._TOPS  # noqa: SLF001
     assert look.hair in service._HAIR  # noqa: SLF001
@@ -339,6 +365,9 @@ def test_a_persona_recorded_as_synthetic_never_becomes_a_person() -> None:
     assert "not a person" in backend.calls[1]["messages"][-1].content
     with pytest.raises(service.HologramDesignError):
         _made_for(_PERSON, _PERSON, form="synthetic")
+    both = json.dumps({**service.EXAMPLES[1], "person": {"top": "shirt"}})
+    assert _made_for(both, form="synthetic")[0].figure == "made"
+    assert _made_for(both)[0].figure == "human"
 
 
 def test_the_prompt_asks_who_it_is_and_not_what_it_does() -> None:
@@ -346,7 +375,7 @@ def test_the_prompt_asks_who_it_is_and_not_what_it_does() -> None:
     system, user = service.build_design_messages(_identity(presentation=presentation))
     assert "tool of its trade" not in system.content
     assert "never a tool it uses" in system.content
-    assert "Never choose it from a name, a gender or an origin" in system.content
+    assert "Never let a name, a gender, an origin or a faith decide" in system.content
     assert "short grey hair" in user.content
     for name in (*service._TOPS, *service._HAIR):  # noqa: SLF001
         assert name in system.content
