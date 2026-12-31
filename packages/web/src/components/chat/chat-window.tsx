@@ -400,7 +400,7 @@ export function ChatWindow({
     personaId: persona.id,
     label: th("ofPersona", { name: persona.name }),
     streaming,
-    replyLength: last?.role === "assistant" ? last.content.length : 0,
+    reply: last?.role === "assistant" ? last.content : "",
   };
 
   return (

@@ -3,7 +3,9 @@ import { chance, type HologramLook } from "../look";
 import { addGlow, type HologramUniforms } from "../material";
 import { type Mouth, SHUT } from "../mouth";
 import type { FigureFrame } from "../shapes";
-import { eyebrows, hair } from "./hair";
+import { CALM, type Mood } from "./feelings";
+import { BROW_POINT, createGaze, eyeTurns, type Look, turnsOf } from "./gaze";
+import { BROW_SHAPES, eyebrows, hair } from "./hair";
 import {
   type HeadModel,
   headPoints,
@@ -53,6 +55,7 @@ function headGeometry(model: HeadModel, look: HologramLook) {
       3,
     );
   });
+  geometry.morphAttributes.position.push(...eyeTurns(model, points));
   const normals = geometry.getAttribute("normal").array as Float32Array;
   return { geometry, points, normals };
 }
@@ -81,12 +84,61 @@ export function expression(
   };
 }
 
-const speedOf = (shape: string) =>
-  shape.startsWith("blink")
-    ? 60
-    : shape === "smile" || shape === "brow"
-      ? 6
-      : 32;
+/** Shapes that speech needs too. */
+const LIPS = new Set(["smile", "frown", "press", "wide", "round"]);
+
+/** Puts a feeling on the face. Speech keeps the lips: a feeling has what it leaves. */
+export function withMood(
+  face: Record<string, number>,
+  mood: Mood,
+  mouth: Mouth,
+): Record<string, number> {
+  const own = 1 - mood.strength;
+  const left = 1 - Math.min(0.55, mouth.open);
+  const shown: Record<string, number> = {
+    ...face,
+    smile: face.smile * own,
+    brow: face.brow * (0.35 + own * 0.65),
+  };
+  for (const [shape, value] of mood.face) {
+    if (shape === "lids") {
+      shown.blinkL = Math.max(shown.blinkL, value);
+      shown.blinkR = Math.max(shown.blinkR, value);
+    } else {
+      const share = LIPS.has(shape) ? left : 1;
+      shown[shape] = (shown[shape] ?? 0) + value * share;
+    }
+  }
+  return shown;
+}
+
+/** The upper lids go with the eyes. */
+function withLids(
+  face: Record<string, number>,
+  { pitch }: Look,
+): Record<string, number> {
+  const lid = Math.max(0, -pitch) * 1.1;
+  return {
+    ...face,
+    blinkL: Math.min(1, face.blinkL + lid),
+    blinkR: Math.min(1, face.blinkR + lid),
+    wideEyes: (face.wideEyes ?? 0) + Math.max(0, pitch) * 1.2,
+  };
+}
+
+/** The share of the way a face shape goes in a second. */
+const SPEEDS: Record<string, number> = {
+  blinkL: 60,
+  blinkR: 60,
+  smile: 6,
+  brow: 6,
+  sad: 14,
+  knit: 14,
+  squint: 14,
+  frown: 14,
+  wideEyes: 14,
+};
+const speedOf = (shape: string) => SPEEDS[shape] ?? 32;
 
 /** Blinks at uneven moments, like people do. */
 function blinker(): (time: number) => number {
@@ -98,13 +150,51 @@ function blinker(): (time: number) => number {
   };
 }
 
+/** The most the head turns to somebody, and the share of the way it goes; the
+ * eyes do the rest. */
+const HEAD_REACH = 0.7;
+const HEAD_SHARE = 0.6;
+/** Somebody further round than this is behind them. */
+const BEHIND = 1.5;
+
+const seen = new THREE.Vector3();
+/** Where `viewer` is, as `object` sees it from its own point `from`. */
+function lookAt(
+  viewer: THREE.Vector3,
+  object: THREE.Object3D,
+  from: THREE.Vector3,
+): Look {
+  const { x, y, z } = object.worldToLocal(seen.copy(viewer)).sub(from);
+  return { yaw: Math.atan2(x, z), pitch: Math.atan2(y, Math.hypot(x, z)) };
+}
+
+/** Turns the head part of the way to the other person, and into a thought. */
+function headTurner() {
+  const at: Look = { yaw: 0, pitch: 0 };
+  return (delta: number, viewer: Look, eyes: Look, thinking: boolean): Look => {
+    const ahead = Math.abs(viewer.yaw) < BEHIND ? viewer.yaw * HEAD_SHARE : 0;
+    const yaw = Math.min(HEAD_REACH, Math.max(-HEAD_REACH, ahead));
+    const share = Math.min(1, delta * 4);
+    at.yaw += (yaw + (thinking ? eyes.yaw * 0.25 : 0) - at.yaw) * share;
+    at.pitch += ((thinking ? eyes.pitch * 0.4 : 0) - at.pitch) * share;
+    return at;
+  };
+}
+
 export interface Head {
   /** Turns about the top of the neck. */
   object: THREE.Group;
   tick(frame: FigureFrame): void;
 }
 
-/** A head with hair, whose face speaks, blinks and smiles. */
+/** Sets how much of one shape the meshes show. */
+function setShape(meshes: THREE.Mesh[], i: number, value: number): void {
+  for (const { morphTargetInfluences } of meshes) {
+    if (morphTargetInfluences) morphTargetInfluences[i] = value;
+  }
+}
+
+/** A head with hair, whose face speaks, blinks, smiles and looks at you. */
 export async function createHead(
   look: HologramLook,
   shared: HologramUniforms,
@@ -124,35 +214,66 @@ export async function createHead(
   });
   for (const child of head.children) child.position.y = -PIVOT;
 
+  for (const mesh of brows) mesh.updateMorphTargets();
+  const between = BROW_POINT.clone().setY(BROW_POINT.y - PIVOT);
+
   const blink = blinker();
+  const gaze = createGaze();
+  const turnHead = headTurner();
   const shown = new Map<string, number>();
   return {
     object: head,
     tick(frame) {
-      const { time, delta, level, state } = frame;
+      const { time, delta, level, state, mood, viewer } = frame;
+      const thinking = state === "thinking";
+      const bearing = mood?.bearing ?? CALM;
+      const clock = mood?.clock ?? time;
       // Without a sound to follow, as in a text chat, loudness moves the mouth.
       const mouth =
         frame.mouth ??
         (level > 0
           ? { open: level, wide: Math.sin(time * 5) * 0.4 * level }
           : SHUT);
-      const wanted = expression(frame, mouth, blink(time));
+      let wanted = expression(frame, mouth, blink(clock));
+      if (mood) wanted = withMood(wanted, mood, mouth);
+      let turned: Look = { yaw: 0, pitch: 0 };
+      if (viewer && head.parent) {
+        const { away, down } = bearing;
+        const eyes = gaze({
+          time,
+          delta,
+          state,
+          viewer: lookAt(viewer, head, between),
+          away,
+          down,
+        });
+        wanted = withLids(wanted, eyes);
+        turnsOf(eyes).forEach((share, i) => {
+          setShape(faces, model.shapes.length + i, share);
+        });
+        const from = lookAt(viewer, head.parent, head.position);
+        turned = turnHead(delta, from, eyes, thinking);
+      }
       model.shapes.forEach((shape, i) => {
         const from = shown.get(shape) ?? 0;
         const step = Math.min(1, delta * speedOf(shape));
         const value = from + ((wanted[shape] ?? 0) - from) * step;
         shown.set(shape, value);
-        for (const mesh of faces) {
-          if (mesh.morphTargetInfluences) mesh.morphTargetInfluences[i] = value;
-        }
+        setShape(faces, i, value);
       });
       for (const mesh of brows) {
         mesh.position.y = (shown.get("brow") ?? 0) * 0.0055 - PIVOT;
       }
+      BROW_SHAPES.forEach((shape, i) => {
+        setShape(brows, i, shown.get(shape) ?? 0);
+      });
       head.rotation.set(
-        Math.sin(time * 0.8) * 0.018 + level * 0.035,
-        Math.sin(time * 0.43) * 0.05,
-        (state === "thinking" ? 0.06 : 0) + Math.sin(time * 0.5) * 0.02,
+        Math.sin(clock * 0.8) * 0.018 +
+          level * 0.035 +
+          bearing.nod -
+          turned.pitch,
+        Math.sin(clock * 0.43) * 0.05 + turned.yaw,
+        (thinking ? 0.06 : 0) + Math.sin(clock * 0.5) * 0.02 + bearing.side,
       );
     },
   };

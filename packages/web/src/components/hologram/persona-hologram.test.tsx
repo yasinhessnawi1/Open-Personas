@@ -5,6 +5,7 @@ import { PersonaHologram } from "./persona-hologram";
 const scene = {
   ready: Promise.resolve(),
   setState: vi.fn(),
+  feel: vi.fn(),
   turn: vi.fn(),
   resize: vi.fn(),
   setVisible: vi.fn(),
@@ -229,4 +230,29 @@ describe("PersonaHologram", () => {
     await act(async () => finish());
     expect(document.querySelector("canvas")).toBeNull();
   });
+});
+
+it("passes each new feeling on once", async () => {
+  const felt = { feeling: "joy" } as const;
+  const { rerender } = render(show());
+  await waitFor(() => expect(createHologram).toHaveBeenCalled());
+  await act(async () => {});
+  rerender(show({ felt }));
+  rerender(show({ felt, state: "speaking" }));
+  expect(scene.feel).toHaveBeenCalledExactlyOnceWith("joy");
+  rerender(show({ felt: { ...felt } }));
+  expect(scene.feel).toHaveBeenCalledTimes(2);
+});
+
+it("feels what came before the figure was there, once it is", async () => {
+  let arrive = () => {};
+  scene.ready = new Promise<undefined>((done) => {
+    arrive = () => done(undefined);
+  });
+  render(show({ felt: { feeling: "worry" } }));
+  await waitFor(() => expect(createHologram).toHaveBeenCalled());
+  await act(async () => {});
+  expect(scene.feel).not.toHaveBeenCalled();
+  await act(async () => arrive());
+  expect(scene.feel).toHaveBeenCalledExactlyOnceWith("worry");
 });

@@ -606,12 +606,19 @@ function threeClosest(
   return best;
 }
 
+/** The face shapes that bend the eyebrows, in the order of the geometry's own.
+ * Raising both (`brow`) moves the whole mesh. */
+export const BROW_SHAPES = ["sad", "knit"] as const;
+/** Hairs show a movement less than skin, so they go a little further. */
+const BROW_GAIN = 1.25;
+
 /** Eyebrows: short hairs on the skin above each eye. */
 export function eyebrows(
-  { base, part }: HeadModel,
+  model: HeadModel,
   points: Float32Array,
   normals: Float32Array,
 ): THREE.BufferGeometry {
+  const { base, part } = model;
   const random = chance(106);
   const near: number[] = [];
   for (let i = 0; i < part.length; i++) {
@@ -646,5 +653,35 @@ export function eyebrows(
     }
     ribbons.set(k, path, 0.00045, 1 + random() * 0.6);
   }
-  return ribbons.geometry();
+  const geometry = ribbons.geometry();
+  geometry.morphTargetsRelative = true;
+  geometry.morphAttributes.position = BROW_SHAPES.map((shape) =>
+    withSkin(model, points, near, geometry, shape),
+  );
+  return geometry;
+}
+
+/** How each point of `geometry` moves with the skin nearest to it. */
+function withSkin(
+  { face, faceScale, shapes }: HeadModel,
+  points: Float32Array,
+  near: number[],
+  geometry: THREE.BufferGeometry,
+  shape: string,
+): THREE.BufferAttribute {
+  const at = geometry.getAttribute("position");
+  const moved = new Float32Array(at.count * 3);
+  const k = shapes.indexOf(shape);
+  const scale = (faceScale[k] / 127) * BROW_GAIN;
+  for (let v = 0; v < at.count; v++) {
+    const closest = threeClosest(points, near, at.getX(v), at.getY(v));
+    const sum = closest.reduce((total, { weight }) => total + weight, 0);
+    for (const { i, weight } of closest) {
+      const share = (scale * weight) / sum;
+      for (let c = 0; c < 3; c++) {
+        moved[v * 3 + c] += face[k * points.length + i * 3 + c] * share;
+      }
+    }
+  }
+  return new THREE.BufferAttribute(moved, 3);
 }

@@ -12,12 +12,19 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { oklchToSrgb } from "@/lib/contrast";
 import type { Hologram } from "@/lib/hologram/figure";
 import type { Role } from "@/lib/hologram/human/director";
+import type { Feeling } from "@/lib/hologram/human/feelings";
 import type { Mouth } from "@/lib/hologram/mouth";
 import type { HologramScene } from "@/lib/hologram/scene";
 import { derivePersonaIdentityColor } from "@/lib/persona-identity";
 import { cn } from "@/lib/utils";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { HOLOGRAM_BACKDROP } from "./hologram-still";
+
+/** Something the persona felt just now. Each new object is felt once, so the same
+ * feeling can come twice. */
+export interface Felt {
+  feeling: Feeling;
+}
 
 /** Radians per pixel dragged. */
 const DRAG_SPEED = 0.009;
@@ -31,6 +38,7 @@ export function PersonaHologram({
   hologram,
   label,
   state = "listening",
+  felt = null,
   body,
   getLevel,
   getMouth,
@@ -42,6 +50,8 @@ export function PersonaHologram({
   /** What the picture is, for people who do not see it. */
   label: string;
   state?: AgentVisualState;
+  /** The newest feeling. Only people show it. */
+  felt?: Felt | null;
   /** Shows a person's whole body, in this role; without one, head and shoulders. */
   body?: Role;
   /** Poll how loud the persona is, 0 to 1. */
@@ -54,6 +64,9 @@ export function PersonaHologram({
   const stageRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<HologramScene | null>(null);
   const stateRef = useRef(state);
+  /** Whether the figure is there to feel something, and what came before it was. */
+  const isReadyRef = useRef(false);
+  const earlyRef = useRef<Feeling | null>(null);
   const levelRef = useRef(getLevel);
   const mouthRef = useRef(getMouth);
   const [status, setStatus] = useState<"loading" | "shown" | "failed">(
@@ -81,6 +94,12 @@ export function PersonaHologram({
   }, [state]);
 
   useEffect(() => {
+    if (!felt) return;
+    if (isReadyRef.current) sceneRef.current?.feel(felt.feeling);
+    else earlyRef.current = felt.feeling;
+  }, [felt]);
+
+  useEffect(() => {
     const stage = stageRef.current;
     if (!stage || still === null) return;
     setStatus("loading");
@@ -94,7 +113,10 @@ export function PersonaHologram({
     const release = () => {
       cancelled = true;
       for (const observer of observers) observer.disconnect();
-      if (sceneRef.current === scene) sceneRef.current = null;
+      if (sceneRef.current === scene) {
+        sceneRef.current = null;
+        isReadyRef.current = false;
+      }
       scene?.dispose();
       scene = null;
       canvas.remove();
@@ -134,6 +156,9 @@ export function PersonaHologram({
       observers.push(sizes, views);
       await scene.ready;
       if (cancelled) return;
+      isReadyRef.current = true;
+      if (earlyRef.current) scene.feel(earlyRef.current);
+      earlyRef.current = null;
       stage.prepend(canvas);
       shownAt = performance.now();
       setStatus("shown");

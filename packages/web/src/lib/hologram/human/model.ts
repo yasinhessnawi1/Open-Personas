@@ -11,6 +11,9 @@ export const PART = {
   gums: 2,
   teeth: 3,
   tongue: 4,
+  eye: 5,
+  iris: 6,
+  pupil: 7,
 } as const;
 /** Points under this height are the model's own shoulders. */
 const NECK_END = 0.085;
@@ -77,7 +80,7 @@ export function readModel(file: ArrayBuffer): HeadModel {
   };
 }
 
-export const loadModel = sharedFile("/holograms/head.bin", readModel);
+export const loadModel = sharedFile("/holograms/head-2.bin", readModel);
 
 /** The points of one person's head. */
 export function headPoints(model: HeadModel, face: number[]): Float32Array {

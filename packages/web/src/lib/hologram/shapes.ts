@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
+import type { Mood } from "./human/feelings";
 import type { Gesture } from "./human/pose";
 import { addGlow, type GlowOptions, type HologramUniforms } from "./material";
 import type { Mouth } from "./mouth";
@@ -15,6 +16,10 @@ export interface FigureFrame {
   state: AgentVisualState;
   /** The mouth of the sound playing now, when there is one to follow. */
   mouth?: Mouth;
+  /** Where the other person looks from, in the scene. Without it the eyes stay
+   * straight ahead. */
+  viewer?: THREE.Vector3;
+  mood?: Mood;
 }
 
 /** What a whole body can be asked to do. */
