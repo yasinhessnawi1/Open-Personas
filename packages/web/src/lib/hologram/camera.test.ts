@@ -21,3 +21,15 @@ it("follows the face from near by", () => {
   expect(close.look.x).toBe(0.3);
   expect(close.from.z).toBeLessThan(viewOf("half", face, 1).from.z);
 });
+
+it("fills a tall panel beside a chat: shoulders in, face in the upper part", () => {
+  const face = new THREE.Vector3(0, 0.6, 0);
+  for (const aspect of [0.25, 0.4, 0.6, 1.3]) {
+    const { from, look } = viewOf("beside", face, aspect);
+    const half = from.z * Math.tan(THREE.MathUtils.degToRad(FIELD / 2));
+    expect(half * aspect).toBeGreaterThan(0.2);
+    const up = (face.y - look.y) / half;
+    expect(up).toBeGreaterThan(0.3);
+    expect(up).toBeLessThan(0.6);
+  }
+});

@@ -9,13 +9,12 @@
  * while the figure is off screen.
  */
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { oklchToSrgb } from "@/lib/contrast";
+import { hologramColors } from "@/lib/hologram/colors";
 import type { Hologram } from "@/lib/hologram/figure";
 import type { Role } from "@/lib/hologram/human/director";
 import type { Feeling } from "@/lib/hologram/human/feelings";
 import type { Mouth } from "@/lib/hologram/mouth";
 import type { HologramScene } from "@/lib/hologram/scene";
-import { derivePersonaIdentityColor } from "@/lib/persona-identity";
 import { cn } from "@/lib/utils";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { HOLOGRAM_BACKDROP } from "./hologram-still";
@@ -129,14 +128,12 @@ export function PersonaHologram({
       if (restarts < MAX_RESTARTS) setStart({ restarts: restarts + 1 });
       else setStatus("failed");
     });
-    const color = oklchToSrgb(derivePersonaIdentityColor({ id: personaId }));
-
     void (async () => {
       const { createHologram } = await import("@/lib/hologram/scene");
       if (cancelled) return;
       scene = createHologram(canvas, {
         hologram: JSON.parse(key),
-        color: [color.r, color.g, color.b],
+        colors: hologramColors(personaId),
         still,
         body,
         getLevel: () => levelRef.current?.() ?? 0,

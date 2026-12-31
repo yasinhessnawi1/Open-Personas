@@ -822,8 +822,8 @@ not refresh that table, so within five minutes voice answers every delegated tas
 When an api rollback goes back past 073 while voice runs code that has R9-347, roll voice
 back in the same sitting ('Rolling back voice', below).
 
-**With made holograms:** a persona whose hologram was made (`figure: made`) cannot be loaded
-by code from before them. Never roll the api or voice back past that version once
+**With made holograms:** a persona whose hologram was made (`figure: made` or
+`figure: human`) cannot be loaded by code from before them. Never roll the api or voice back past that version once
 `PERSONA_API_HOLOGRAM_GENERATION_ENABLED` has been on ('Turning on made holograms', below).
 Turning the setting off stops new ones; it does not remove those already stored.
 

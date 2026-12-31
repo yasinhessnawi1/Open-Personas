@@ -117,8 +117,8 @@ Per-spec entries are added by the close-out phase of each spec.
   with a `look`: 32 numbers for the face, a hair style, a top and the width of the shoulders. It
   is picked, never worked out from a name, a gender or an origin, and it cannot hold a picture.
 - **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
-  language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes
-  it in simple shapes, stored as `identity.hologram` with the figure `made`. It is made in the
+  language model says what the persona is. A person gets the figure `human`; an animal or a thing
+  is described in simple shapes, stored as `identity.hologram` with the figure `made`. It is made in the
   background and never costs credits. `POST /v1/personas/{persona_id}/hologram` makes a new one,
   and personas now report `hologram` and `hologram_status`. A hologram you choose yourself is
   never replaced by one that was still being made. Operators can switch it off with
@@ -547,6 +547,14 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **Holograms are easy to see and to tell apart.** Violet and blue figures were drawn much darker than
+  green ones, and skin, hair and clothes had one colour. Now all are about as bright. In the people you
+  can pick or have made, the face stands out from the hair and the clothes, and the hair has a second
+  colour, so two personas with the same colour still differ. The small round pictures come closer to the face. Beside a chat a person fills
+  the tall panel instead of standing small in the middle.
+- **Beside a chat the persona talks at the pace of a voice.** It moved for the second or two in which
+  the text arrived. It now says the reply in its own time, up to about 14 seconds after a long one,
+  and shows a feeling with the sentence it belongs to. A new message stops the old answer.
 - **In a long chat the message box and the persona stay in view.** On a wide screen the whole page
   scrolled, with the box at the very end. Now only the messages scroll.
 - **A persona that can edit files now does so when you ask.** Its instructions named only the older
@@ -1470,6 +1478,13 @@ Per-spec entries are added by the close-out phase of each spec.
   is nothing to migrate and nothing to redo, and the system does not guess on
   your behalf: if a persona never said, it still does not say, and nothing
   changes for it.
+- **A made hologram shows who the persona is, not a tool of its job.** The model was told to pick a tool
+  or a place and never a person, so a cooking mentor became a knife. It now first decides what the persona
+  is. A person becomes a person: the model picks clothes that suit the work; the face and the hair are
+  chance, so nothing is guessed from a name, a gender or an origin. A persona that says it is an animal,
+  a robot or a thing becomes that, with a front that looks at you. A new persona recorded as a woman no
+  longer always gets the same figure. Stored holograms stay; "Make another" on the persona's page makes
+  a new one.
 
 ## [1.2.1] - 2026-09-20
 

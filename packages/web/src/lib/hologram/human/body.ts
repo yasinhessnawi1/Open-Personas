@@ -144,6 +144,8 @@ export async function createWhole(
   const { skeleton } = bones;
   const wear = (name: string, gain: number, fabric?: Fabric) =>
     addGlow(person, model.parts[name], shared, { gain, fabric, skeleton });
+  const bare = (name: string) =>
+    addGlow(person, model.parts[name], shared, { tone: "skin", skeleton });
   addGlow(person, dress(model.parts.top, look.top), shared, {
     gain: 0.78,
     fabric: look.top,
@@ -152,9 +154,9 @@ export async function createWhole(
   if (!bust) {
     wear("legs", 0.56, "legs");
     wear("shoes", 0.8, "shoes");
-    wear("hands", 1);
+    bare("hands");
   }
-  if (look.top === "round") wear("arms", 1);
+  if (look.top === "round") bare("arms");
   if (look.top in model.parts) wear(look.top, 0.9, "plain");
   head.object.position
     .copy(model.shift)

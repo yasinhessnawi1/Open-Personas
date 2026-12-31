@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import random
 import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -239,8 +240,9 @@ def test_a_very_long_background_is_cut() -> None:
 
 def test_a_good_reply_needs_one_call_with_room_to_reason() -> None:
     backend = _Backend(_GOOD)
-    design = asyncio.run(service.design_hologram(_identity(), backend=backend))
-    assert design.name == "an old lighthouse"
+    hologram = asyncio.run(service.design_hologram(_identity(), backend=backend))
+    assert hologram.design is not None
+    assert hologram.design.name == "an old lighthouse"
     assert [call["max_tokens"] for call in backend.calls] == [12_000]
 
 
@@ -276,20 +278,96 @@ def test_both_attempts_share_one_time_limit() -> None:
         asyncio.run(service.design_hologram(_identity(), backend=_Slow(), timeout_s=0.01))
 
 
-@pytest.mark.parametrize(
-    ("presentation", "expected"),
-    [
-        (None, False),
-        ({"form": "human", "presents": "feminine"}, True),
-        ({"form": "human", "presents": "masculine"}, False),
-        ({"form": "human"}, False),
-        ({"form": "synthetic", "presents": "feminine"}, False),
-    ],
-)
-def test_only_a_human_feminine_persona_gets_the_person(
-    presentation: dict[str, str] | None, *, expected: bool
-) -> None:
-    assert service.wants_person_figure(_identity(presentation=presentation)) is expected
+# -- a person, or the thing itself ------------------------------------------
+
+
+_PERSON = json.dumps({"person": {"top": "shirt"}})
+
+
+def _made_for(*replies: str, **presentation: str) -> tuple[PersonaHologram, _Backend]:
+    backend = _Backend(*replies)
+    identity = _identity(presentation=presentation or None)
+    return asyncio.run(service.design_hologram(identity, backend=backend)), backend
+
+
+def test_a_person_gets_the_clothes_the_model_picked_and_a_face_by_chance() -> None:
+    first, _ = _made_for(_PERSON)
+    second, _ = _made_for(_PERSON)
+    assert first.figure == "human"
+    assert first.look is not None
+    assert second.look is not None
+    assert first.look.top == second.look.top == "shirt"
+    assert first.look.face != second.look.face
+
+
+def test_the_model_has_no_say_in_face_hair_and_shoulders() -> None:
+    said = {"top": "roll", "hair": "long", "face": [3.0] * 32, "shoulders": 1.25}
+    reply = json.dumps({"person": said})
+    looks = [service.parse_reply(reply, _identity()).look for _ in range(60)]
+    assert {look.top for look in looks if look} == {"roll"}
+    assert len({look.hair for look in looks if look}) > 3
+    assert len({look.face for look in looks if look}) == 60
+    assert len({look.shoulders for look in looks if look}) > 3
+
+
+def test_the_model_does_not_get_the_name_or_what_the_persona_presents_as() -> None:
+    identity = _identity(
+        name="Fatima Al Amin",
+        role="maths teacher",
+        background="Patient, and almost never late.",
+        presentation={"form": "human", "presents": "feminine", "appearance": "long dark hair"},
+    )
+    _system, user = service.build_design_messages(identity)
+    facts = json.loads(user.content.split("<persona>")[1].split("</persona>")[0])
+    assert facts == {
+        "role": "maths teacher",
+        "background": "Patient, and almost never late.",
+        "form": "human",
+    }
+
+
+def test_a_word_that_is_not_in_the_lists_is_left_to_chance() -> None:
+    for odd in ("armour", ["shirt"], None, 7):
+        look = service.parse_reply(json.dumps({"person": {"top": odd}}), _identity()).look
+        assert look is not None
+        assert look.top in service._TOPS  # noqa: SLF001
+
+
+def test_a_face_by_chance_always_passes_the_schema() -> None:
+    for seed in range(200):
+        look = service.new_person(chance=random.Random(seed)).look
+        assert look is not None
+        assert max(abs(number) for number in look.face) <= 2.4
+
+
+def test_a_persona_recorded_as_human_never_becomes_a_thing() -> None:
+    hologram, backend = _made_for(_GOOD, _PERSON, form="human")
+    assert hologram.figure == "human"
+    assert "is a person" in backend.calls[1]["messages"][-1].content
+    # Two replies nobody can use: still a person, and no third call.
+    hologram, backend = _made_for(_GOOD, "no", form="human")
+    assert hologram.figure == "human"
+    assert len(backend.calls) == 2
+
+
+def test_a_persona_recorded_as_synthetic_never_becomes_a_person() -> None:
+    hologram, backend = _made_for(_PERSON, _GOOD, form="synthetic")
+    assert hologram.figure == "made"
+    assert "not a person" in backend.calls[1]["messages"][-1].content
+    with pytest.raises(service.HologramDesignError):
+        _made_for(_PERSON, _PERSON, form="synthetic")
+    both = json.dumps({**service.EXAMPLES[1], "person": {"top": "shirt"}})
+    assert _made_for(both, form="synthetic")[0].figure == "made"
+    assert _made_for(both)[0].figure == "human"
+
+
+def test_the_prompt_asks_who_it_is_and_not_what_it_does() -> None:
+    system, _user = service.build_design_messages(_identity())
+    assert "tool of its trade" not in system.content
+    assert "never a tool it uses" in system.content
+    assert "Never let a name, a gender, an origin or a faith decide" in system.content
+    for name in service._TOPS:  # noqa: SLF001
+        assert name in system.content
 
 
 # -- which model, and never a charge ----------------------------------------
