@@ -393,4 +393,4 @@ def test_the_kept_numbers_are_the_servers_and_ci_has_its_own(
     assert many_languages._main(["--check", "--against", str(github)]) == 0  # noqa: SLF001
     said = capsys.readouterr().out
     assert "can NOT use it" in said
-    assert "can use it" in said
+    assert f"matches {github.name}" in said

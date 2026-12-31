@@ -1030,7 +1030,8 @@ persona is searched in English until they are done.
    ```
 
    The check loads the model beside the app for a moment, so leave it out below 1,500 MB, or when
-   `docker stats --no-stream open-persona-api` shows more than 3 GB of its 4.
+   `docker stats --no-stream open-persona-api` shows more than 3 GB of its 4. Repeat the check after
+   a deploy that brings a new onnxruntime: CI sees only its own machine.
 2. Set `PERSONA_MEMORY_MANY_LANGUAGES=write` and run `bin/compose.sh up -d --no-build --no-deps api`.
    Searches are as before, and the api begins to fill in.
 3. See how many still wait. 1,000 memories take 20 to 60 minutes. Go on at 0:

@@ -46,7 +46,8 @@ __all__ = [
 _log = get_logger("stores.many_languages")
 
 DIMENSION: Final = 768
-#: Stored with every vector. Change it with anything that changes the numbers.
+#: Stored with every vector. Change it with anything that changes the numbers, a new check file
+#: included.
 MODEL_KEY: Final = "e5-base-int8-1"
 
 _REPO: Final = "intfloat/multilingual-e5-base"
@@ -247,9 +248,13 @@ def _main(arguments: Sequence[str]) -> int:
     kept_file = Path(arguments[arguments.index("--against") + 1]) if against else _CHECK_FILE
     apart = _apart(vectors, kept_file)
     fits = apart <= SAME_WITHIN
+    if against:
+        said = f"This machine {'matches' if fits else 'does NOT match'} {kept_file.name}"
+    else:
+        said = f"This machine {'can' if fits else 'can NOT'} use it"
     sys.stdout.write(
-        f"This machine {'can' if fits else 'can NOT'} use it: its numbers are at most {apart:.5f} "
-        f"from the kept ones, and {SAME_WITHIN} is allowed.\n"
+        f"{said}: its numbers are at most {apart:.5f} from the kept ones, and {SAME_WITHIN} is "
+        "allowed.\n"
     )
     return 0 if fits else 1
 
