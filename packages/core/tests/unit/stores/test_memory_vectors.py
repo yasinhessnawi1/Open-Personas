@@ -6,12 +6,14 @@ import asyncio
 import base64
 import json
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+from loguru import logger
 from persona.audit import MemoryAuditLogger
 from persona.recall.config import RecallSettings
 from persona.recall.contiguity import DrillStop, QuestionType
@@ -19,14 +21,19 @@ from persona.recall.fusion import fuse
 from persona.recall.gate import passes_confidence
 from persona.recall.models import RecallLeg
 from persona.schema.chunks import PersonaChunk
-from persona.stores import many_languages
+from persona.stores import many_languages, memory_vectors_fill
 from persona.stores.episodic import EpisodicStore
-from persona.stores.many_languages import ManyLanguagesModel, ModelNotReadyError
+from persona.stores.many_languages import (
+    ManyLanguagesModel,
+    ModelNotReadyError,
+    WrongProcessorError,
+)
 from persona.stores.memory_vectors import (
     WIDE_DIM,
     ManyLanguages,
     ManyLanguagesSettings,
     WideVectors,
+    memory_was_saved,
     wide_relevance,
 )
 from persona.stores.memory_vectors_fill import WideVectorKeeper
@@ -41,6 +48,7 @@ _SETTING = "PERSONA_MEMORY_MANY_LANGUAGES"
 
 class _Model:
     key = "made-up"
+    ready = True
 
     def __init__(self, error: Exception | None = None, size: int = WIDE_DIM) -> None:
         self.error, self.size = error, size
@@ -69,9 +77,11 @@ def test_it_is_off_unless_somebody_switches_it_on(
     model = _Model()
     wide = WideVectors(model=model)
     assert wide.step is ManyLanguages.OFF
-    assert wide.for_texts(["a"]) == [None]
     assert wide.for_question("a") is None
     wide.warm()
+    memory_was_saved.clear()
+    wide.saved()
+    assert not memory_was_saved.is_set()
     assert model.asked == [], "off never touches the model"
 
 
@@ -81,30 +91,48 @@ def test_a_step_nobody_knows_is_refused(monkeypatch: pytest.MonkeyPatch) -> None
         ManyLanguagesSettings()
 
 
-def test_the_second_step_stores_and_the_third_searches_too() -> None:
+def test_only_the_third_step_searches_and_both_tell_the_keeper_of_a_save() -> None:
     model = _Model()
-    write = WideVectors(ManyLanguages.WRITE, model)
-    assert None not in write.for_texts(["a", "b"])
-    assert write.for_question("a") is None
-    search = WideVectors(ManyLanguages.SEARCH, model)
-    assert None not in search.for_texts(["c"])
-    assert search.for_question("d") == [1.0] * WIDE_DIM
-    assert model.asked == [("text", ["a", "b"]), ("text", ["c"]), ("question", ["d"])]
+    for step, searched in ((ManyLanguages.WRITE, None), (ManyLanguages.SEARCH, [1.0] * WIDE_DIM)):
+        memory_was_saved.clear()
+        wide = WideVectors(step, model)
+        wide.saved()
+        assert memory_was_saved.is_set()
+        assert wide.for_question("d") == searched
+    assert model.asked == [("question", ["d"])]
 
 
 @pytest.mark.parametrize(
     "model",
-    [_Model(ModelNotReadyError("not here")), _Model(RuntimeError("secret words")), _Model(size=3)],
+    [
+        _Model(ModelNotReadyError("not here")),
+        _Model(RuntimeError("secret words")),
+        _Model(size=3),
+    ],
 )
 def test_a_model_that_fails_is_left_alone_for_a_while(model: _Model) -> None:
     now = [0.0]
     wide = WideVectors(ManyLanguages.SEARCH, model, clock=lambda: now[0])
     assert wide.for_question("a") is None
-    assert wide.for_texts(["a"]) == [None]
+    assert wide.for_question("a") is None
     assert len(model.asked) == 1
     now[0] = 301.0
     assert wide.for_question("a") is None
     assert len(model.asked) == 2
+
+
+def test_a_search_on_an_event_loop_never_waits_for_the_model_to_load() -> None:
+    model = _Model()
+    model.ready = False
+    wide = WideVectors(ManyLanguages.SEARCH, model)
+
+    async def on_the_loop() -> list[float] | None:
+        return wide.for_question("a")
+
+    assert asyncio.run(on_the_loop()) is None
+    assert model.asked == []
+    model.ready = True
+    assert asyncio.run(on_the_loop()) is not None, "and it uses it as soon as it is there"
 
 
 def test_without_the_file_the_app_never_downloads(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,17 +181,61 @@ def test_a_long_text_is_read_to_its_end_in_pieces_that_fit(words: int) -> None:
     assert read == list(range(words)), "nothing lost, nothing twice"
 
 
-def test_a_processor_that_computes_other_numbers_is_refused() -> None:
+def _kept() -> list[list[float]]:
     kept = json.loads(many_languages._CHECK_FILE.read_text(encoding="utf-8"))  # noqa: SLF001
     assert kept["key"] == many_languages.MODEL_KEY
-    right = [
-        list(np.frombuffer(base64.b64decode(one), dtype="<f2").astype(float))
+    return [
+        [float(x) for x in np.frombuffer(base64.b64decode(one), dtype="<f2")]
         for one in kept["vectors"]
     ]
-    assert len(right[0]) == WIDE_DIM
-    assert many_languages._apart(right) < 1e-6  # noqa: SLF001
-    other = [[x + 0.02 * (-1) ** n for n, x in enumerate(one)] for one in right]
-    assert many_languages._apart(other) > many_languages.SAME_WITHIN  # noqa: SLF001
+
+
+def _machine(monkeypatch: pytest.MonkeyPatch, numbers: list[list[float]]) -> list[str]:
+    """A machine that computes ``numbers``; returns what it did."""
+    did: list[str] = []
+
+    def opened() -> tuple[None, None]:
+        did.append("opened")
+        return None, None
+
+    def ran(_loaded: object, _prefix: str, texts: Sequence[str], **_kwargs: object) -> object:
+        did.append("ran")
+        return numbers[: len(texts)]
+
+    monkeypatch.setattr(many_languages, "_open_files", opened)
+    monkeypatch.setattr(many_languages, "_run", ran)
+    return did
+
+
+def test_a_processor_with_the_kept_numbers_uses_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    did = _machine(monkeypatch, _kept())
+    model = ManyLanguagesModel()
+    assert not model.ready
+    assert len(model.questions(["a"])[0]) == WIDE_DIM
+    assert model.ready
+    model.questions(["b"])
+    assert did == ["opened", "ran", "ran", "ran"]
+
+
+def test_a_processor_with_other_numbers_is_refused_once_for_the_whole_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = [[x + 0.02 * (-1) ** n for n, x in enumerate(one)] for one in _kept()]
+    did = _machine(monkeypatch, other)
+    said: list[str] = []
+    sink = logger.add(lambda message: said.append(str(message)), level="WARNING")
+    model = ManyLanguagesModel()
+    try:
+        for _call in range(3):  # each voice call builds its own
+            wide = WideVectors(ManyLanguages.SEARCH, model)
+            wide.warm()
+            assert wide.for_question("a") is None
+    finally:
+        logger.remove(sink)
+    assert did == ["opened", "ran"], "loaded and compared one time"
+    assert len([line for line in said if "computes other numbers" in line]) == 1
+    keeper = WideVectorKeeper(_Fill(WrongProcessorError("no")))  # type: ignore[arg-type]
+    assert keeper._once() is None, "and the keeper ends"  # noqa: SLF001
 
 
 def _chunk(distance: float, relevance: float | None = None) -> PersonaChunk:
@@ -200,37 +272,15 @@ def test_recall_reads_the_relevance_and_not_the_close_distances_of_the_wide_mode
     )
 
 
-def test_a_save_computes_what_is_short_and_leaves_the_rest_to_the_keeper() -> None:
-    model = _Model()
-    wide = WideVectors(ManyLanguages.WRITE, model)
-    made = wide.for_texts(["a" * 1500, "b" * 1500, "c" * 1500, "d"])
-    assert [one is not None for one in made] == [True, True, False, False]
-    assert [len(text) for _, texts in model.asked for text in texts] == [1500, 1500]
-    assert wide.for_texts(["e" * 5000]) == [None]
-
-
-def test_a_save_on_an_event_loop_never_waits_for_the_model() -> None:
-    model = _Model()
-    wide = WideVectors(ManyLanguages.WRITE, model)
-
-    async def on_the_loop() -> list[list[float] | None]:
-        return wide.for_texts(["a"])
-
-    assert asyncio.run(on_the_loop()) == [None]
-    assert model.asked == []
-
-
-def test_a_process_that_only_searches_stores_none() -> None:
-    model = _Model()
-    voice = WideVectors(ManyLanguages.SEARCH, model, stores=False)
-    assert voice.for_texts(["a"]) == [None]
-    assert voice.for_question("a") is not None
-
-
 class _Fill:
     def __init__(self, *answers: int | Exception) -> None:
         self.answers = list(answers)
         self.asked = threading.Event()
+
+        self.niceness: list[str] = []
+
+    def load(self) -> None:
+        self.niceness.append("loaded")
 
     def step(self) -> int:
         self.asked.set()
@@ -253,6 +303,34 @@ def test_the_keeper_ends_when_it_is_asked_to() -> None:
     keeper.close()
     keeper._thread.join(5)  # noqa: SLF001
     assert not keeper._thread.is_alive()  # noqa: SLF001
+
+
+def test_the_keeper_loads_the_model_before_its_priority_goes_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fill = _Fill()
+    monkeypatch.setattr(
+        memory_vectors_fill, "_lower_priority", lambda: fill.niceness.append("lowered")
+    )
+    keeper = WideVectorKeeper(fill, idle_s=60.0)  # type: ignore[arg-type]
+    keeper.start()
+    assert fill.asked.wait(5)
+    keeper.close()
+    keeper._thread.join(5)  # noqa: SLF001
+    assert fill.niceness == ["loaded", "lowered"]
+
+
+def test_a_save_wakes_the_keeper() -> None:
+    fill = _Fill()
+    keeper = WideVectorKeeper(fill, idle_s=60.0)  # type: ignore[arg-type]
+    memory_was_saved.clear()
+    keeper.start()
+    assert fill.asked.wait(5)
+    time.sleep(0.1)
+    fill.asked.clear()
+    WideVectors(ManyLanguages.WRITE, _Model()).saved()
+    assert fill.asked.wait(5), "long before its next look"
+    keeper.close()
 
 
 def test_an_episodic_search_orders_by_relevance_and_not_by_raw_distance() -> None:

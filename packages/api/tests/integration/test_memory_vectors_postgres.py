@@ -11,10 +11,10 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from loguru import logger
 from persona.audit import MemoryAuditLogger
 from persona.schema.chunks import PersonaChunk
 from persona.stores import postgres as postgres_module
+from persona.stores.episodic import EpisodicStore
 from persona.stores.many_languages import ModelNotReadyError
 from persona.stores.memory_vectors import WIDE_DIM, ManyLanguages, WideVectors, wide_relevance
 from persona.stores.memory_vectors_fill import WideVectorFill, WideVectorKeeper
@@ -23,7 +23,7 @@ from persona_api.services.memory_service import match_episodic_by_text
 from sqlalchemy import text
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Sequence
 
     from sqlalchemy import Engine
 
@@ -52,6 +52,7 @@ class _English:
 
 class _Wide:
     key = "made-up-1"
+    ready = True
 
     def __init__(self, *, stop_after: int | None = None) -> None:
         self.seen: list[str] = []
@@ -62,7 +63,7 @@ class _Wide:
 
     def texts(self, texts: Sequence[str]) -> list[list[float]]:
         if self.stop_after is not None and len(self.seen) >= self.stop_after:
-            raise RuntimeError("the machine stopped")
+            raise KeyboardInterrupt
         self.seen += texts
         return self.questions(texts)
 
@@ -87,14 +88,6 @@ def people(pg_engine: Engine) -> Engine:
     return pg_engine
 
 
-@pytest.fixture
-def warnings_said() -> Iterator[list[str]]:
-    said: list[str] = []
-    sink = logger.add(lambda message: said.append(str(message)), level="WARNING")
-    yield said
-    logger.remove(sink)
-
-
 def _backend(engine: Engine, step: ManyLanguages, model: _Wide | None = None) -> PostgresBackend:
     return PostgresBackend(
         engine=engine, embedder=_English(), wide=WideVectors(step, model or _Wide())
@@ -112,6 +105,20 @@ def _memory(word: str, persona: str = "p1", words: str | None = None) -> Persona
 def _save(backend: PostgresBackend, *words: str, persona: str = "p1") -> None:
     chunks = [_memory(word, persona) for word in words]
     backend.upsert(persona_id=persona, store_kind="episodic", chunks=chunks)
+
+
+def _save_and_fill(engine: Engine, *words: str, persona: str = "p1") -> None:
+    _save(_backend(engine, _WRITE), *words, persona=persona)
+    _fill_all(engine)
+
+
+def _fill_all(engine: Engine, model: _Wide | None = None) -> _Wide:
+    model = model or _Wide()
+    fill = WideVectorFill(engine, model)
+    for _ in range(20):
+        if fill.step(2) == 0:
+            return model
+    raise AssertionError("it never ends")
 
 
 def _hits(
@@ -137,9 +144,11 @@ def test_off_stores_and_finds_as_before(people: Engine, monkeypatch: pytest.Monk
 
 def test_the_steps_one_after_the_other_and_back(people: Engine) -> None:
     _save(_backend(people, _OFF), "dog", "boat")
-    write = _backend(people, _WRITE)
+    model = _Wide()
+    write = _backend(people, _WRITE, model)
     _save(write, "bread")
-    assert _wide_rows(people) == 1
+    assert model.seen == [], "a save never waits for the model"
+    assert _wide_rows(people) == 0
     assert _hits(write, "bread")[0].relevance is None, "the second step searches in English"
 
     _fill_all(people)
@@ -154,25 +163,23 @@ def test_the_steps_one_after_the_other_and_back(people: Engine) -> None:
     assert (back.id, back.distance, back.relevance) == ("p1-boat", 0.0, None)
 
 
-def test_while_one_memory_waits_none_is_left_out(people: Engine, warnings_said: list[str]) -> None:
-    _save(_backend(people, _WRITE), "dog", "boat")
-    _save(_backend(people, _OFF), "camera")  # somebody still runs without the setting
-    _save(_backend(people, _WRITE), "choir", persona="p2")
+def test_while_one_memory_waits_none_is_left_out(people: Engine) -> None:
+    _save_and_fill(people, "dog", "boat")
+    _save_and_fill(people, "choir", persona="p2")
+    _save(_backend(people, _WRITE), "camera")
     search = _backend(people, _SEARCH)
     found = _hits(search, "camera")
     assert {h.id for h in found} == {"p1-dog", "p1-boat", "p1-camera"}
     assert found[0].id == "p1-camera"
     assert all(h.relevance is None for h in found), "one model for the whole answer"
     assert _hits(search, "choir", persona="p2")[0].relevance is not None, "p2 has all of them"
-    _hits(search, "dog")
-    assert len([line for line in warnings_said if "no many-language vector yet" in line]) == 1
 
 
 def test_a_memory_saved_in_the_middle_of_a_search_is_not_lost(
     people: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Between the two statements of a search another process saves a row without a vector."""
-    _save(_backend(people, _WRITE), "dog", "boat")
+    _save_and_fill(people, "dog", "boat")
     _save(_backend(people, _OFF), "bread")
     search = _backend(people, _SEARCH)
     real = search._nearest  # noqa: SLF001
@@ -191,7 +198,7 @@ def test_a_memory_saved_in_the_middle_of_a_search_is_not_lost(
 
 
 def test_a_text_changed_by_an_older_version_loses_its_old_vector(people: Engine) -> None:
-    _save(_backend(people, _WRITE), "dog")
+    _save_and_fill(people, "dog")
     changed = _memory("dog", words="about the boat")
     with people.begin() as conn:  # it knows nothing of the second vector and leaves it
         conn.execute(
@@ -208,9 +215,10 @@ def test_a_text_changed_by_an_older_version_loses_its_old_vector(people: Engine)
     assert hit.relevance == pytest.approx(1.0, abs=1e-5)
 
 
-def test_saving_again_without_the_model_drops_the_old_vector(people: Engine) -> None:
-    _save(_backend(people, _WRITE), "dog")
-    _save(_backend(people, _WRITE, _Gone()), "dog")
+def test_saving_over_a_memory_drops_the_vector_of_its_old_words(people: Engine) -> None:
+    _save_and_fill(people, "dog")
+    assert _wide_rows(people) == 1
+    _save(_backend(people, _OFF), "dog")
     assert _wide_rows(people) == 0
 
 
@@ -220,13 +228,43 @@ def test_without_the_model_memories_are_saved_and_found(people: Engine) -> None:
     assert _hits(gone, "boat")[0].id == "p1-boat"
 
 
-def _fill_all(engine: Engine, model: _Wide | None = None) -> _Wide:
-    model = model or _Wide()
-    fill = WideVectorFill(engine, model)
-    for _ in range(20):
-        if fill.step(2) == 0:
-            return model
-    raise AssertionError("it never ends")
+def test_a_memory_forgotten_while_the_model_runs_stays_forgotten(people: Engine) -> None:
+    """The keeper has read the memory. Then its chat is deleted with all it said."""
+    _save(_backend(people, _WRITE), "dog", "boat")
+
+    class _Slow(_Wide):
+        def texts(self, texts: Sequence[str]) -> list[list[float]]:
+            store = EpisodicStore(
+                backend=_backend(people, _WRITE), audit_logger=MemoryAuditLogger()
+            )
+            store.remove_documents("p1", ["p1-dog"])
+            return super().texts(texts)
+
+    WideVectorFill(people, _Slow()).step()
+    with people.connect() as conn:
+        left = conn.execute(text("SELECT id, embedding_wide IS NULL FROM memory_chunks")).all()
+    assert [tuple(row) for row in left] == [("p1-boat", False)]
+
+
+def test_one_memory_that_always_fails_does_not_stop_the_others(people: Engine) -> None:
+    _save(_backend(people, _OFF), "dog", "boat", "bread", "choir")
+
+    class _Chokes(_Wide):
+        def texts(self, texts: Sequence[str]) -> list[list[float]]:
+            if any("bread" in text for text in texts):
+                raise RuntimeError("secret words")
+            return super().texts(texts)
+
+    now = [0.0]
+    model = _Chokes()
+    fill = WideVectorFill(people, model, clock=lambda: now[0])
+    while fill.step(3):
+        pass
+    assert _wide_rows(people) == 3
+    assert _hits(_backend(people, _SEARCH), "bread")[0].id == "p1-bread", "still found, in English"
+    now[0] = 3601.0
+    assert fill.step(3) == 1, "tried again after an hour"
+    assert fill.step(3) == 0
 
 
 def test_filling_does_everybody_once_and_touches_nothing_else(people: Engine) -> None:
@@ -244,7 +282,7 @@ def test_filling_does_everybody_once_and_touches_nothing_else(people: Engine) ->
 
 def test_a_crash_keeps_what_was_done(people: Engine) -> None:
     _save(_backend(people, _OFF), "dog", "boat", "bread", "choir", "camera")
-    with pytest.raises(RuntimeError, match="the machine stopped"):
+    with pytest.raises(KeyboardInterrupt):
         _fill_all(people, _Wide(stop_after=2))
     assert _wide_rows(people) == 2
     assert len(_fill_all(people).seen) == 3
@@ -268,7 +306,7 @@ def test_a_memory_that_changed_while_it_was_filled_keeps_waiting(people: Engine)
 
 def test_what_a_save_missed_comes_back_by_itself(people: Engine) -> None:
     """One save without the model sends the persona to the English search, and the keeper back."""
-    _save(_backend(people, _WRITE), "dog")
+    _save_and_fill(people, "dog")
     _save(_backend(people, _WRITE, _Gone()), "boat")
     search = _backend(people, _SEARCH)
     assert _hits(search, "boat")[0].relevance is None
@@ -290,7 +328,8 @@ def test_what_a_forget_deletes_does_not_depend_on_the_setting(people: Engine) ->
         def questions(self, texts: Sequence[str]) -> list[list[float]]:
             return [[1.0] * WIDE_DIM for _ in texts]
 
-    _save(_backend(people, _WRITE, _Blurred()), "dog", "boat")
+    _save(_backend(people, _WRITE), "dog", "boat")
+    _fill_all(people, _Blurred())
     search = _backend(people, _SEARCH, _Blurred())
     assert all(h.distance == pytest.approx(0.0, abs=1e-6) for h in _hits(search, "dog"))
     for backend in (search, _backend(people, _OFF)):

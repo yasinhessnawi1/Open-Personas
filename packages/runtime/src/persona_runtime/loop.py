@@ -39,8 +39,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import partial
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, TypeVar, cast
 
 from persona.audit import AuditAction
 from persona.autonomy import policy_for, resolve_autonomy
@@ -161,13 +160,13 @@ from persona_runtime.task_origination.reschedule_flow import (
     assemble_reschedule_echo,
     change_has_passed,
 )
-from persona_runtime.threads import finish_despite_cancel, finish_in_thread
 
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncIterator,
         Awaitable,
         Callable,
+        Coroutine,
         Iterable,
         Iterator,
         Sequence,
@@ -220,6 +219,7 @@ __all__ = ["ConversationLoop"]
 
 _logger = get_logger("runtime.loop")
 
+_T = TypeVar("_T")
 
 _MAX_TOOL_ROUNDS_NUDGE = (
     "You have used the maximum number of tool calls for this turn. "
@@ -1078,14 +1078,8 @@ class ConversationLoop:
             # R9-316: the completion was shown, so the turn is served (charged the flat
             # floor, as always) even if this write is refused for a forgotten conversation.
             self._last_turn_served = True
-            await finish_in_thread(
-                partial(
-                    self._write_episodic,
-                    persona_id,
-                    user_message,
-                    completion_text,
-                    conversation.conversation_id,
-                )
+            self._write_episodic(
+                persona_id, user_message, completion_text, conversation.conversation_id
             )
             yield _final_chunk(None)
             return
@@ -2316,16 +2310,7 @@ class ConversationLoop:
         # Before the memory is written, so the memory of a turn is not older than its messages
         # (:class:`~persona_runtime.retrieval.OwnChat` relies on it).
         now = datetime.now(UTC)
-        # In a thread: an embedding model runs in it, for a second or more on a long answer.
-        await finish_in_thread(
-            partial(
-                self._write_episodic,
-                persona_id,
-                user_message,
-                assistant_text,
-                conversation.conversation_id,
-            )
-        )
+        self._write_episodic(persona_id, user_message, assistant_text, conversation.conversation_id)
         self._turn_log_writer.write(turn_log)
         # Persist the multimodal content when the turn carried images (so the
         # stored turn matches what the model saw); the API persistence boundary
@@ -2454,7 +2439,7 @@ class ConversationLoop:
                 )
             return ack
         try:
-            outcome = await finish_despite_cancel(
+            outcome = await _finish_despite_cancel(
                 asyncio.to_thread(port.steer, intent.verb, intent.task_id)
             )
         except Exception as exc:  # noqa: BLE001 - a steering miss must not fail the turn
@@ -3754,6 +3739,21 @@ def _round_tokens(rounds: Sequence[PricedRound]) -> tuple[int, int]:
     prompt = sum(r.prompt_tokens for r in rounds) + failed_prompt
     completion = sum(r.completion_tokens for r in rounds) + failed_completion
     return prompt, completion
+
+
+async def _finish_despite_cancel(work: Coroutine[Any, Any, _T]) -> _T:
+    """Wait for ``work`` to its end; a cancel that arrives meanwhile is dropped (TC0)."""
+    task = asyncio.ensure_future(work)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                current.uncancel()
+        except Exception:  # noqa: BLE001 - raised to the caller by ``result`` below
+            break
+    return task.result()
 
 
 async def _stopped_call_cost_usd(backend: ChatBackend, outcome: _RoundOutcome) -> float | None:

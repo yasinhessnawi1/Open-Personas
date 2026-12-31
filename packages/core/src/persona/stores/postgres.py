@@ -241,6 +241,7 @@ class PostgresBackend:
                 raise
             # Rolled back whole. The store reads again and retries, as for any conflict.
             raise _chain_conflict(persona_id, store_kind) from None
+        self._wide.saved()
 
     def insert_once(self, *, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> bool:
         """Insert ``chunks`` in one transaction, unless the first one's id is already stored.
@@ -273,6 +274,7 @@ class PostgresBackend:
                     context={"store_kind": store_kind},
                 ) from None
             raise
+        self._wide.saved()
         return True
 
     def _embedded_rows(
@@ -283,7 +285,6 @@ class PostgresBackend:
         for chunk in chunks:
             verify_content_hash(chunk)
         embeddings = self._embedder.encode([c.text for c in chunks]) if chunks else []
-        wide = self._wide.for_texts([c.text for c in chunks])
         rows: list[dict[str, Any]] = []
         for chunk, embedding in zip(chunks, embeddings, strict=True):
             if len(embedding) != EMBEDDING_DIM:
@@ -293,11 +294,10 @@ class PostgresBackend:
                 )
                 raise ValueError(msg)
             rows.append(self._chunk_to_row(persona_id, store_kind, chunk, embedding))
-        # Named in every row, empty too: saving over a row must also drop its old wide vector.
-        for place, row in enumerate(rows):
-            made = made_from(self._wide.model_key, row["content_hash"])
-            row["embedding_wide"] = wide[place]
-            row["embedding_wide_of"] = made if wide[place] is not None else None
+        # Named although empty: saving over a row must also drop the vector of its old words.
+        for row in rows:
+            row["embedding_wide"] = None
+            row["embedding_wide_of"] = None
         return rows
 
     def reinforce(
@@ -756,10 +756,7 @@ class PostgresBackend:
         found = self._nearest(_ENGLISH, embeddings[0], persona_id, store_kind, top_k, where)
         if wide is not None and found and not self._told_about_missing:
             self._told_about_missing = True
-            _log.warning(
-                "some memories have no many-language vector yet, so their personas are searched "
-                "in English until the api has filled it in"
-            )
+            _log.info("a memory has no many-language vector yet: this search was an English one")
         return found
 
     def _nearest(

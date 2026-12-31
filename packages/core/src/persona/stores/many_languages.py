@@ -34,7 +34,14 @@ from persona.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-__all__ = ["DIMENSION", "MODEL_KEY", "ManyLanguagesModel", "ModelNotReadyError", "shared_model"]
+__all__ = [
+    "DIMENSION",
+    "MODEL_KEY",
+    "ManyLanguagesModel",
+    "ModelNotReadyError",
+    "WrongProcessorError",
+    "shared_model",
+]
 
 _log = get_logger("stores.many_languages")
 
@@ -66,6 +73,10 @@ _FETCH: Final = "python -m persona.stores.many_languages"
 
 class ModelNotReadyError(RuntimeError):
     """The model's files are not here, or are not the files we chose."""
+
+
+class WrongProcessorError(ModelNotReadyError):
+    """This machine computes other numbers with the model. That does not change while it runs."""
 
 
 def _file(name: str, *, download: bool) -> Path:
@@ -102,6 +113,12 @@ class ManyLanguagesModel:
         self._checked = checked
         self._lock = threading.Lock()
         self._loaded: tuple[Any, Any] | None = None
+        self._refused: str | None = None
+
+    @property
+    def ready(self) -> bool:
+        """Whether an answer needs no loading first. True also for a model that is refused."""
+        return self._loaded is not None or self._refused is not None
 
     def questions(self, texts: Sequence[str]) -> list[list[float]]:
         """Vectors to search with."""
@@ -112,37 +129,49 @@ class ManyLanguagesModel:
         return self._encode("passage: ", texts, pieces=_MOST_PIECES)
 
     def _load(self) -> tuple[Any, Any]:
+        if self._loaded is not None:
+            return self._loaded
         with self._lock:
+            if self._refused is not None:
+                raise WrongProcessorError(self._refused)
             if self._loaded is None:
-                import onnxruntime
-                from tokenizers import Tokenizer  # type: ignore[import-untyped]
-
-                tokenizer = Tokenizer.from_file(str(_file(_TOKENIZER_FILE, download=False)))
-                tokenizer.no_truncation()
-                tokenizer.no_padding()
-                options = onnxruntime.SessionOptions()
-                # One thread, as it was measured: the app's own work goes on beside it.
-                options.intra_op_num_threads = 1
-                session = onnxruntime.InferenceSession(
-                    str(_file(_MODEL_FILE, download=False)),
-                    options,
-                    providers=["CPUExecutionProvider"],
-                )
-                loaded = (tokenizer, session)
+                loaded = _open_files()
                 if self._checked:
-                    apart = _apart(_run(loaded, "passage: ", _CHECK_TEXTS, pieces=1))
-                    if apart > SAME_WITHIN:
-                        msg = (
-                            "this processor computes other numbers with the many-language search "
-                            f"model than the ones stored ({apart:.3f} apart)"
-                        )
-                        raise ModelNotReadyError(msg)
+                    self._refuse_other_numbers(loaded)
                 self._loaded = loaded
                 _log.info("many-language search model loaded key={key}", key=self.key)
             return self._loaded
 
+    def _refuse_other_numbers(self, loaded: tuple[Any, Any]) -> None:
+        apart = _apart(_run(loaded, "passage: ", _CHECK_TEXTS, pieces=1))
+        if apart <= SAME_WITHIN:
+            return
+        self._refused = (
+            "this processor computes other numbers with the many-language search model than the "
+            f"ones stored ({apart:.3f} apart)"
+        )
+        _log.warning("memories go on with the English search model: {why}", why=self._refused)
+        raise WrongProcessorError(self._refused)
+
     def _encode(self, prefix: str, texts: Sequence[str], *, pieces: int) -> list[list[float]]:
         return _run(self._load(), prefix, texts, pieces=pieces) if texts else []
+
+
+def _open_files() -> tuple[Any, Any]:
+    """The tokenizer and the model, from checked files."""
+    import onnxruntime
+    from tokenizers import Tokenizer  # type: ignore[import-untyped]
+
+    tokenizer = Tokenizer.from_file(str(_file(_TOKENIZER_FILE, download=False)))
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    options = onnxruntime.SessionOptions()
+    # One thread, as it was measured: the app's own work goes on beside it.
+    options.intra_op_num_threads = 1
+    session = onnxruntime.InferenceSession(
+        str(_file(_MODEL_FILE, download=False)), options, providers=["CPUExecutionProvider"]
+    )
+    return tokenizer, session
 
 
 def _run(

@@ -1011,10 +1011,12 @@ which the api reads and with it the worker and the connectors, since they are on
 migration 083, which a deploy runs.
 
 **What it takes:** 280 MB on disk and about 600 MB more memory in the api. On this server a
-question takes about 30 ms, and a memory about 1 second for each 350 words. The api computes a
-short one when it saves it. The rest it does itself in the background, with one thread of low
-priority that rests as long as it works: long memories, everything from before the switch, and
-whatever was saved while the model was missing. There is nothing to start by hand.
+question takes about 30 ms, and a memory about 1 second for each 350 words. No message waits for
+that: a memory is saved as before, and one thread of low priority in the api gives it its second
+vector a moment later. The same thread does everything from before the switch and whatever was saved
+while the model was missing, the newest first, and rests as long as it works. There is nothing to
+start by hand. Until a new memory has its vector, usually a few seconds, that persona is searched
+in English.
 
 1. Look at the memory of the machine: `free -m` should show 1,500 or more under `available`.
    Then get the file, and see that it says "can use it". The app never
@@ -1041,13 +1043,16 @@ whatever was saved while the model was missing. There is nothing to start by han
 4. Set `search` and restart as in step 2.
 
 From then on the hourly `bin/erasurecheck.sh` counts the memories that have waited for an hour and
-raises an alert. While a persona has one, its searches stay in English, and the api's log says "some
-memories have no many-language vector yet". The usual reason is that the file is gone: the log
-then says "many-language vectors wait", with the command from step 1.
+raises an alert. While a persona has one, its searches stay in English. Two reasons are likely. The
+file is gone: the api's log says "many-language vectors wait", with the command from step 1. Or one
+memory cannot be done: the log says "a memory got no many-language vector", the others go on, and it
+is tried again every hour.
 
-**Voice** runs on its own host and needs the same setting there, and its own copy of the file in the
-model folder of its container. Get it and check it there, with the voice container's name from
-`docker ps`:
+**Voice stays `off`** until its processor fits. It runs on its own amd64 host, and the numbers of this
+model depend on the processor: on one amd64 machine the same sentence came out 0.01 from arm64 and
+on another up to 0.10, where different sentences are about 0.2 apart. Calls go on finding memories
+in English, and the api gives what a call said its second vector. To see whether a host fits, get
+the file into the model folder of the voice container and check it there:
 
 ```bash
 # on the host that voice runs on
@@ -1055,12 +1060,9 @@ docker exec <the voice container> python -m persona.stores.many_languages
 docker exec <the voice container> python -m persona.stores.many_languages --check
 ```
 
-**Expect this to do nothing for voice today, because its host is amd64.** The numbers of this model depend on
-the processor: on one amd64 machine the same sentence came out 0.01 from arm64 and on another up to
-0.10, where different sentences are about 0.2 apart. So the app compares three kept sentences each time it loads the model, and on a machine that
-computes something else it does not use it: `--check` says "can NOT use it", the log says why, and
-calls go on finding memories in English, as before. Voice also never stores such a vector; the
-api fills in what a call said. For calls in other languages voice needs an arm64 host.
+Only when that says "can use it" may voice have the setting `search`. Set by mistake it does no
+harm: the app compares three kept sentences when it loads the model, says once in its log that this
+processor computes other numbers, and searches in English.
 
 **To go back:** set `off` and restart. The first vectors were kept all along. Memories saved while
 it is off have no second vector, so before going forward again start at step 2.
