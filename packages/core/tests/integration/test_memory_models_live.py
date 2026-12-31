@@ -127,8 +127,10 @@ def _table(asks: list[list[float]], texts: list[list[float]]) -> Table:
 
 
 def _found(table: Table, best: int) -> int:
-    """How many questions have their own memory among the ``best`` nearest."""
-    return sum(sorted(row).index(row[place]) < best for place, row in enumerate(table))
+    """How many questions have their own memory among the ``best`` nearest. A tie is a miss."""
+    return sum(
+        sum(d <= row[place] + 1e-9 for d in row) - 1 < best for place, row in enumerate(table)
+    )
 
 
 def _report(what: str, value: object) -> None:
@@ -158,32 +160,26 @@ def test_a_question_finds_its_memory(
     assert now >= least
 
 
-def _pieces(text: str, words: int) -> list[str]:
-    every = text.split()
-    return [" ".join(every[at : at + words]) for at in range(0, len(every), words)]
-
-
-def test_what_becomes_of_the_end_of_a_long_memory(wide: ManyLanguagesModel) -> None:
-    """A fact at the very end: inside what the model reads, and behind it."""
-    asks = wide.questions([fact[2] for fact in _FACTS])
-    found: dict[int, dict[str, int]] = {}
-    for sentences in (3, 12, 30):
-        texts = [f"USER: {_FILLER * sentences}{fact[0]}" for fact in _FACTS]
-        parts = [wide.texts(_pieces(text, 280)) for text in texts]
-        best = [[min(_distance(ask, p) for p in part) for part in parts] for ask in asks]
-        middle = [[statistics.mean(column) for column in zip(*part, strict=True)] for part in parts]
-        lengths = [sum(x * x for x in one) ** 0.5 for one in middle]
-        middle = [[x / n for x in one] for one, n in zip(middle, lengths, strict=True)]
-        words = len(texts[0].split())
-        found[words] = {
-            "whole": _found(_table(asks, wide.texts(texts)), 3),
-            "best piece": _found(best, 3),
-            "mean of the pieces": _found(_table(asks, middle), 3),
-        }
-    _report("a fact at the end of so many words, best 3 of 10", found)
-    counts = list(found.values())
-    assert counts[0]["whole"] >= 8
-    assert counts[1]["whole"] >= 6
+def test_a_fact_is_found_anywhere_in_a_long_memory(
+    english: SentenceTransformerEmbedder, wide: ManyLanguagesModel
+) -> None:
+    """At the start and at the very end, also far behind the 512 tokens the model reads at once."""
+    questions = [fact[2] for fact in _FACTS]
+    found: dict[str, tuple[int, int]] = {}
+    for sentences in (3, 12, 30, 60):
+        more = _FILLER * sentences
+        for where, make in (
+            ("start", lambda fact, more=more: f"USER: {fact}\nASSISTANT: {more}"),
+            ("end", lambda fact, more=more: f"USER: {more}{fact}"),
+        ):
+            texts = [make(fact[0]) for fact in _FACTS]
+            found[f"{len(texts[0].split())} words, {where}"] = (
+                _found(_table(english.encode(questions), english.encode(texts)), 3),
+                _found(_table(wide.questions(questions), wide.texts(texts)), 3),
+            )
+    _report("a fact in a long memory, best 3 of 10, before and now", found)
+    for case, (_, now) in found.items():
+        assert now >= 7, case
 
 
 def test_recall_can_read_the_distances_as_it_reads_the_english_ones(

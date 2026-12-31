@@ -7,7 +7,8 @@ the other models. Without the file :class:`ModelNotReadyError` says so, and the 
 with the English model.
 
 The model was trained with a word in front of each text, so a question and a stored text are
-encoded in two ways. It reads 512 tokens; what comes after them is not part of the vector.
+encoded in two ways. It reads 512 tokens at a time: the vector of a longer stored text is the
+mean over its pieces, so that its end can be found too. After eight pieces it stops.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ _SHA256: Final = {
     _TOKENIZER_FILE: "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626",
 }
 _LONGEST: Final = 512
+_MOST_PIECES: Final = 8
 _FETCH: Final = "python -m persona.stores.many_languages"
 
 
@@ -84,11 +86,11 @@ class ManyLanguagesModel:
 
     def questions(self, texts: Sequence[str]) -> list[list[float]]:
         """Vectors to search with."""
-        return self._encode("query: ", texts)
+        return self._encode("query: ", texts, pieces=1)
 
     def texts(self, texts: Sequence[str]) -> list[list[float]]:
         """Vectors to store."""
-        return self._encode("passage: ", texts)
+        return self._encode("passage: ", texts, pieces=_MOST_PIECES)
 
     def _load(self) -> tuple[Any, Any]:
         with self._lock:
@@ -97,7 +99,7 @@ class ManyLanguagesModel:
                 from tokenizers import Tokenizer  # type: ignore[import-untyped]
 
                 tokenizer = Tokenizer.from_file(str(_file(_TOKENIZER_FILE, download=False)))
-                tokenizer.enable_truncation(_LONGEST)
+                tokenizer.no_truncation()
                 tokenizer.no_padding()
                 options = onnxruntime.SessionOptions()
                 # One thread, as it was measured: the app's own work goes on beside it.
@@ -111,7 +113,7 @@ class ManyLanguagesModel:
                 _log.info("many-language search model loaded key={key}", key=self.key)
             return self._loaded
 
-    def _encode(self, prefix: str, texts: Sequence[str]) -> list[list[float]]:
+    def _encode(self, prefix: str, texts: Sequence[str], *, pieces: int) -> list[list[float]]:
         if not texts:
             return []
         import numpy as np
@@ -121,16 +123,31 @@ class ManyLanguagesModel:
         vectors: list[list[float]] = []
         # One at a time: nothing is padded, so a text has the same vector in any company.
         for text in texts:
-            ids = np.array([tokenizer.encode(prefix + text).ids], dtype=np.int64)
-            inputs = {
-                "input_ids": ids,
-                "attention_mask": np.ones_like(ids),
-                "token_type_ids": np.zeros_like(ids),
-            }
-            hidden = session.run(None, {name: inputs[name] for name in wanted})[0][0]
-            mean = hidden.mean(axis=0)
-            vectors.append([float(x) for x in mean / np.linalg.norm(mean)])
+            total = np.zeros(self.dimension)
+            for piece in _pieces(tokenizer, prefix, text)[:pieces]:
+                ids = np.array([piece], dtype=np.int64)
+                inputs = {
+                    "input_ids": ids,
+                    "attention_mask": np.ones_like(ids),
+                    "token_type_ids": np.zeros_like(ids),
+                }
+                hidden = session.run(None, {name: inputs[name] for name in wanted})[0][0]
+                mean = hidden.mean(axis=0)
+                total += mean / np.linalg.norm(mean)
+            vectors.append([float(x) for x in total / np.linalg.norm(total)])
         return vectors
+
+
+def _pieces(tokenizer: Any, prefix: str, text: str) -> list[list[int]]:  # noqa: ANN401 - no stubs
+    """The token ids of ``text``, in pieces the model can read, each opened by ``prefix``."""
+    ids: list[int] = tokenizer.encode(prefix + text).ids
+    if len(ids) <= _LONGEST:
+        return [ids]
+    opening: list[int] = tokenizer.encode(prefix.strip(), add_special_tokens=False).ids
+    start, end = ids[0], ids[-1]
+    body = ids[1 + len(opening) : -1]
+    size = _LONGEST - 2 - len(opening)
+    return [[start, *opening, *body[at : at + size], end] for at in range(0, len(body), size)]
 
 
 @cache

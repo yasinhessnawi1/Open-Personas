@@ -1012,7 +1012,7 @@ runs elsewhere and needs the same value and the same file on its own host.** It 
 which a deploy runs.
 
 **What it takes:** 280 MB on disk and about 600 MB more memory in the api. On this server a
-question takes about 30 ms, and a long memory or a page of a document about 1 second when it is
+question takes about 30 ms, and a memory about 1 second for each 350 words when it is
 saved, in the background, on top of what it took before.
 
 1. Get the file. The app never downloads it, and says so in its log when it is missing:
@@ -1027,11 +1027,12 @@ saved, in the background, on top of what it took before.
 3. See how many wait, then fill them in. This prints counts only:
 
    ```bash
+   # on the host, as deploy
    docker exec open-persona-api python -m persona_api.db.memory_vectors
    docker exec open-persona-api python -m persona_api.db.memory_vectors --apply
    ```
 
-   Up to 1 second for each memory, so 1,000 take up to 20 minutes. It loads the model a second time
+   Allow 1 second for each 350 words, so 1,000 memories take 10 to 30 minutes. It loads the model a second time
    while it runs, inside the memory limit of the api, so do it at a quiet time. It may be stopped
    and run again, and does what is left. Go on when it says "0 wait" (exit 0).
 4. Set `search` and restart as in step 2. A persona with a memory that still waits is searched

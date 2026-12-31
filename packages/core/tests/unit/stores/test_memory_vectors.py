@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -123,6 +124,25 @@ def test_another_file_under_the_same_name_is_refused(
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *_a, **_k: str(other))
     with pytest.raises(ModelNotReadyError, match="not the file we chose"):
         many_languages.fetch()
+
+
+class _Tokenizer:
+    """One number for each word, between a start and an end, as the real one."""
+
+    def encode(self, text: str, *, add_special_tokens: bool = True) -> SimpleNamespace:
+        words = [7 if word == "passage:" else 100 + int(word) for word in text.split()]
+        return SimpleNamespace(ids=[0, *words, 2] if add_special_tokens else words)
+
+
+@pytest.mark.parametrize("words", [1, 509, 510, 1500])
+def test_a_long_text_is_read_to_its_end_in_pieces_that_fit(words: int) -> None:
+    text = " ".join(str(n) for n in range(words))
+    pieces = many_languages._pieces(_Tokenizer(), "passage: ", text)  # noqa: SLF001
+    assert len(pieces) == (words + 508) // 509
+    assert all(len(piece) <= 512 for piece in pieces)
+    assert all((piece[0], piece[1], piece[-1]) == (0, 7, 2) for piece in pieces)
+    read = [token - 100 for piece in pieces for token in piece[2:-1]]
+    assert read == list(range(words)), "nothing lost, nothing twice"
 
 
 def _chunk(distance: float, relevance: float | None = None) -> PersonaChunk:
