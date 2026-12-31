@@ -5,7 +5,7 @@ import { loadModel } from "./human/model";
 import { untilAborted } from "./human/packed";
 import { loadBody } from "./human/skeleton";
 import { createMade } from "./made";
-import { createUniforms, type HologramUniforms } from "./material";
+import type { HologramUniforms } from "./material";
 import { loadPerson } from "./person";
 import { createOak, createRobot, createStar, type Figure } from "./shapes";
 
@@ -52,17 +52,6 @@ export async function buildFigure(
     case "star":
       return createStar(shared);
   }
-}
-
-/** The persona's colour as light: `color` is sRGB, 0 to 1. */
-export function uniformsFor([r, g, b]: [number, number, number]) {
-  const shared = createUniforms();
-  const { h } = new THREE.Color()
-    .setRGB(r, g, b, THREE.SRGBColorSpace)
-    .getHSL({ h: 0, s: 0, l: 0 }, THREE.SRGBColorSpace);
-  shared.tint.value.setHSL(h, 0.8, 0.5);
-  shared.edge.value.setHSL(h, 0.9, 0.8);
-  return shared;
 }
 
 export function disposeTree(root: THREE.Object3D): void {

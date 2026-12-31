@@ -84,3 +84,14 @@ it("still hears how lively it is after a frame that took no time", () => {
   }
   expect(seen).toContain("whole open");
 });
+
+it("keeps its place and the picture beside a chat", () => {
+  const play = played("chat");
+  const beats = [
+    ...play("listening", 40),
+    ...play("thinking", 12),
+    ...play("speaking", 20, 0.4),
+  ];
+  expect(new Set(beats.map(({ shot }) => shot))).toEqual(new Set(["beside"]));
+  expect(new Set(beats.map(({ goal }) => goal[0]))).toEqual(new Set([0]));
+});

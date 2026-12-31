@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import * as THREE from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { hologramColors } from "../colors";
 import { PEOPLE, TOPS } from "../look";
 import { createUniforms } from "../material";
 import type { FigureFrame } from "../shapes";
@@ -31,7 +32,7 @@ afterEach(() => vi.unstubAllGlobals());
 async function whole() {
   const figure = await buildFigure(
     HOLOGRAM,
-    createUniforms(),
+    createUniforms(hologramColors("p")),
     signal,
     0.2,
     true,
@@ -110,7 +111,7 @@ it.each([true, false])(
   "shows the head when the body does not load (whole: %s)",
   async (whole) => {
     bodyLoads = false;
-    const uniforms = createUniforms();
+    const uniforms = createUniforms(hologramColors("p"));
     const before = uniforms.floor.value.clone();
     const figure = await buildFigure(HOLOGRAM, uniforms, signal, 0.2, whole);
     expect(figure.body).toBeUndefined();
@@ -125,9 +126,15 @@ it.each([true, false])(
 );
 
 it("loads the head and the body once for everyone, and only for people", async () => {
-  await buildFigure({ figure: "oak" }, createUniforms(), signal, 0.2, true);
+  await buildFigure(
+    { figure: "oak" },
+    createUniforms(hologramColors("p")),
+    signal,
+    0.2,
+    true,
+  );
   expect(fetched).not.toHaveBeenCalled();
-  await buildFigure(HOLOGRAM, createUniforms(), signal, 0.2);
+  await buildFigure(HOLOGRAM, createUniforms(hologramColors("p")), signal, 0.2);
   await whole();
   await whole();
   const urls = fetched.mock.calls.map(([url]) => url);
@@ -140,14 +147,14 @@ it("loads the head and the body once for everyone, and only for people", async (
 it("stops when it is no longer wanted", async () => {
   const gone = AbortSignal.abort(new Error("gone"));
   await expect(
-    buildFigure(HOLOGRAM, createUniforms(), gone, 0.2, true),
+    buildFigure(HOLOGRAM, createUniforms(hologramColors("p")), gone, 0.2, true),
   ).rejects.toThrow("gone");
 });
 
 it("asks once for a head that does not come, and shows nobody", async () => {
   fetched.mockImplementation(async () => new Response(null, { status: 404 }));
   await expect(
-    buildFigure(HOLOGRAM, createUniforms(), signal, 0.2),
+    buildFigure(HOLOGRAM, createUniforms(hologramColors("p")), signal, 0.2),
   ).rejects.toThrow("head-2.bin");
   expect(fetched).toHaveBeenCalledTimes(2);
 });
@@ -161,7 +168,7 @@ it("dresses each person in their own top, near and far", async () => {
     const person = { figure: "human", look } as const;
     const { object } = await buildFigure(
       person,
-      createUniforms(),
+      createUniforms(hologramColors("p")),
       signal,
       0.2,
       whole,

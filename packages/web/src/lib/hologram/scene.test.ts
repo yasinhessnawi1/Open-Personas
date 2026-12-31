@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import type * as THREE from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { hologramColors } from "./colors";
 import { PEOPLE } from "./look";
 import { createHologram } from "./scene";
 
@@ -51,7 +52,7 @@ function face(): THREE.Mesh | undefined {
 async function start(still: boolean) {
   const scene = createHologram(document.createElement("canvas"), {
     hologram: { figure: "human", look: PEOPLE[1] },
-    color: [0.3, 0.7, 1],
+    colors: hologramColors("p"),
     still,
     body: "call",
     getLevel: () => 0.4,
@@ -140,4 +141,46 @@ it("keeps its eyes on you when you turn it", async () => {
   scene.turn(-1.2);
   expect(average()).toBeGreaterThan(0.2);
   scene.dispose();
+});
+
+/** Every light in the picture, by the colour it is drawn in. */
+function lights(): Set<string> {
+  const found = new Set<string>();
+  gl.scene?.traverse((child) => {
+    const { material } = child as THREE.Mesh<never, THREE.ShaderMaterial>;
+    const tint = material?.uniforms?.tint?.value;
+    if (tint) found.add(tint.toArray().join());
+  });
+  return found;
+}
+
+it("draws skin, hair and clothes in lights of their own", async () => {
+  const { play } = await start(false);
+  play(0.1);
+  const { skin, hair, cloth } = hologramColors("p");
+  expect(lights()).toEqual(
+    new Set([skin, hair, cloth].map(({ tint }) => tint.join())),
+  );
+});
+
+it("turns a figure without a body also beside a chat, all of it in view", async () => {
+  const scene = createHologram(document.createElement("canvas"), {
+    hologram: { figure: "robot" },
+    colors: hologramColors("p"),
+    still: false,
+    body: "chat",
+  });
+  scene.resize(300, 800);
+  await scene.ready;
+  const turns = [];
+  for (let now = 0; now < 20_000; now += 40) {
+    gl.loop?.(now);
+    turns.push(gl.scene?.children[0].rotation.y ?? 0);
+  }
+  expect(Math.max(...turns)).toBeGreaterThan(0.25);
+  expect(Math.min(...turns)).toBeLessThan(-0.25);
+  // The widest, a star, reaches 0.72 to each side: none of it may be cut off.
+  const { fov = 0, aspect = 0, position } = gl.camera ?? {};
+  const half = Math.tan((fov * Math.PI) / 360) * aspect * (position?.z ?? 0);
+  expect(half).toBeGreaterThan(0.72);
 });

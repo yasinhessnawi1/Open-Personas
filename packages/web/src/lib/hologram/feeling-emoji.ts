@@ -37,7 +37,7 @@ export const FEELING_OF_EMOJI: Readonly<Record<string, Feeling>> = {
   "💭": "thoughtful", // thoughtful
 };
 /** Asks for the coloured picture of a sign. Text can lose it on its way. */
-const COLOURED = /\uFE0F/g;
+const COLOURED = "\uFE0F";
 const FEELINGS = new Map(
   Object.entries(FEELING_OF_EMOJI).map(([emoji, feeling]) => [
     emoji.replace(COLOURED, ""),
@@ -48,11 +48,13 @@ const ANY = new RegExp([...FEELINGS.keys()].join("|"), "gu");
 /** Code, also while its end is still to be written. */
 const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)/g;
 
-/** The feelings in a text, in the order they were written. An emoji in code is
- * an example and not a feeling. */
-export function feelingsIn(text: string): Feeling[] {
-  const words = text.replace(CODE, " ").replace(COLOURED, "");
-  return Array.from(words.matchAll(ANY)).flatMap(
-    ([emoji]) => FEELINGS.get(emoji) ?? [],
-  );
+/** The feelings in a text and where they stand, in the order they were written.
+ * An emoji in code is an example and not a feeling. */
+export function feelingsIn(text: string): { at: number; feeling: Feeling }[] {
+  // As long as before, so the places stay right.
+  const words = text.replace(CODE, (code) => " ".repeat(code.length));
+  return Array.from(words.matchAll(ANY)).flatMap(({ 0: emoji, index }) => {
+    const feeling = FEELINGS.get(emoji);
+    return feeling ? [{ at: index, feeling }] : [];
+  });
 }

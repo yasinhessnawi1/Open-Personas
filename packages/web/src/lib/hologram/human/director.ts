@@ -3,10 +3,11 @@ import { chance } from "../look";
 import type { Gesture } from "./pose";
 
 /** How much of the person is in the picture. */
-export type Shot = "whole" | "half" | "close";
+export type Shot = "whole" | "half" | "close" | "beside";
 /** `whole`: the persona's page, where it stays in full view. `call`: it comes
- * closer, steps back and walks about by itself. */
-export type Role = "whole" | "call";
+ * closer, steps back and walks about by itself. `chat`: it stays in its place
+ * beside the conversation and fills a tall, narrow picture. */
+export type Role = "whole" | "call" | "chat";
 
 export interface Direction {
   shot: Shot;
@@ -105,10 +106,11 @@ export function createDirector(
           ? think()
           : listen();
     count += 1;
+    if (role === "chat") return { ...beat, shot: "beside", goal: MIDDLE };
     return role === "whole" ? { ...beat, shot: "whole" } : beat;
   };
 
-  let now: Beat = GREETING;
+  let now: Beat = role === "chat" ? { ...GREETING, shot: "beside" } : GREETING;
   let was: AgentVisualState | null = null;
   let until = 0;
   return ({ time, delta, level, state }) => {

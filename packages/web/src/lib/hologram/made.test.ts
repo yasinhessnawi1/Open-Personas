@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { SAMPLES } from "@/app/reference/hologram/samples";
+import { hologramColors } from "./colors";
 import { asRecord, MAX_PARTS, readDesign } from "./design";
 import { chosenHologram, readHologram, writeHologram } from "./figure";
 import { createMade } from "./made";
@@ -12,7 +13,7 @@ const ball = { shape: "ball", at: [0, 0, 0], size: [1, 1, 1] };
 function made(value: unknown): Figure {
   const design = readDesign(value);
   if (!design) throw new Error("not a design");
-  return createMade(design, createUniforms());
+  return createMade(design, createUniforms(hologramColors("p")));
 }
 function bounds(figure: Figure) {
   figure.object.updateMatrixWorld(true);

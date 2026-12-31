@@ -5,9 +5,11 @@
  * only a few live 3D canvases. A picture is drawn once per visit and kept.
  */
 import * as THREE from "three";
-import { buildFigure, disposeTree, uniformsFor } from "./build";
+import { buildFigure, disposeTree } from "./build";
 import { FIELD, viewOf } from "./camera";
+import type { HologramColors } from "./colors";
 import type { Hologram } from "./figure";
+import { createUniforms } from "./material";
 
 /** Sharp up to 96 px on a dense screen. */
 const SIZE = 192;
@@ -18,7 +20,7 @@ const VIEWS: Partial<Record<Hologram["figure"], typeof WHOLE>> = {
   person: FACE,
   robot: FACE,
   // Room for the hair.
-  human: { height: 0.12, distance: 2.3 },
+  human: { height: 0.17, distance: 1.85 },
 };
 /** A picture this small does not show single hairs. */
 const HAIR_SHARE = 0.4;
@@ -38,11 +40,11 @@ function release(): void {
 
 async function draw(
   hologram: Hologram,
-  color: [number, number, number],
+  colors: HologramColors,
   half: boolean,
 ): Promise<string> {
   clearTimeout(idle);
-  const shared = uniformsFor(color);
+  const shared = createUniforms(colors);
   const scene = new THREE.Scene();
   try {
     if (!renderer || renderer.getContext().isContextLost()) {
@@ -60,7 +62,7 @@ async function draw(
     );
     tick({ time: 1, delta: 1, level: 0, state: "listening" });
     const turned = new THREE.Group();
-    turned.rotation.y = 0.35;
+    turned.rotation.y = hologram.figure === "human" ? 0.22 : 0.35;
     turned.add(object);
     scene.add(turned);
     const camera = new THREE.PerspectiveCamera(FIELD, 1, 0.1, 20);
@@ -90,14 +92,14 @@ async function draw(
  * person down to the elbows instead of head and shoulders. */
 export function hologramStill(
   hologram: Hologram,
-  color: [number, number, number],
+  colors: HologramColors,
   half = false,
 ): Promise<string> {
   const body = half && hologram.figure === "human";
-  const key = JSON.stringify([hologram, color, body]);
+  const key = JSON.stringify([hologram, colors, body]);
   let picture = pictures.get(key);
   if (!picture) {
-    picture = queue.then(() => draw(hologram, color, body));
+    picture = queue.then(() => draw(hologram, colors, body));
     queue = picture.catch(() => {
       // Not remembered, so the next one to ask tries again.
       pictures.delete(key);

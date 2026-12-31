@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { hologramColors } from "./colors";
 import { PEOPLE } from "./look";
 
 const gl = {
@@ -27,7 +28,7 @@ vi.mock("three", async (original) => ({
   },
 }));
 
-const RED: [number, number, number] = [1, 0, 0];
+const RED = hologramColors("p");
 let hologramStill: typeof import("./still").hologramStill;
 
 beforeEach(async () => {
@@ -121,7 +122,7 @@ it("waits for a body that does not come once, not for every picture", async () =
   expect(asked.filter((url) => url === BODY)).toHaveLength(1);
   // Later it is worth another try.
   vi.setSystemTime(Date.now() + 61_000);
-  const again = hologramStill(PERSON, [0, 1, 0], true);
+  const again = hologramStill(PERSON, hologramColors("another"), true);
   await vi.waitFor(() => expect(waits).toHaveLength(2));
   waits[1]();
   await again;
