@@ -281,7 +281,7 @@ def test_both_attempts_share_one_time_limit() -> None:
 # -- a person, or the thing itself ------------------------------------------
 
 
-_PERSON = json.dumps({"person": {"top": "shirt", "hair": None}})
+_PERSON = json.dumps({"person": {"top": "shirt"}})
 
 
 def _made_for(*replies: str, **presentation: str) -> tuple[PersonaHologram, _Backend]:
@@ -300,46 +300,37 @@ def test_a_person_gets_the_clothes_the_model_picked_and_a_face_by_chance() -> No
     assert first.look.face != second.look.face
 
 
-def _hair_of(identity: PersonaIdentity, **person: Any) -> set[str]:
-    reply = json.dumps({"person": {"top": "roll", **person}})
-    looks = [service.parse_reply(reply, identity).look for _ in range(60)]
-    return {look.hair for look in looks if look}
+def test_the_model_has_no_say_in_face_hair_and_shoulders() -> None:
+    said = {"top": "roll", "hair": "long", "face": [3.0] * 32, "shoulders": 1.25}
+    reply = json.dumps({"person": said})
+    looks = [service.parse_reply(reply, _identity()).look for _ in range(60)]
+    assert {look.top for look in looks if look} == {"roll"}
+    assert len({look.hair for look in looks if look}) > 3
+    assert len({look.face for look in looks if look}) == 60
+    assert len({look.shoulders for look in looks if look}) > 3
 
 
-def test_hair_the_persona_describes_is_kept() -> None:
-    she = _identity(background="She has a head full of\n  Red Curls and laughs a lot.")
-    assert _hair_of(she, hair=" Curls ", hair_words="red curls") == {"curls"}
-    grey = _identity(presentation={"form": "human", "appearance": "short grey hair"})
-    assert _hair_of(grey, hair="short", hair_words="short grey hair") == {"short"}
-
-
-@pytest.mark.parametrize("words", [None, "", "  ", "long black hair", 7, ["teacher"]])
-def test_hair_nobody_described_is_left_to_chance(words: object) -> None:
-    teacher = _identity(name="Fatima", role="maths teacher", background="Patient and exact.")
-    assert len(_hair_of(teacher, hair="long", hair_words=words)) > 3
-
-
-def test_the_model_never_sees_the_name_or_what_the_persona_presents_as() -> None:
+def test_the_model_does_not_get_the_name_or_what_the_persona_presents_as() -> None:
     identity = _identity(
         name="Fatima Al Amin",
-        role="Fatima's maths class",
-        background="FATIMA teaches. Al Amin is patient, and almost never late.",
-        presentation={"form": "human", "presents": "feminine"},
+        role="maths teacher",
+        background="Patient, and almost never late.",
+        presentation={"form": "human", "presents": "feminine", "appearance": "long dark hair"},
     )
-    system, user = service.build_design_messages(identity)
-    sent = f"{system.content} {user.content}".casefold()
-    assert "fatima" not in sent
-    assert "amin" not in sent
-    assert "feminine" not in sent
-    assert "almost never late" in sent
+    _system, user = service.build_design_messages(identity)
+    facts = json.loads(user.content.split("<persona>")[1].split("</persona>")[0])
+    assert facts == {
+        "role": "maths teacher",
+        "background": "Patient, and almost never late.",
+        "form": "human",
+    }
 
 
 def test_a_word_that_is_not_in_the_lists_is_left_to_chance() -> None:
-    odd = json.dumps({"person": {"top": "armour", "hair": ["long"]}})
-    look = service.parse_reply(odd, _identity()).look
-    assert look is not None
-    assert look.top in service._TOPS  # noqa: SLF001
-    assert look.hair in service._HAIR  # noqa: SLF001
+    for odd in ("armour", ["shirt"], None, 7):
+        look = service.parse_reply(json.dumps({"person": {"top": odd}}), _identity()).look
+        assert look is not None
+        assert look.top in service._TOPS  # noqa: SLF001
 
 
 def test_a_face_by_chance_always_passes_the_schema() -> None:
@@ -371,13 +362,11 @@ def test_a_persona_recorded_as_synthetic_never_becomes_a_person() -> None:
 
 
 def test_the_prompt_asks_who_it_is_and_not_what_it_does() -> None:
-    presentation = {"form": "human", "appearance": "short grey hair"}
-    system, user = service.build_design_messages(_identity(presentation=presentation))
+    system, _user = service.build_design_messages(_identity())
     assert "tool of its trade" not in system.content
     assert "never a tool it uses" in system.content
     assert "Never let a name, a gender, an origin or a faith decide" in system.content
-    assert "short grey hair" in user.content
-    for name in (*service._TOPS, *service._HAIR):  # noqa: SLF001
+    for name in service._TOPS:  # noqa: SLF001
         assert name in system.content
 
 
