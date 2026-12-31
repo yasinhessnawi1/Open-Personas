@@ -21,6 +21,7 @@ import asyncio
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from persona.logging import get_logger
+from persona.stores.memory_vectors import WideVectors
 from persona_runtime.graph_voice import configure_graph_executor, shutdown_graph_executor
 from persona_runtime.tier import free_tier_registry_from_env, tier_registry_from_env
 
@@ -194,6 +195,8 @@ class InProcessAgentLauncher:
         await self._ensure_singletons()
         if self._embedder is not None:
             await start_embedder_warmup(self._embedder)
+            # The one a call's recall really searches with, when that is switched on (R9-504).
+            await asyncio.to_thread(WideVectors().warm)
         # R6 (T8): warm the crisis encoder in the BACKGROUND (non-blocking) — unlike the
         # embedder (which gates turn-0 recall, so it's awaited), a not-yet-warm crisis
         # encoder is fail-soft: a turn's score times out (the 2 s hang-guard) and runs

@@ -222,7 +222,7 @@ def expand_contiguity(
             member = episode.members[idx]
             if member.id in present:
                 continue
-            neighbour_rel = None if member.distance is None else 1.0 - member.distance
+            neighbour_rel = member.similarity
             if stop.stopped(
                 added=len(new), seed_relevance=seed.relevance, neighbour_relevance=neighbour_rel
             ):

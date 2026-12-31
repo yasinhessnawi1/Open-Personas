@@ -71,6 +71,7 @@ def _json() -> JSON:
 
 __all__ = [
     "EMBEDDING_DIM",
+    "WIDE_DIM",
     "STORE_KINDS",
     "audit_log",
     "conversations",
@@ -120,6 +121,8 @@ __all__ = [
 # bge-small-en-v1.5 (architecture §4.3). The column is hard-coded to this dim;
 # a chunk whose embedding length differs is rejected at write (steer #7).
 EMBEDDING_DIM = 384
+#: The second vector of a memory, for a search in many languages (R9-504).
+WIDE_DIM = 768
 
 STORE_KINDS = ("identity", "self_facts", "worldview", "episodic")
 
@@ -780,6 +783,13 @@ memory_chunks = Table(
         nullable=False,
         server_default=text("'bge-small-en-v1.5'"),
     ),
+    # The second vector, for a search in many languages, and what it was made from (R9-504,
+    # migration 083). Empty until PERSONA_MEMORY_MANY_LANGUAGES says otherwise. No vector
+    # index, unlike ``embedding`` below: a search reads one persona's rows, which the plain
+    # indexes find, and HNSW filters by persona only after it stopped looking, so it can
+    # return too few of them.
+    Column("embedding_wide", Vector(WIDE_DIM)),
+    Column("embedding_wide_of", Text),
     Column("content_hash", Text, nullable=False),
     # User-supplied PersonaChunk.metadata (string-valued) — NOT provenance.
     Column("metadata", _json(), nullable=False, server_default=text("'{}'")),

@@ -324,6 +324,7 @@ def resolve_display(
                 band=1,
                 member_ids=gist.member_ids,
                 distance=chunk.distance,
+                relevance=chunk.relevance,
             )
         )
     return out

@@ -1002,6 +1002,74 @@ lift it there.
 To turn it off, set it to false and restart. New background work runs again at once. Work that
 already waits keeps its time, which is within nine hours after that person's month turned.
 
+## Finding memories in many languages
+
+Memories are found by a small model that knows English. A second one knows many languages. It
+costs nothing for each message. Each memory gets a second vector beside the first, so nothing is
+replaced and nobody has to wait. The setting is `PERSONA_MEMORY_MANY_LANGUAGES` in `common.env`,
+which the api reads and with it the worker and the connectors, since they are one process. It needs
+migration 083, which a deploy runs.
+
+**What it takes:** 280 MB on disk and about 600 MB more memory in the api. On this server a
+question takes about 30 ms, and a memory about 1 second for each 350 words. No message waits for
+that: a memory is saved as before, and one thread of low priority in the api gives it its second
+vector a moment later. The same thread does everything from before the switch and whatever was saved
+while the model was missing, the newest first, and rests as long as it works. There is nothing to
+start by hand. Until a new memory has its vector, usually a few seconds, that persona is searched
+in English.
+
+1. Look at the memory of the machine: `free -m` should show 1,500 or more under `available`.
+   Then get the file, and see that it says "can use it". The app never
+   downloads it, and says so in its log when it is missing.
+
+   ```bash
+   # on the host, as deploy
+   docker exec open-persona-api python -m persona.stores.many_languages
+   docker exec open-persona-api env OMP_NUM_THREADS=1 python -m persona.stores.many_languages --check
+   ```
+
+   The check loads the model beside the app for a moment, so leave it out below 1,500 MB, or when
+   `docker stats --no-stream open-persona-api` shows more than 3 GB of its 4.
+2. Set `PERSONA_MEMORY_MANY_LANGUAGES=write` and run `bin/compose.sh up -d --no-build --no-deps api`.
+   Searches are as before, and the api begins to fill in.
+3. See how many still wait. 1,000 memories take 20 to 60 minutes. Go on at 0:
+
+   ```bash
+   # on the host, as deploy, in /opt/open-persona/repo/deploy/server
+   bin/compose.sh exec -T postgres psql -U persona -d persona -Atc \
+     "SELECT count(*) FROM memory_chunks WHERE embedding_wide IS NULL"
+   ```
+
+4. Set `search` and restart as in step 2.
+
+From then on the hourly `bin/erasurecheck.sh` counts the memories that have waited for an hour and
+raises an alert. While a persona has one, its searches stay in English. Two reasons are likely. The
+file is gone: the api's log says "many-language vectors wait", with the command from step 1. Or one
+memory cannot be done: the log says "a memory got no many-language vector", the others go on, and it
+is tried again every hour.
+
+**Voice stays `off`** until its processor fits. It runs on its own amd64 host, and the numbers of this
+model depend on the processor: on one amd64 machine the same sentence came out 0.01 from arm64 and
+on another up to 0.10, where different sentences are about 0.2 apart. Calls go on finding memories
+in English, and the api gives what a call said its second vector. To see whether a host fits, get
+the file into the model folder of the voice container and check it there:
+
+```bash
+# on the host that voice runs on
+docker exec <the voice container> python -m persona.stores.many_languages
+docker exec <the voice container> python -m persona.stores.many_languages --check
+```
+
+Only when that says "can use it" may voice have the setting `search`. Set by mistake it does no
+harm: the app compares three kept sentences when it loads the model, says once in its log that this
+processor computes other numbers, and searches in English.
+
+**To go back:** set `off` and restart. The first vectors were kept all along. Memories saved while
+it is off have no second vector, so before going forward again start at step 2.
+
+**A rollback to an older version** needs nothing: it does not know the second vector, and the
+database can stay as it is.
+
 ## Withdrawals from a purchase
 
 On the Billing page a person can withdraw from a credit pack or a plan they paid for in the last

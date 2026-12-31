@@ -48,6 +48,12 @@ dependencies = [
     # from PyTorch's CPU index on Linux (ruling D1), and uv applies a source only to a
     # direct dependency. Same range as the `local` extra; a PyPI install is unaffected.
     "torch>=2.3,<3",
+    # The search in many languages runs an ONNX file (persona.stores.many_languages). All four
+    # were here already, through chromadb and sentence-transformers.
+    "onnxruntime>=1.26,<2",
+    "tokenizers>=0.21,<1",
+    "huggingface-hub>=0.36,<2",
+    "numpy>=1.26,<3",
     "typer>=0.12,<1",
     "pyyaml>=6.0,<7",
     "httpx>=0.27,<1",
@@ -207,6 +213,7 @@ packages = ["src/persona"]
 include = [
     "src/persona/py.typed",
     "src/persona/skills/catalog.toml",
+    "src/persona/stores/many_languages_check.json",
     "src/persona/skills/builtin/**/SKILL.md",
     "src/persona/skills/builtin/**/sections/*.md",
     "src/persona/skills/builtin/**/supplements/*.md",

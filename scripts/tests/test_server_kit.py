@@ -1092,6 +1092,7 @@ case "${sql}" in
   *information_schema*) answer="${STUB_COLUMN}" ;;
   *"FROM personas"*) answer="${STUB_ABANDONED}" ;;
   *"FROM erasures"*) answer="${STUB_STALLED}" ;;
+  *"FROM memory_chunks"*) answer="${STUB_VECTORS:-0}" ;;
   *) answer=FAIL ;;
 esac
 [ "${answer}" = FAIL ] && exit 1
@@ -1111,6 +1112,8 @@ def _run_erasure_check(
     abandoned: str = "0",
     withdrawals_table: str = "1",
     withdrawals: str = "0",
+    vectors: str = "0",
+    languages: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run erasurecheck.sh beside a stub compose.sh; return the result and each SQL it sent."""
     bash = shutil.which("bash")
@@ -1130,7 +1133,12 @@ def _run_erasure_check(
         "STUB_ABANDONED": abandoned,
         "STUB_WITHDRAWALS_TABLE": withdrawals_table,
         "STUB_WITHDRAWALS": withdrawals,
+        "STUB_VECTORS": vectors,
+        "OP_ENV_DIR": str(tmp_path),
     }
+    if languages is not None:
+        line = f"PERSONA_MEMORY_MANY_LANGUAGES={languages}\n"
+        (tmp_path / "common.env").write_text(line, encoding="utf-8", newline="\n")
     result = subprocess.run(
         [bash, str(bin_dir / "erasurecheck.sh")],
         capture_output=True,
@@ -1191,6 +1199,29 @@ def test_one_failing_count_never_hides_the_other(
     assert len([s for s in sent if "withdrawals" not in s]) == 3, (
         "stalled, the column check and abandoned, one call each"
     )
+
+
+@pytest.mark.parametrize(
+    ("languages", "vectors", "code"),
+    [("search", "3", 1), ("'search'", "3", 1), ("search", "FAIL", 1), ("search", "0", 0)],
+)
+def test_the_check_counts_memories_that_wait_for_their_second_vector(
+    tmp_path: Path, languages: str, vectors: str, code: int
+) -> None:
+    result, sent = _run_erasure_check(tmp_path, vectors=vectors, languages=languages)
+    assert result.returncode == code, result.stderr
+    assert any("FROM memory_chunks" in sql for sql in sent)
+    if vectors == "3":
+        assert "3 memories wait for their many-language vector" in result.stderr
+
+
+@pytest.mark.parametrize("languages", [None, "off", "write"])
+def test_the_check_leaves_the_vectors_alone_before_searches_use_them(
+    tmp_path: Path, languages: str | None
+) -> None:
+    result, sent = _run_erasure_check(tmp_path, vectors="3", languages=languages)
+    assert result.returncode == 0, result.stderr
+    assert not any("FROM memory_chunks" in sql for sql in sent)
 
 
 def test_the_check_tells_the_owner_that_a_withdrawal_waits_for_its_refund(tmp_path: Path) -> None:

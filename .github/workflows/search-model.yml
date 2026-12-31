@@ -1,0 +1,67 @@
+name: Search model
+
+# The many-language search model (persona.stores.many_languages) is an int8 file, whose numbers
+# depend on the processor. The api runs on arm64 (Oracle), so this measures there: that the numbers
+# are the kept ones, and that memories are found and read by recall as the code expects. On amd64
+# it only prints how far apart the numbers are; the app refuses the model there by itself. It
+# downloads 280 MB, so it runs only when the model or what reads it changes. It holds no secret.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - packages/core/src/persona/stores/many_languages.py
+      - packages/core/src/persona/stores/many_languages_check.json
+      - packages/core/src/persona/stores/memory_vectors.py
+      - packages/core/tests/integration/test_memory_models_live.py
+      - uv.lock
+      - .github/workflows/search-model.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: search-model-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64:
+    name: search model (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      # actions/checkout tag v4.4.0 (= v4), the commit deploy.yml pins.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+      - run: uv sync --all-packages
+      - name: This machine's numbers are the kept ones
+        run: |
+          for attempt in 1 2 3; do
+            uv run --no-sync python -m persona.stores.many_languages && break
+            sleep $((attempt * 20))
+          done
+          uv run --no-sync python -m persona.stores.many_languages --check
+      - name: Memories are found, and recall can read the distances
+        run: uv run --no-sync pytest -m integration packages/core/tests/integration/test_memory_models_live.py
+
+  amd64:
+    name: search model (amd64, report only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # actions/checkout tag v4.4.0 (= v4), the commit deploy.yml pins.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+      - run: uv sync --package persona-core
+      - run: |
+          grep -m1 "model name" /proc/cpuinfo
+          uv run --no-sync python -m persona.stores.many_languages --check || true

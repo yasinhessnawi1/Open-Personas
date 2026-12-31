@@ -57,6 +57,9 @@ _EXPECTED_MEMORY_COLS = {
     "fidelity_band",
     "pinned",
     "member_ids",
+    # The second vector (R9-504).
+    "embedding_wide",
+    "embedding_wide_of",
 }
 
 

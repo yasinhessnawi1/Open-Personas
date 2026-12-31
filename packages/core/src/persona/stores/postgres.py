@@ -25,6 +25,7 @@ Decisions in force (see ``docs/specs/spec_07/decisions.md``):
 
 from __future__ import annotations
 
+import copy
 import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -39,8 +40,10 @@ from sqlalchemy import (
     SmallInteger,
     Table,
     Text,
+    and_,
     delete,
     func,
+    literal,
     or_,
     select,
     text,
@@ -57,13 +60,14 @@ from persona.schema.chunks import (
     verify_content_hash,
 )
 from persona.stores.guarded import check_requires_kinds
+from persona.stores.memory_vectors import WIDE_DIM, WideVectors, made_from, wide_relevance
 from persona.stores.orphans import OrphanSweep, role_sees_every_tenant
 from persona.stores.versioning import can_be_superseded
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
-    from sqlalchemy import Connection, Engine
+    from sqlalchemy import ColumnElement, Connection, Engine
 
     from persona.stores.embedder import Embedder
 
@@ -93,6 +97,9 @@ _memory_chunks = Table(
     Column("text", Text, nullable=False),
     Column("embedding", Vector(EMBEDDING_DIM), nullable=False),
     Column("embedding_model", Text, nullable=False),
+    # The second vector, for a search in many languages (:mod:`persona.stores.memory_vectors`).
+    Column("embedding_wide", Vector(WIDE_DIM)),
+    Column("embedding_wide_of", Text),
     Column("content_hash", Text, nullable=False),
     Column("metadata", JSONB, nullable=False),
     Column("logical_id", Text),
@@ -113,15 +120,26 @@ _memory_chunks = Table(
 
 # Every column but the vectors, for a read that never looks at one (R9-208). Chosen by type,
 # so a second vector column added to the view above is left out here without a second edit.
-_ALL_COLUMNS = tuple(_memory_chunks.c)
+# The wide vector is only ever compared inside the database, so no read fetches it.
+_ALL_COLUMNS = tuple(c for c in _memory_chunks.c if c.name != "embedding_wide")
 _COLUMNS_WITHOUT_VECTORS = tuple(c for c in _ALL_COLUMNS if not isinstance(c.type, Vector))
 
+
+_ENGLISH = "embedding"
+_WIDE = "embedding_wide"
 
 #: How the guard in migration 062 identifies itself.
 _FOREIGN_KEY_VIOLATION = "23503"
 #: Postgres broke a lock cycle by failing this transaction. Nothing of it landed.
 _DEADLOCK_DETECTED = "40P01"
 _OWNER_GUARD_PREFIX = "memory_chunks_owner_guard:"
+
+
+def wide_is_missing(model_key: str) -> ColumnElement[bool]:
+    """Whether a row has no wide vector of this model and of the text it holds now."""
+    row = _memory_chunks.c
+    made = literal(made_from(model_key, "")).concat(row.content_hash)
+    return or_(row.embedding_wide.is_(None), row.embedding_wide_of.is_distinct_from(made))
 
 
 class PostgresBackend:
@@ -138,6 +156,9 @@ class PostgresBackend:
         embedder: Computes L2-normalised embeddings. Must report
             ``dimension == EMBEDDING_DIM``.
         embedding_model: Recorded per row for re-index bookkeeping.
+        wide: The second vector of each row, for a search in many languages. ``None`` (every
+            composition root) follows ``PERSONA_MEMORY_MANY_LANGUAGES``, so no root can
+            disagree with another.
     """
 
     def __init__(
@@ -146,11 +167,25 @@ class PostgresBackend:
         engine: Engine,
         embedder: Embedder,
         embedding_model: str = "bge-small-en-v1.5",
+        wide: WideVectors | None = None,
     ) -> None:
+        self._wide = WideVectors() if wide is None else wide
+        self._searches_wide = True
+        self._told_about_missing = False
         self._engine = engine
         self._embedder = embedder
         self._embedding_model = embedding_model
         _log.info("PostgresBackend ready model={model}", model=embedding_model)
+
+    def with_english_search(self) -> PostgresBackend:
+        """The same store, whose searches always use the English vectors.
+
+        For a search that decides what to delete: its threshold was chosen for that model, and
+        a setting must not change what a forget takes (R9-504).
+        """
+        english = copy.copy(self)
+        english._searches_wide = False  # noqa: SLF001 - its own class
+        return english
 
     # -- mutate -------------------------------------------------------------
 
@@ -206,6 +241,7 @@ class PostgresBackend:
                 raise
             # Rolled back whole. The store reads again and retries, as for any conflict.
             raise _chain_conflict(persona_id, store_kind) from None
+        self._wide.saved()
 
     def insert_once(self, *, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> bool:
         """Insert ``chunks`` in one transaction, unless the first one's id is already stored.
@@ -238,6 +274,7 @@ class PostgresBackend:
                     context={"store_kind": store_kind},
                 ) from None
             raise
+        self._wide.saved()
         return True
 
     def _embedded_rows(
@@ -257,6 +294,10 @@ class PostgresBackend:
                 )
                 raise ValueError(msg)
             rows.append(self._chunk_to_row(persona_id, store_kind, chunk, embedding))
+        # Named although empty: saving over a row must also drop the vector of its old words.
+        for row in rows:
+            row["embedding_wide"] = None
+            row["embedding_wide_of"] = None
         return rows
 
     def reinforce(
@@ -558,7 +599,7 @@ class PostgresBackend:
         """
         if not logical_ids:
             return []
-        stmt = select(_memory_chunks).where(
+        stmt = select(*_ALL_COLUMNS).where(
             _memory_chunks.c.persona_id == persona_id,
             _memory_chunks.c.kind == store_kind,
             _memory_chunks.c.logical_id.in_(logical_ids),
@@ -577,7 +618,7 @@ class PostgresBackend:
         """Rows by primary key, scoped to the persona and kind (Spec K13, T1)."""
         if not ids:
             return []
-        stmt = select(_memory_chunks).where(
+        stmt = select(*_ALL_COLUMNS).where(
             _memory_chunks.c.persona_id == persona_id,
             _memory_chunks.c.kind == store_kind,
             _memory_chunks.c.id.in_(ids),
@@ -643,7 +684,7 @@ class PostgresBackend:
         if limit <= 0:
             return []
         stmt = (
-            select(_memory_chunks)
+            select(*_ALL_COLUMNS)
             .where(
                 _memory_chunks.c.persona_id == persona_id,
                 _memory_chunks.c.kind == store_kind,
@@ -697,32 +738,63 @@ class PostgresBackend:
         top_k: int,
         where: dict[str, Any] | None = None,  # noqa: ANN401 — backend-specific filter shape
     ) -> list[PersonaChunk]:
+        """The current chunks nearest to ``text``, nearest first.
+
+        With the search in many languages on, the wide vectors answer, and only if every
+        current row of this kind has one. That is part of the same statement, so a row saved
+        in between cannot be lost: the answer is whole, or empty and the English vectors, which
+        every row has, are searched instead.
+        """
+        wide = self._wide.for_question(text) if self._searches_wide else None
+        if wide is not None:
+            found = self._nearest(_WIDE, wide, persona_id, store_kind, top_k, where)
+            if found:
+                return found
         embeddings = self._embedder.encode([text])
         if not embeddings:
             return []
-        q_vec = embeddings[0]
-        distance = _memory_chunks.c.embedding.cosine_distance(q_vec).label("distance")
-        stmt = (
-            select(_memory_chunks, distance)
-            .where(
-                _memory_chunks.c.persona_id == persona_id,
-                _memory_chunks.c.kind == store_kind,
-                # A similarity query is the CURRENT view: a superseded version must never
-                # occupy a slot in it. Filtering here rather than after the limit is what
-                # makes ``top_k`` mean top_k current chunks (the store re-checks, but a
-                # post-filter alone silently shrank every result set that met an edited fact).
-                _memory_chunks.c.superseded_by.is_(None),
-            )
-            .order_by(distance)
-            .limit(top_k)
+        found = self._nearest(_ENGLISH, embeddings[0], persona_id, store_kind, top_k, where)
+        if wide is not None and found and not self._told_about_missing:
+            self._told_about_missing = True
+            _log.info("a memory has no many-language vector yet: this search was an English one")
+        return found
+
+    def _nearest(
+        self,
+        column: str,
+        vector: list[float],
+        persona_id: str,
+        store_kind: str,
+        top_k: int,
+        where: dict[str, Any] | None,
+    ) -> list[PersonaChunk]:
+        """The ``top_k`` current rows whose vector in ``column`` is nearest to ``vector``."""
+        distance = _memory_chunks.c[column].cosine_distance(vector).label("distance")
+        # A similarity query is the CURRENT view: a superseded version must never occupy a slot
+        # in it. Filtering here rather than after the limit is what makes ``top_k`` mean top_k
+        # current chunks (the store re-checks, but a post-filter alone silently shrank every
+        # result set that met an edited fact).
+        current = and_(
+            _memory_chunks.c.persona_id == persona_id,
+            _memory_chunks.c.kind == store_kind,
+            _memory_chunks.c.superseded_by.is_(None),
         )
+        stmt = select(*_ALL_COLUMNS, distance).where(current).order_by(distance).limit(top_k)
+        if column == _WIDE:
+            missing = select(literal(1)).where(current, wide_is_missing(self._wide.model_key))
+            stmt = stmt.where(~missing.correlate(None).exists())
         # Optional exact-match metadata filter (the only `where` shape the
         # typed stores currently pass). Applied against the JSONB column.
         for key, value in (where or {}).items():
             stmt = stmt.where(_memory_chunks.c.metadata[key].astext == str(value))
         with self._engine.connect() as conn:
             rows = conn.execute(stmt).mappings().all()
-        return [self._row_to_chunk(dict(r), distance=float(r["distance"])) for r in rows]
+        chunks = [self._row_to_chunk(dict(r), distance=float(r["distance"])) for r in rows]
+        if column == _ENGLISH:
+            return chunks
+        return [
+            c.model_copy(update={"relevance": wide_relevance(c.distance or 0.0)}) for c in chunks
+        ]
 
     # -- row <-> chunk ------------------------------------------------------
 

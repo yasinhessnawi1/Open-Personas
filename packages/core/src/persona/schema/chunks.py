@@ -331,6 +331,8 @@ class PersonaChunk(BaseModel):
             only accepts JSON-primitive values, so we restrict to strings.
         distance: Set by ``MemoryStore.query`` on retrieved chunks; never
             populated by writers.
+        relevance: Set beside ``distance`` when the search model's distances do not read as
+            ``1 - similarity`` on the scale recall was tuned on. Read :attr:`similarity`.
         content_hash: SHA-256 of ``text`` + sorted-metadata repr. Computed
             at construction if not supplied; if supplied, it must match the
             computed value (tamper check).
@@ -363,6 +365,7 @@ class PersonaChunk(BaseModel):
     text: str
     metadata: dict[str, str] = Field(default_factory=dict)
     distance: float | None = None
+    relevance: float | None = None
     content_hash: str = ""
     provenance: ChunkProvenance | None = None
     created_at: datetime
@@ -391,6 +394,13 @@ class PersonaChunk(BaseModel):
             msg = f"content_hash mismatch: expected {expected!r}, got {self.content_hash!r}"
             raise ValueError(msg)
         return self
+
+    @property
+    def similarity(self) -> float | None:
+        """How well a retrieved chunk answers its query, about 0 to 1; ``None`` if not queried."""
+        if self.relevance is not None:
+            return self.relevance
+        return None if self.distance is None else 1.0 - self.distance
 
 
 def verify_content_hash(chunk: PersonaChunk) -> None:
