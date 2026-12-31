@@ -26,6 +26,13 @@ Per-spec entries are added by the close-out phase of each spec.
   `deduct_idempotent` and pass its key. Credits taken with `deduct` cannot be refunded.
 
 ### Added
+- **Personas can find memories in about fifty languages (R9-504). Off by default.** The model that
+  finds memories knew English only, so a question in Norwegian found the right memory about half as
+  often. `PERSONA_MEMORY_EMBEDDER_MODEL=paraphrase-multilingual-MiniLM-L12-v2` uses another small
+  model for memories and documents, on the same machine and at no cost for each message.
+  `python -m persona_api.db.memory_vectors --apply` computes the stored memories again; searches
+  work meanwhile, it may be stopped and started again, and the same command goes back. Postgres
+  only. The knowledge graph keeps the model it has.
 - **People as holograms show what they feel, and look at you.** While a persona writes in a chat, its
   person beside the conversation shows the feeling in its words: joy, warmth, pride, curiosity, care,
   worry, sadness, surprise or thought, in the face, the shoulders and the head. It comes quickly and

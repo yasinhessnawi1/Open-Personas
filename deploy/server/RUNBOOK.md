@@ -1002,6 +1002,32 @@ lift it there.
 To turn it off, set it to false and restart. New background work runs again at once. Work that
 already waits keeps its time, which is within nine hours after that person's month turned.
 
+## The model that finds memories
+
+Memories are found by a small model that knows English. Another one knows about fifty languages.
+Switching costs nothing for each message, takes about 470 MB more memory in the api, and nobody
+has to wait: until all memories are computed again, a search finds both kinds.
+
+1. Take a backup, and set `PERSONA_MEMORY_EMBEDDER_MODEL=paraphrase-multilingual-MiniLM-L12-v2` in
+   `common.env`. Voice needs the same value on its own host. Then restart:
+   `bin/compose.sh up -d --no-build --no-deps api`. New memories now use the new model.
+2. See how many are left, then compute them. This prints counts only:
+
+   ```bash
+   # on the host, as deploy
+   docker exec open-persona-api python -m persona_api.db.memory_vectors
+   docker exec open-persona-api python -m persona_api.db.memory_vectors --apply
+   ```
+
+   It loads the model a second time while it runs, inside the memory limit of the api, so do it at
+   a quiet time. It may stop halfway: run it again, and it does what is left.
+3. Run it once more without `--apply`. "Every memory uses ..." and exit 0 mean it is done.
+
+**To go back:** set the value to `bge-small-en-v1.5`, restart, and run the same command with
+`--apply`. **Before a rollback to a version without this setting, go back first and wait for exit
+0:** the older version compares every row as if the English model had made it, and finds the wrong
+memories.
+
 ## Withdrawals from a purchase
 
 On the Billing page a person can withdraw from a credit pack or a plan they paid for in the last
