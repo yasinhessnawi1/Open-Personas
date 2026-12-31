@@ -6,12 +6,12 @@ and both files are fixed by hash and checked before the first use. The app never
 the other models. Without the file :class:`ModelNotReadyError` says so, and the caller goes on
 with the English model.
 
-The numbers of an int8 model depend on the processor. Against arm64, the same sentence came out
-0.01 away on a new amd64 machine and 0.08 to 0.10 on another (measured 2026-12-31), and different
-sentences are about 0.2 apart. So the
-model encodes three kept sentences when it loads and compares them with
-``many_languages_check.json``, made on arm64 as the server is. A machine that computes something
-else does not get to use the model, since its questions would not fit the stored memories.
+The numbers of an int8 model depend on the processor. Against one arm64 machine, the same sentence
+came out 0.01 away on a new amd64 machine, 0.08 to 0.10 on another, and up to 0.02 on another arm64
+machine, our server (measured 2026-12-31). Different sentences are about 0.2 apart. So the model
+encodes three kept sentences when it loads and compares them with ``many_languages_check.json``,
+made on the server itself (Neoverse-N1). A machine that computes something else does not get to use
+the model, since its questions would not fit the stored memories.
 
 The model was trained with a word in front of each text, so a question and a stored text are
 encoded in two ways. It reads 512 tokens at a time: the vector of a longer stored text is the
@@ -46,7 +46,8 @@ __all__ = [
 _log = get_logger("stores.many_languages")
 
 DIMENSION: Final = 768
-#: Stored with every vector. Change it with anything that changes the numbers.
+#: Stored with every vector. Change it with anything that changes the numbers, a new check file
+#: included.
 MODEL_KEY: Final = "e5-base-int8-1"
 
 _REPO: Final = "intfloat/multilingual-e5-base"
@@ -217,13 +218,13 @@ def shared_model() -> ManyLanguagesModel:
     return ManyLanguagesModel()
 
 
-def _apart(vectors: Sequence[Sequence[float]]) -> float:
+def _apart(vectors: Sequence[Sequence[float]], kept_file: Path = _CHECK_FILE) -> float:
     """The largest cosine distance between these vectors and the kept ones."""
     import numpy as np
 
     kept = [
         np.frombuffer(base64.b64decode(one), dtype="<f2").astype(np.float64)
-        for one in json.loads(_CHECK_FILE.read_text(encoding="utf-8"))["vectors"]
+        for one in json.loads(kept_file.read_text(encoding="utf-8"))["vectors"]
     ]
     return max(
         1.0 - float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
@@ -242,11 +243,18 @@ def _main(arguments: Sequence[str]) -> int:
     if "--print" in arguments:
         packed = [base64.b64encode(np.array(v, dtype="<f2").tobytes()).decode() for v in vectors]
         sys.stdout.write(f"CHECKFILE {json.dumps({'key': MODEL_KEY, 'vectors': packed})}\n")
-    apart = _apart(vectors)
+    # Another machine's numbers, for CI: its runner is not the server, but must not change either.
+    against = "--against" in arguments
+    kept_file = Path(arguments[arguments.index("--against") + 1]) if against else _CHECK_FILE
+    apart = _apart(vectors, kept_file)
     fits = apart <= SAME_WITHIN
+    if against:
+        said = f"This machine {'matches' if fits else 'does NOT match'} {kept_file.name}"
+    else:
+        said = f"This machine {'can' if fits else 'can NOT'} use it"
     sys.stdout.write(
-        f"This machine {'can' if fits else 'can NOT'} use it: its numbers are at most {apart:.5f} "
-        f"from the kept ones, and {SAME_WITHIN} is allowed.\n"
+        f"{said}: its numbers are at most {apart:.5f} from the kept ones, and {SAME_WITHIN} is "
+        "allowed.\n"
     )
     return 0 if fits else 1
 

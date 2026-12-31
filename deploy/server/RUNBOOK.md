@@ -1030,7 +1030,8 @@ persona is searched in English until they are done.
    ```
 
    The check loads the model beside the app for a moment, so leave it out below 1,500 MB, or when
-   `docker stats --no-stream open-persona-api` shows more than 3 GB of its 4.
+   `docker stats --no-stream open-persona-api` shows more than 3 GB of its 4. Repeat the check after
+   a deploy that brings a new onnxruntime: CI sees only its own machine.
 2. Set `PERSONA_MEMORY_MANY_LANGUAGES=write` and run `bin/compose.sh up -d --no-build --no-deps api`.
    Searches are as before, and the api begins to fill in.
 3. See how many still wait. 1,000 memories take 20 to 60 minutes. Go on at 0:
@@ -1052,8 +1053,9 @@ memory cannot be done: the log says "a memory got no many-language vector", the 
 is tried again every hour.
 
 **Voice stays `off`** until its processor fits. It runs on its own amd64 host, and the numbers of this
-model depend on the processor: on one amd64 machine the same sentence came out 0.01 from arm64 and
-on another up to 0.10, where different sentences are about 0.2 apart. Calls go on finding memories
+model depend on the processor: against one arm64 machine, the same sentence came out 0.01 away on
+one amd64 machine and up to 0.10 on another, where different sentences are about 0.2 apart. The
+kept numbers come from the core host (Neoverse-N1), so another arm64 machine may be refused too. Calls go on finding memories
 in English, and the api gives what a call said its second vector. To see whether a host fits, get
 the file into the model folder of the voice container and check it there:
 
