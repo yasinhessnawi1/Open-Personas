@@ -289,7 +289,10 @@ async def test_a_limit_lifted_while_a_step_was_being_held_does_not_leave_it_wait
     asked: list[datetime | None] = []
 
     def _lifted_meanwhile(owner_id: str, work_id: str) -> datetime | None:
-        asked.append(gate(owner_id, work_id))
+        until = gate(owner_id, work_id)
+        # What is due within hours keeps its time, so on the last evening of a month the real
+        # time would not show whether the step was started.
+        asked.append(until and until + CATCH_UP_WITHIN)
         if len(asked) == 1 and how == "the switch":
             choose_background_limit(engine, user_id=_OWNER, now=datetime.now(UTC), enabled=False)
         elif len(asked) == 1:
