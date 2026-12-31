@@ -1055,9 +1055,9 @@ docker exec <the voice container> python -m persona.stores.many_languages
 docker exec <the voice container> python -m persona.stores.many_languages --check
 ```
 
-**Today this does nothing for voice, because its host is amd64.** The numbers of this model depend on
-the processor: on amd64 the same sentence came out as far from arm64 as two different sentences.
-So the app compares three kept sentences each time it loads the model, and on a machine that
+**Expect this to do nothing for voice today, because its host is amd64.** The numbers of this model depend on
+the processor: on one amd64 machine the same sentence came out 0.01 from arm64 and on another up to
+0.10, where different sentences are about 0.2 apart. So the app compares three kept sentences each time it loads the model, and on a machine that
 computes something else it does not use it: `--check` says "can NOT use it", the log says why, and
 calls go on finding memories in English, as before. Voice also never stores such a vector; the
 api fills in what a call said. For calls in other languages voice needs an arm64 host.

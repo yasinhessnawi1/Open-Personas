@@ -6,8 +6,9 @@ and both files are fixed by hash and checked before the first use. The app never
 the other models. Without the file :class:`ModelNotReadyError` says so, and the caller goes on
 with the English model.
 
-The numbers of an int8 model depend on the processor: on an arm64 and an amd64 machine the same
-sentence came out as far apart as two different sentences (0.08, measured 2026-12-31). So the
+The numbers of an int8 model depend on the processor. Against arm64, the same sentence came out
+0.01 away on a new amd64 machine and 0.08 to 0.10 on another (measured 2026-12-31), and different
+sentences are about 0.2 apart. So the
 model encodes three kept sentences when it loads and compares them with
 ``many_languages_check.json``, made on arm64 as the server is. A machine that computes something
 else does not get to use the model, since its questions would not fit the stored memories.
