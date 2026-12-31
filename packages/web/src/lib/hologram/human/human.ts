@@ -204,11 +204,17 @@ export async function createHead(
   const model = await untilAborted(loadModel(), signal);
   const { geometry, points, normals } = headGeometry(model, look);
   const head = new THREE.Group();
-  const faces = addGlow(head, geometry, shared, { shaded: true });
+  const faces = addGlow(head, geometry, shared, {
+    shaded: true,
+    tone: "skin",
+    gain: 1.2,
+  });
   for (const mesh of faces) mesh.updateMorphTargets();
   const threads = hair(model, points, normals, look.hair, detail);
-  if (threads) addGlow(head, threads, shared, { ribbon: true });
+  if (threads)
+    addGlow(head, threads, shared, { ribbon: true, tone: "hair", gain: 1.35 });
   const brows = addGlow(head, eyebrows(model, points, normals), shared, {
+    tone: "hair",
     gain: 0.95,
     ribbon: true,
   });

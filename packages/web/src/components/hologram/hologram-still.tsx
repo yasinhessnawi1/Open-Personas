@@ -1,18 +1,15 @@
 "use client";
 
 import { type ReactNode, useEffect, useState } from "react";
-import { oklchToSrgb } from "@/lib/contrast";
+import { hologramColors } from "@/lib/hologram/colors";
 import type { Hologram } from "@/lib/hologram/figure";
-import {
-  derivePersonaIdentityColor,
-  personaIdentityStyle,
-} from "@/lib/persona-identity";
+import { personaIdentityStyle } from "@/lib/persona-identity";
 import { cn } from "@/lib/utils";
 import { useHologramOf } from "./holograms-provider";
 
 /** The dark background every hologram stands on, in both themes. */
 export const HOLOGRAM_BACKDROP =
-  "bg-[radial-gradient(70%_60%_at_50%_45%,oklch(0.3_0.05_var(--identity-h)),oklch(0.17_0.01_60))]";
+  "bg-[radial-gradient(70%_60%_at_50%_45%,oklch(0.4_0.06_var(--identity-h)),oklch(0.2_0.02_var(--identity-h)))]";
 
 /** A still picture of a hologram. `fallback` shows until it is drawn, and stays
  * on a device without 3D. */
@@ -37,12 +34,9 @@ export function HologramStill({
   const key = JSON.stringify(hologram);
   useEffect(() => {
     let cancelled = false;
-    const { r, g, b } = oklchToSrgb(
-      derivePersonaIdentityColor({ id: personaId }),
-    );
     import("@/lib/hologram/still")
       .then(({ hologramStill }) =>
-        hologramStill(JSON.parse(key), [r, g, b], half),
+        hologramStill(JSON.parse(key), hologramColors(personaId), half),
       )
       .then(
         (url) => !cancelled && setPicture(url),

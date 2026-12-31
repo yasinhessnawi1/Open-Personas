@@ -4,11 +4,13 @@
  */
 import * as THREE from "three";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
-import { buildFigure, disposeTree, uniformsFor } from "./build";
+import { buildFigure, disposeTree } from "./build";
 import { FIELD, viewOf } from "./camera";
+import type { HologramColors } from "./colors";
 import type { Hologram } from "./figure";
 import { createDirector, type Role, type Shot } from "./human/director";
 import { type Feeling, Mood } from "./human/feelings";
+import { createUniforms } from "./material";
 import type { Mouth } from "./mouth";
 import type { Body, Figure } from "./shapes";
 import { createStage } from "./stage";
@@ -29,8 +31,7 @@ export interface HologramScene {
 
 export interface HologramOptions {
   hologram: Hologram;
-  /** The persona's identity colour, as sRGB 0 to 1. */
-  color: [number, number, number];
+  colors: HologramColors;
   /** One picture instead of movement (reduced motion). */
   still: boolean;
   /** A person gets a whole body, in this role; without one, head and shoulders. */
@@ -48,7 +49,7 @@ const SMALL_SCREEN = 768;
 
 export function createHologram(
   canvas: HTMLCanvasElement,
-  { hologram, color, still, body, getLevel, getMouth }: HologramOptions,
+  { hologram, colors, still, body, getLevel, getMouth }: HologramOptions,
 ): HologramScene {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -57,7 +58,7 @@ export function createHologram(
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 
-  const shared = uniformsFor(color);
+  const shared = createUniforms(colors);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(FIELD, 1, 0.1, 20);
   const root = new THREE.Group();
@@ -73,7 +74,7 @@ export function createHologram(
   let time = 0;
   let last = 0;
   let level = 0;
-  let shot: Shot = "whole";
+  let shot: Shot = body === "chat" ? "beside" : "whole";
   const mood = new Mood();
   const direct = body && createDirector(body);
   /** What the camera looks at now. */

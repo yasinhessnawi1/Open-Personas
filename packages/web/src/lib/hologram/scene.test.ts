@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import type * as THREE from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { hologramColors } from "./colors";
 import { PEOPLE } from "./look";
 import { createHologram } from "./scene";
 
@@ -51,7 +52,7 @@ function face(): THREE.Mesh | undefined {
 async function start(still: boolean) {
   const scene = createHologram(document.createElement("canvas"), {
     hologram: { figure: "human", look: PEOPLE[1] },
-    color: [0.3, 0.7, 1],
+    colors: hologramColors("p"),
     still,
     body: "call",
     getLevel: () => 0.4,

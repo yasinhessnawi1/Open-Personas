@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import type { HologramColors, Tone } from "./colors";
 import { FABRIC_GLSL, FABRICS, type Fabric } from "./human/fabric";
 
 /** Values every material of one scene shares, updated once per frame. */
@@ -7,6 +8,10 @@ export interface HologramUniforms {
   time: THREE.IUniform<number>;
   tint: THREE.IUniform<THREE.Color>;
   edge: THREE.IUniform<THREE.Color>;
+  skinTint: THREE.IUniform<THREE.Color>;
+  skinEdge: THREE.IUniform<THREE.Color>;
+  hairTint: THREE.IUniform<THREE.Color>;
+  hairEdge: THREE.IUniform<THREE.Color>;
   level: THREE.IUniform<number>;
   glitch: THREE.IUniform<number>;
   /** How much of the figure has been drawn, from the floor up, 0 to 1. */
@@ -17,11 +22,20 @@ export interface HologramUniforms {
   floor: THREE.IUniform<THREE.Vector2>;
 }
 
-export function createUniforms(): HologramUniforms {
+export function createUniforms(colors: HologramColors): HologramUniforms {
+  // As they are: the shader writes them to the screen without another step.
+  const color = (rgb: readonly [number, number, number]) => ({
+    value: new THREE.Color().setRGB(...rgb, THREE.LinearSRGBColorSpace),
+  });
   return {
     time: { value: 0 },
-    tint: { value: new THREE.Color() },
-    edge: { value: new THREE.Color() },
+    // Clothes, objects and the stage; skin and hair have lights of their own.
+    tint: color(colors.cloth.tint),
+    edge: color(colors.cloth.edge),
+    skinTint: color(colors.skin.tint),
+    skinEdge: color(colors.skin.edge),
+    hairTint: color(colors.hair.tint),
+    hairEdge: color(colors.hair.edge),
     level: { value: 0 },
     glitch: { value: 0 },
     reveal: { value: 1 },
@@ -128,6 +142,8 @@ void main() {
 }`;
 
 export interface GlowOptions {
+  /** Whose light it is; clothes and objects have the identity colour. */
+  tone?: Tone;
   gain?: number;
   /** How much the part moves in the wind. */
   sway?: number;
@@ -150,6 +166,7 @@ export function addGlow(
   geometry: THREE.BufferGeometry,
   shared: HologramUniforms,
   {
+    tone = "cloth",
     gain = 1,
     sway = 0,
     iris = false,
@@ -161,6 +178,8 @@ export function addGlow(
 ): THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[] {
   const uniforms = {
     ...shared,
+    ...(tone === "skin" && { tint: shared.skinTint, edge: shared.skinEdge }),
+    ...(tone === "hair" && { tint: shared.hairTint, edge: shared.hairEdge }),
     gain: { value: gain },
     sway: { value: sway },
     iris: { value: iris ? 1 : 0 },

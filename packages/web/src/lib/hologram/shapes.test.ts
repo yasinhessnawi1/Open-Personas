@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import * as THREE from "three";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { hologramColors } from "./colors";
 import { createUniforms } from "./material";
 import { loadPerson } from "./person";
 import { createOak, createRobot, createStar, type Figure } from "./shapes";
@@ -20,12 +21,15 @@ function serve(status = 200) {
 
 const person = () => {
   serve();
-  return loadPerson(createUniforms(), new AbortController().signal);
+  return loadPerson(
+    createUniforms(hologramColors("p")),
+    new AbortController().signal,
+  );
 };
 const FIGURES: [string, () => Figure | Promise<Figure>][] = [
-  ["robot", () => createRobot(createUniforms())],
-  ["oak", () => createOak(createUniforms())],
-  ["star", () => createStar(createUniforms())],
+  ["robot", () => createRobot(createUniforms(hologramColors("p")))],
+  ["oak", () => createOak(createUniforms(hologramColors("p")))],
+  ["star", () => createStar(createUniforms(hologramColors("p")))],
   ["person", person],
 ];
 
@@ -97,7 +101,10 @@ describe("the person", () => {
   it("fails loudly when its file is missing", async () => {
     serve(404);
     await expect(
-      loadPerson(createUniforms(), new AbortController().signal),
+      loadPerson(
+        createUniforms(hologramColors("p")),
+        new AbortController().signal,
+      ),
     ).rejects.toThrow("404");
   });
 });

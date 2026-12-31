@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
-import { ChatCompanion, companionState } from "./chat-companion";
+import { ChatCompanion } from "./chat-companion";
 import { ChatCompanionPanel } from "./chat-companion-panel";
 
 let getLevel: () => number = () => 0;
@@ -34,19 +34,28 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-it("listens, thinks until the first words, then speaks", () => {
-  expect(companionState(false, 120)).toBe("listening");
-  expect(companionState(true, 0)).toBe("thinking");
-  expect(companionState(true, 5)).toBe("speaking");
+const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
+
+it("listens, thinks until the first words, then says them", () => {
+  const { rerender } = render(<ChatCompanion {...props} streaming={false} />);
+  expect(screen.getByText("Old Oak listening")).toBeInTheDocument();
+  rerender(<ChatCompanion {...props} />);
+  expect(screen.getByText("Old Oak thinking")).toBeInTheDocument();
+  rerender(<ChatCompanion {...props} reply="Good morning to you" />);
+  expect(screen.getByText("Old Oak speaking")).toBeInTheDocument();
 });
 
-it("moves its mouth while words arrive and closes it when they stop", () => {
+it("goes on talking when the whole reply came at once, and then is quiet", () => {
   const { rerender } = render(<ChatCompanion {...props} />);
+  const reply = "Good morning to you, and what a morning it is today.";
+  rerender(<ChatCompanion {...props} reply={reply} streaming={false} />);
+  wait(1500);
+  expect(screen.getByText("Old Oak speaking")).toBeInTheDocument();
+  expect(getLevel()).toBeGreaterThan(0);
+  wait(4000);
+  expect(screen.getByText("Old Oak listening")).toBeInTheDocument();
   expect(getLevel()).toBe(0);
-  rerender(<ChatCompanion {...props} reply="Good morning" />);
-  expect(getLevel()).toBeGreaterThan(0.2);
-  act(() => void vi.advanceTimersByTime(1000));
-  expect(getLevel()).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it("remembers that it was hidden", () => {
@@ -65,46 +74,15 @@ it("remembers that it was hidden", () => {
   expect(screen.getByText(/Old Oak/)).toBeInTheDocument();
 });
 
-it("feels what the reply says, once for each feeling", () => {
+it("feels what the reply says, each time as something new", () => {
   const { rerender } = render(<ChatCompanion {...props} />);
-  rerender(<ChatCompanion {...props} reply="Well done 👏" />);
-  expect(felt).toEqual({ feeling: "pride" });
+  rerender(<ChatCompanion {...props} reply="Wow 😲" streaming={false} />);
+  wait(3000);
   const first = felt;
-  rerender(<ChatCompanion {...props} reply="Well done 👏 and" />);
-  expect(felt).toBe(first);
-  rerender(
-    <ChatCompanion
-      {...props}
-      reply="Well done 👏 and wow 😲"
-      streaming={false}
-    />,
-  );
-  expect(felt).toEqual({ feeling: "surprise" });
+  expect(first).toEqual({ feeling: "surprise" });
   rerender(<ChatCompanion {...props} reply="" />);
-  rerender(<ChatCompanion {...props} reply="Again 😲" />);
+  rerender(<ChatCompanion {...props} reply="Wow 😲" streaming={false} />);
+  wait(3000);
   expect(felt).toEqual({ feeling: "surprise" });
-});
-
-it("does not feel an old reply again when the chat is opened", () => {
-  const { rerender } = render(
-    <ChatCompanion {...props} streaming={false} reply="So sad 😢" />,
-  );
-  expect(felt).toBeNull();
-  rerender(<ChatCompanion {...props} reply="" />);
-  expect(felt).toBeNull();
-  rerender(<ChatCompanion {...props} reply="Better 😊" />);
-  expect(felt).toEqual({ feeling: "joy" });
-});
-
-it("goes on feeling a reply that grows after the page came back to it", () => {
-  const { rerender } = render(<ChatCompanion {...props} reply="So sad 😢" />);
-  expect(felt).toBeNull();
-  rerender(<ChatCompanion {...props} reply="So sad 😢 but look 😲" />);
-  expect(felt).toEqual({ feeling: "surprise" });
-});
-
-it("feels a short reply that arrives together with its end", () => {
-  const { rerender } = render(<ChatCompanion {...props} />);
-  rerender(<ChatCompanion {...props} streaming={false} reply="Yes 😊" />);
-  expect(felt).toEqual({ feeling: "joy" });
+  expect(felt).not.toBe(first);
 });

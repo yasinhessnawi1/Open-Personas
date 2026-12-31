@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import * as THREE from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { hologramColors } from "../colors";
 import { chance, HAIR_STYLES, newFace, PEOPLE, TOPS } from "../look";
 import { createUniforms } from "../material";
 import type { FigureFrame } from "../shapes";
@@ -49,7 +50,7 @@ async function shapesOf(object: THREE.Object3D) {
 it("opens, widens and rounds the mouth with the sound", async () => {
   const { object, tick } = await createBust(
     PEOPLE[0],
-    createUniforms(),
+    createUniforms(hologramColors("p")),
     signal,
   );
   tick(frame({ level: 0.8, mouth: { open: 0.9, wide: 0.8 } }));
@@ -67,7 +68,7 @@ it("opens, widens and rounds the mouth with the sound", async () => {
 it("speaks along with a text chat, which has no sound", async () => {
   const { object, tick } = await createBust(
     PEOPLE[1],
-    createUniforms(),
+    createUniforms(hologramColors("p")),
     signal,
   );
   tick(frame({ level: 0.7 }));
@@ -78,7 +79,11 @@ it("draws every hair style and top with points it has", async () => {
   const face = newFace(chance(3));
   for (const [i, hair] of HAIR_STYLES.entries()) {
     const look = { face, hair, top: TOPS[i % TOPS.length], shoulders: 1 };
-    const { object } = await createBust(look, createUniforms(), signal);
+    const { object } = await createBust(
+      look,
+      createUniforms(hologramColors("p")),
+      signal,
+    );
     for (const { geometry } of meshesOf(object)) {
       const position = geometry.getAttribute("position");
       const index = geometry.getIndex();
@@ -93,7 +98,11 @@ it("draws every hair style and top with points it has", async () => {
 }, 30_000);
 
 it("keeps long hair out of the face", async () => {
-  const { object } = await createBust(PEOPLE[0], createUniforms(), signal);
+  const { object } = await createBust(
+    PEOPLE[0],
+    createUniforms(hologramColors("p")),
+    signal,
+  );
   const hair = meshesOf(object).find(
     (mesh) =>
       mesh.geometry.getAttribute("strand") &&
@@ -120,19 +129,27 @@ it("tries the download again after it failed once", async () => {
 it("stops waiting for the download when the figure goes away", async () => {
   fetched.mockImplementationOnce(() => new Promise(() => {}));
   const gone = new AbortController();
-  const making = createBust(PEOPLE[0], createUniforms(), gone.signal);
+  const making = createBust(
+    PEOPLE[0],
+    createUniforms(hologramColors("p")),
+    gone.signal,
+  );
   gone.abort();
   await expect(making).rejects.toThrow();
 });
 
 it("builds nothing for a figure that has gone away", async () => {
   await expect(
-    createBust(PEOPLE[0], createUniforms(), AbortSignal.abort()),
+    createBust(
+      PEOPLE[0],
+      createUniforms(hologramColors("p")),
+      AbortSignal.abort(),
+    ),
   ).rejects.toThrow();
 });
 
 it("is as near as before, with the body under the head", async () => {
-  const uniforms = createUniforms();
+  const uniforms = createUniforms(hologramColors("p"));
   const floor = uniforms.floor.value.clone();
   const figure = await createBust(PEOPLE[1], uniforms, signal, 0.2);
   figure.tick(frame({ state: "listening" }));
@@ -198,7 +215,7 @@ it.each(["long", "bob"] as const)(
 it("shows a feeling on the face, and leaves the lips to speech", async () => {
   const { object, tick } = await createBust(
     PEOPLE[0],
-    createUniforms(),
+    createUniforms(hologramColors("p")),
     signal,
   );
   const mood = new Mood();
@@ -217,7 +234,7 @@ it("shows a feeling on the face, and leaves the lips to speech", async () => {
 it("bends the eyebrows with the skin under them", async () => {
   const { object, tick } = await createBust(
     PEOPLE[0],
-    createUniforms(),
+    createUniforms(hologramColors("p")),
     signal,
   );
   const mood = new Mood();
@@ -241,7 +258,7 @@ it("bends the eyebrows with the skin under them", async () => {
 it("turns its eyes and its head to where you are", async () => {
   const { object, tick } = await createBust(
     PEOPLE[0],
-    createUniforms(),
+    createUniforms(hologramColors("p")),
     signal,
   );
   const { shapes } = await (await import("./model")).loadModel();
@@ -271,7 +288,7 @@ it("turns its eyes and its head to where you are", async () => {
 it("keeps the old face when nobody says where they are or what it feels", async () => {
   const { object, tick } = await createBust(
     PEOPLE[0],
-    createUniforms(),
+    createUniforms(hologramColors("p")),
     signal,
   );
   tick(frame({ time: 1, state: "listening" }));
