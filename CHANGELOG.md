@@ -26,13 +26,15 @@ Per-spec entries are added by the close-out phase of each spec.
   `deduct_idempotent` and pass its key. Credits taken with `deduct` cannot be refunded.
 
 ### Added
-- **Personas can find memories in about fifty languages (R9-504). Off by default.** The model that
-  finds memories knew English only, so a question in Norwegian found the right memory about half as
-  often. `PERSONA_MEMORY_EMBEDDER_MODEL=paraphrase-multilingual-MiniLM-L12-v2` uses another small
-  model for memories and documents, on the same machine and at no cost for each message.
-  `python -m persona_api.db.memory_vectors --apply` computes the stored memories again; searches
-  work meanwhile, it may be stopped and started again, and the same command goes back. Postgres
-  only. The knowledge graph keeps the model it has.
+- **Personas can find memories in many languages (R9-504). Off by default.** The search model for
+  memories knew English only: with invented memories it found the right one for 20 to 23 of 100
+  questions that were Norwegian or crossed the two languages. `multilingual-e5-base` finds 87 to 93, and 93
+  instead of 97 in English, on the same machine and at no cost for each message.
+  `PERSONA_MEMORY_MANY_LANGUAGES` goes from `off` to `write` (new memories get a second vector) to
+  `search`; `python -m persona_api.db.memory_vectors --apply` fills in the stored ones beside the
+  running app. The English vectors stay, so `off` is the way back. Migration 083 adds two empty
+  columns. Postgres only. The knowledge graph keeps the model it has, and so does the search that
+  says what a forget deletes.
 - **People as holograms show what they feel, and look at you.** While a persona writes in a chat, its
   person beside the conversation shows the feeling in its words: joy, warmth, pride, curiosity, care,
   worry, sadness, surprise or thought, in the face, the shoulders and the head. It comes quickly and

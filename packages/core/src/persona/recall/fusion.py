@@ -23,13 +23,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from persona.recall.models import LEG_SOURCE, RecallCandidate, RecallLeg, RecallSource
+from persona.schema.chunks import PersonaChunk
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from persona.graph.models import ConceptNode
     from persona.recall.config import RecallSettings
-    from persona.schema.chunks import PersonaChunk
 
 __all__ = ["fuse"]
 
@@ -82,6 +82,12 @@ def _obj_id(obj: PersonaChunk | ConceptNode) -> str:
 def _distance(obj: PersonaChunk | ConceptNode) -> float | None:
     # Both PersonaChunk and ConceptNode expose an optional query-time ``distance``.
     return obj.distance
+
+
+def _relevance(obj: PersonaChunk | ConceptNode) -> float | None:
+    if isinstance(obj, PersonaChunk):
+        return obj.similarity
+    return None if obj.distance is None else 1.0 - obj.distance
 
 
 def fuse(
@@ -146,8 +152,7 @@ def fuse(
 
 def _to_candidate(key: str, entry: _Accumulator, rank: int) -> RecallCandidate:
     assert entry.obj is not None  # noqa: S101 — an accumulator exists only after a hit
-    dist = _distance(entry.obj)
-    relevance = None if dist is None else 1.0 - dist
+    relevance = _relevance(entry.obj)
     is_graph = entry.source is RecallSource.GRAPH
     candidate = RecallCandidate(
         source=entry.source,

@@ -32,6 +32,7 @@ from persona.imagegen import (
 from persona.logging import get_logger
 from persona.stores.chroma import ChromaBackend
 from persona.stores.document_store import DocumentStore
+from persona.stores.memory_vectors import WideVectors
 from persona.stores.postgres import PostgresBackend
 from persona_runtime.chain_report import log_model_chains_at_boot
 from persona_runtime.errors import TierNotConfiguredError
@@ -1465,10 +1466,11 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
 
 
 def _warm_embedder(app: FastAPI) -> None:
-    """One encode with the app's embedder, if it has one (the indexer's warm-up)."""
+    """Load the app's search models, if it has them (the indexer's warm-up)."""
     embedder = getattr(app.state, "embedder", None)
     if embedder is not None:
         embedder.encode(["warm up"])
+    WideVectors().warm()
 
 
 def _build_document_index_scheduler(

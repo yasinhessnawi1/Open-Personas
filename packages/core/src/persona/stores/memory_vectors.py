@@ -1,127 +1,157 @@
-"""Which embedding model the stored memories use, and how two models share one table (R9-504).
+"""The second vector of a stored memory, for a search in many languages (R9-504).
 
-Every row of ``memory_chunks`` names the model that made its vector. Vectors of two models have
-nothing to do with each other, so a search compares a query only with rows of the model that
-embedded it. While rows of both are stored, :class:`~persona.stores.postgres.PostgresBackend`
-searches once for each model and puts the answers together by distance.
+``embedding`` holds the vector of the English model, as always. ``embedding_wide`` holds one of
+:mod:`persona.stores.many_languages` beside it, and ``embedding_wide_of`` says which model made
+it from which text (:func:`made_from`). A vector counts only while that is still true, so a
+text that an older version of the app changed does not keep the vector of its old words.
 
-That needs distances that mean the same. One model puts two unrelated texts at 0.5, the other
-near 0.9, and thresholds above the store (what counts as the same memory, what a forget may
-delete, when recall gives up) were chosen for the first. So each model has a scale that brings
-its distances to those of :data:`BASE_MODEL`. It is one factor, so it never changes the order
-within a model, and equal texts stay at 0.
+``PERSONA_MEMORY_MANY_LANGUAGES`` goes in three steps:
 
-Memories only. The knowledge graph has its own table, vectors and thresholds, and stays on the
-base model; so does the topic split of the consolidation engine, which stores no vectors.
+- ``off``: the English model only.
+- ``write``: new memories get both vectors, searches use the English one. Now the stored ones
+  can be filled in (:mod:`persona.stores.memory_vectors_fill`).
+- ``search``: searches use the wide vector. Where a persona still has a memory without one, the
+  search uses the English vectors instead, so no memory is ever left out.
+
+Every memory keeps its English vector, so ``off`` is the whole way back.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import cache
-from typing import TYPE_CHECKING, Final, Literal
+import time
+from enum import StrEnum
+from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from persona.stores.embedder import SentenceTransformerEmbedder
+from persona.logging import get_logger
+from persona.stores.many_languages import DIMENSION, ModelNotReadyError, shared_model
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-    from persona.stores.embedder import Embedder
+    from collections.abc import Callable, Sequence
 
 __all__ = [
-    "BASE_MODEL",
-    "MANY_LANGUAGES_MODEL",
-    "MemoryModelSettings",
-    "MemoryVectors",
+    "RELEVANCE_PER_DISTANCE",
+    "WIDE_DIM",
+    "ManyLanguages",
+    "ManyLanguagesSettings",
+    "WideModel",
+    "WideVectors",
+    "made_from",
+    "wide_relevance",
 ]
 
-#: The model every row was made with before there was a choice. It names the embedder that the
-#: composition root injects, as the column always did.
-BASE_MODEL: Final = "bge-small-en-v1.5"
-#: Finds a memory in about fifty languages, where the base model knows English.
-MANY_LANGUAGES_MODEL: Final = "paraphrase-multilingual-MiniLM-L12-v2"
+_log = get_logger("stores.memory_vectors")
 
-ModelName = Literal["bge-small-en-v1.5", "paraphrase-multilingual-MiniLM-L12-v2"]
+WIDE_DIM: Final = DIMENSION
 
+#: How much relevance one unit of cosine distance costs with the wide model. Its distances lie
+#: close together: an unrelated memory is about 0.2 away, where the English model says 0.6. Recall
+#: adds relevance to recency and importance, so the reading has to be spread as it was, or the
+#: newest memory would beat the right one. Held to real texts by ``test_memory_models_live``.
+RELEVANCE_PER_DISTANCE: Final = 2.3
 
-@dataclass(frozen=True)
-class _Extra:
-    """A model besides the base one."""
-
-    hub_id: str
-    #: Brings its cosine distances to those of the base model. Held to real texts by
-    #: ``test_memory_models_live``.
-    distance_scale: float
+#: After the model could not be used, how long it is left alone.
+_TRY_AGAIN_S: Final = 300.0
 
 
-_EXTRAS: Mapping[str, _Extra] = {
-    MANY_LANGUAGES_MODEL: _Extra(f"sentence-transformers/{MANY_LANGUAGES_MODEL}", 0.65),
-}
+class ManyLanguages(StrEnum):
+    """How far the search in many languages is switched on."""
+
+    OFF = "off"
+    WRITE = "write"
+    SEARCH = "search"
 
 
-class MemoryModelSettings(BaseSettings):
-    """The model that new memories are stored with (``PERSONA_MEMORY_EMBEDDER_MODEL``).
-
-    Attributes:
-        embedder_model: Default: the base model, so nothing changes. Rows that are stored
-            already are computed again by ``python -m persona_api.db.memory_vectors``; until
-            then both kinds are found.
-    """
+class ManyLanguagesSettings(BaseSettings):
+    """``PERSONA_MEMORY_MANY_LANGUAGES``: ``off`` (default), ``write`` or ``search``."""
 
     model_config = SettingsConfigDict(
         env_prefix="PERSONA_MEMORY_", extra="ignore", env_ignore_empty=True
     )
 
-    embedder_model: ModelName = Field(default=BASE_MODEL)
+    many_languages: ManyLanguages = Field(default=ManyLanguages.OFF)
 
 
-@cache
-def _shared_embedder(hub_id: str) -> SentenceTransformerEmbedder:
-    """One instance for each model in a process; the weights load on first use."""
-    return SentenceTransformerEmbedder(model_name=hub_id, device="cpu")
+class WideModel(Protocol):
+    """A model that encodes questions and stored texts in two ways."""
+
+    @property
+    def key(self) -> str: ...
+
+    def questions(self, texts: Sequence[str]) -> list[list[float]]: ...
+
+    def texts(self, texts: Sequence[str]) -> list[list[float]]: ...
 
 
-class MemoryVectors:
-    """The models a memory table can hold, and the one that new rows get.
+def made_from(model_key: str, content_hash: str) -> str:
+    """What ``embedding_wide_of`` says of a vector that belongs to its text."""
+    return f"{model_key}:{content_hash}"
+
+
+def wide_relevance(distance: float) -> float:
+    """How relevant a memory at this distance is, on the scale recall was tuned on."""
+    return min(1.0, max(0.0, 1.0 - RELEVANCE_PER_DISTANCE * distance))
+
+
+class WideVectors:
+    """The wide model behind the setting. Never raises: ``None`` means "use the English one".
 
     Args:
-        base: The injected embedder, which made every row named :data:`BASE_MODEL`.
-        model: What new rows are stored with. ``None`` reads the setting.
-        extras: Embedders for the other models, by name. ``None`` loads the real ones when
-            they are first needed.
+        step: How far it is switched on. ``None`` reads the setting.
+        model: The model. ``None`` is the one this process shares.
     """
 
     def __init__(
         self,
-        base: Embedder,
+        step: ManyLanguages | None = None,
+        model: WideModel | None = None,
         *,
-        model: str | None = None,
-        extras: Mapping[str, Embedder] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.model = model if model is not None else MemoryModelSettings().embedder_model
-        self._base = base
-        self._extras = extras
-        if self.model != BASE_MODEL and self.model not in _EXTRAS:
-            msg = f"no such memory model: {self.model!r}"
-            raise ValueError(msg)
+        self.step = ManyLanguagesSettings().many_languages if step is None else step
+        self._model: WideModel = shared_model() if model is None else model
+        self._clock = clock
+        self._rest_until = 0.0
 
-    def knows(self, model: str) -> bool:
-        """Whether rows of ``model`` can be searched."""
-        return model == BASE_MODEL or model in _EXTRAS
+    @property
+    def model_key(self) -> str:
+        return self._model.key
 
-    def embedder(self, model: str) -> Embedder:
-        """The embedder that makes vectors of ``model``."""
-        if model == BASE_MODEL:
-            return self._base
-        if self._extras is not None:
-            return self._extras[model]
-        return _shared_embedder(_EXTRAS[model].hub_id)
+    def for_texts(self, texts: Sequence[str]) -> list[list[float]] | None:
+        """Vectors to store beside the English ones, from the second step on."""
+        if self.step is ManyLanguages.OFF:
+            return None
+        return self._try(self._model.texts, texts)
 
-    def distance(self, model: str, cosine_distance: float) -> float:
-        """``cosine_distance`` between two vectors of ``model``, as the base model would say it."""
-        if model == BASE_MODEL:
-            return cosine_distance
-        return cosine_distance * _EXTRAS[model].distance_scale
+    def for_question(self, text: str) -> list[float] | None:
+        """The vector to search with, in the last step."""
+        if self.step is not ManyLanguages.SEARCH:
+            return None
+        found = self._try(self._model.questions, [text])
+        return found[0] if found else None
+
+    def warm(self) -> None:
+        """Load the model now, if it will be used."""
+        if self.step is not ManyLanguages.OFF:
+            self._try(self._model.questions, ["warm up"])
+
+    def _try(
+        self, encode: Callable[[Sequence[str]], list[list[float]]], texts: Sequence[str]
+    ) -> list[list[float]] | None:
+        if self._clock() < self._rest_until:
+            return None
+        try:
+            vectors = encode(texts)
+        except ModelNotReadyError as exc:
+            reason = str(exc)
+        except Exception as exc:  # noqa: BLE001 - a memory is saved and found without it
+            reason = type(exc).__name__  # the message could quote the text
+        else:
+            if all(len(vector) == WIDE_DIM for vector in vectors):
+                return vectors
+            reason = "vectors of the wrong length"
+        self._rest_until = self._clock() + _TRY_AGAIN_S
+        _log.warning("memories go on with the English search model: {why}", why=reason)
+        return None

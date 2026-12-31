@@ -32,7 +32,6 @@ import pytest
 from fastapi.testclient import TestClient
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
 from persona.stores.episodic import EpisodicStore
-from persona.stores.memory_vectors import MemoryVectors
 from persona.stores.pyramid import EpisodicPyramid
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
@@ -99,9 +98,7 @@ def app_client(
         app.state.verify_token = _fake_verify
         assert app.state.memory_backend is not None, "memory_backend must compose on Postgres"
         # A deterministic, fast embedder (mirrors the sibling K11 test files' seam-swap).
-        app.state.memory_backend._vectors = MemoryVectors(  # noqa: SLF001 (test seam)
-            embedder
-        )
+        app.state.memory_backend._embedder = embedder  # noqa: SLF001 — test seam
         yield client
     with migrated_engine.begin() as conn:
         conn.execute(text("DELETE FROM users WHERE id = :o"), {"o": _OWNER})

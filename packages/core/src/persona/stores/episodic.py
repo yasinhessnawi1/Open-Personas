@@ -110,10 +110,9 @@ class EpisodicStore(TypedStore):
         return ranked[:top_k]
 
     def _ranking_score(self, chunk: PersonaChunk, *, now: datetime) -> float:
-        # Cosine distance -> similarity (1 - distance) for L2-normalised
-        # embeddings, scaled by floored retention (K8-D-4): decay can
+        # Similarity scaled by floored retention (K8-D-4): decay can
         # down-rank a memory but never rank-kill it.
-        similarity = 0.0 if chunk.distance is None else 1.0 - float(chunk.distance)
+        similarity = chunk.similarity or 0.0
         r = retention(chunk, now=now, settings=self._settings)
         return similarity * max(r, self._settings.ranking_floor)
 

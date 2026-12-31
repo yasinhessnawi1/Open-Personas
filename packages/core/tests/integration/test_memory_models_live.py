@@ -1,8 +1,8 @@
-"""The two memory models on real texts: what the other languages gain, and the scale (R9-504).
+"""The two search models for memories, on real texts (R9-504).
 
-The scale in :mod:`persona.stores.memory_vectors` brings the distances of the many-language
-model to those of the base model, so that thresholds chosen for the base model keep their
-meaning. Here it is held to real texts. The people and their memories are invented.
+What the other languages gain, what happens to the end of a long text, and whether recall can
+read the wide distances as it reads the English ones. The people and their memories are
+invented. The measured numbers are printed as warnings, so a run shows them without a failure.
 """
 
 from __future__ import annotations
@@ -12,13 +12,15 @@ import warnings
 from typing import TYPE_CHECKING
 
 import pytest
+from persona.recall.config import RecallSettings
 from persona.stores.embedder import SentenceTransformerEmbedder
-from persona.stores.memory_vectors import BASE_MODEL, MANY_LANGUAGES_MODEL, MemoryVectors
+from persona.stores.many_languages import ManyLanguagesModel, shared_model
+from persona.stores.memory_vectors import wide_relevance
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
-pytestmark = [pytest.mark.integration, pytest.mark.timeout(600)]
+pytestmark = [pytest.mark.integration, pytest.mark.timeout(900)]
 
 #: A memory in English and Norwegian, and a question about it in other words.
 _FACTS = (
@@ -102,80 +104,130 @@ _FILLER = (
 )
 
 
-def _similar(a: Sequence[float], b: Sequence[float]) -> float:
-    return sum(x * y for x, y in zip(a, b, strict=True))
+Table = list[list[float]]
+
+
+def _distance(a: Sequence[float], b: Sequence[float]) -> float:
+    return 1 - sum(x * y for x, y in zip(a, b, strict=True))
 
 
 @pytest.fixture(scope="module")
-def vectors() -> MemoryVectors:
-    return MemoryVectors(SentenceTransformerEmbedder(device="cpu"), model=MANY_LANGUAGES_MODEL)
+def english() -> SentenceTransformerEmbedder:
+    return SentenceTransformerEmbedder(device="cpu")
 
 
-def _table(
-    vectors: MemoryVectors, model: str, asks: list[str], texts: list[str]
-) -> list[list[float]]:
-    """The scaled similarity of every question with every text."""
-    embedder = vectors.embedder(model)
-    questions, rows = embedder.encode(asks), embedder.encode(texts)
-    return [[1 - vectors.distance(model, 1 - _similar(q, r)) for r in rows] for q in questions]
+@pytest.fixture(scope="module")
+def wide() -> ManyLanguagesModel:
+    return shared_model()
 
 
-def _found(table: list[list[float]], best: int) -> int:
+def _table(asks: list[list[float]], texts: list[list[float]]) -> Table:
+    """The distance of every question to every text."""
+    return [[_distance(ask, one) for one in texts] for ask in asks]
+
+
+def _found(table: Table, best: int) -> int:
     """How many questions have their own memory among the ``best`` nearest."""
-    return sum(
-        sorted(row, reverse=True).index(row[place]) < best for place, row in enumerate(table)
-    )
+    return sum(sorted(row).index(row[place]) < best for place, row in enumerate(table))
 
 
 def _report(what: str, value: object) -> None:
     warnings.warn(f"memory models: {what}: {value}", stacklevel=2)
 
 
-def _memory(words: str, *, answer: int = 0) -> str:
-    return f"USER: {words}\nASSISTANT: Noted.{' ' + _FILLER * answer if answer else ''}"
+def _memory(words: str, answer: str = "Noted.") -> str:
+    return f"USER: {words}\nASSISTANT: {answer}"
 
 
-def test_the_other_model_finds_norwegian_memories(vectors: MemoryVectors) -> None:
-    asks = [fact[3] for fact in _FACTS]
-    texts = [_memory(fact[1]) for fact in _FACTS]
-    found = {
-        model: [_found(_table(vectors, model, asks, texts), best) for best in (1, 3)]
-        for model in (BASE_MODEL, MANY_LANGUAGES_MODEL)
-    }
-    _report("Norwegian, right memory first and in the best 3 of 10", found)
-    assert found[MANY_LANGUAGES_MODEL][1] >= 8
-    assert found[MANY_LANGUAGES_MODEL][1] > found[BASE_MODEL][1]
+@pytest.mark.parametrize(
+    ("asked", "stored", "least"),
+    [("English", "English", 9), ("Norwegian", "Norwegian", 9), ("Norwegian", "English", 8)],
+)
+def test_a_question_finds_its_memory(
+    english: SentenceTransformerEmbedder,
+    wide: ManyLanguagesModel,
+    asked: str,
+    stored: str,
+    least: int,
+) -> None:
+    asks = [fact[2 if asked == "English" else 3] for fact in _FACTS]
+    texts = [_memory(fact[0 if stored == "English" else 1]) for fact in _FACTS]
+    before = _found(_table(english.encode(asks), english.encode(texts)), 3)
+    now = _found(_table(wide.questions(asks), wide.texts(texts)), 3)
+    _report(f"{asked} question, {stored} memory, best 3 of 10, before and now", (before, now))
+    assert now >= least
 
 
-def test_the_other_model_still_finds_english_memories(vectors: MemoryVectors) -> None:
-    asks = [fact[2] for fact in _FACTS]
-    for answer in (0, 12):
-        texts = [_memory(fact[0], answer=answer) for fact in _FACTS]
-        found = {
-            model: _found(_table(vectors, model, asks, texts), 3)
-            for model in (BASE_MODEL, MANY_LANGUAGES_MODEL)
+def _pieces(text: str, words: int) -> list[str]:
+    every = text.split()
+    return [" ".join(every[at : at + words]) for at in range(0, len(every), words)]
+
+
+def test_what_becomes_of_the_end_of_a_long_memory(wide: ManyLanguagesModel) -> None:
+    """A fact at the very end: inside what the model reads, and behind it."""
+    asks = wide.questions([fact[2] for fact in _FACTS])
+    found: dict[int, dict[str, int]] = {}
+    for sentences in (3, 12, 30):
+        texts = [f"USER: {_FILLER * sentences}{fact[0]}" for fact in _FACTS]
+        parts = [wide.texts(_pieces(text, 280)) for text in texts]
+        best = [[min(_distance(ask, p) for p in part) for part in parts] for ask in asks]
+        middle = [[statistics.mean(column) for column in zip(*part, strict=True)] for part in parts]
+        lengths = [sum(x * x for x in one) ** 0.5 for one in middle]
+        middle = [[x / n for x in one] for one, n in zip(middle, lengths, strict=True)]
+        words = len(texts[0].split())
+        found[words] = {
+            "whole": _found(_table(asks, wide.texts(texts)), 3),
+            "best piece": _found(best, 3),
+            "mean of the pieces": _found(_table(asks, middle), 3),
         }
-        _report(f"English, best 3 of 10, answer of {answer * 35} words", found)
-        assert found[MANY_LANGUAGES_MODEL] >= 8
+    _report("a fact at the end of so many words, best 3 of 10", found)
+    counts = list(found.values())
+    assert counts[0]["whole"] >= 8
+    assert counts[1]["whole"] >= 6
 
 
-def test_the_scale_gives_distances_the_meaning_they_had(vectors: MemoryVectors) -> None:
-    facts = [fact[0] for fact in _FACTS]
-    means: dict[str, list[float]] = {}
-    for model in (BASE_MODEL, MANY_LANGUAGES_MODEL):
-        again = _table(vectors, model, list(_AGAIN), facts)
-        same = [row[place] for place, row in enumerate(again)]
-        other = [v for place, row in enumerate(again) for i, v in enumerate(row) if i != place]
-        asked = _table(vectors, model, [fact[2] for fact in _FACTS], facts)
-        about = [row[place] for place, row in enumerate(asked)]
-        _report(
-            f"{model} scaled: the same again {min(same):.2f} to {max(same):.2f}, a question "
-            f"about it {min(about):.2f} to {max(about):.2f}, something else",
-            f"{min(other):.2f} to {max(other):.2f}",
-        )
-        means[model] = [statistics.mean(part) for part in (same, about, other)]
-        # What a forget may delete without asking starts at 0.80.
-        assert max(other) < 0.80
-    _report("means: the same again, a question, something else", means)
-    for base, scaled in zip(means[BASE_MODEL], means[MANY_LANGUAGES_MODEL], strict=True):
-        assert scaled == pytest.approx(base, abs=0.04)
+def test_recall_can_read_the_distances_as_it_reads_the_english_ones(
+    english: SentenceTransformerEmbedder, wide: ManyLanguagesModel
+) -> None:
+    means: dict[str, dict[str, list[float]]] = {}
+    lowest: dict[str, float] = {}
+    for language, place in (("English", 0), ("Norwegian", 1)):
+        facts = [_memory(fact[place]) for fact in _FACTS]
+        asks = [fact[2 + place] for fact in _FACTS]
+        read: dict[str, tuple[Table, Callable[[float], float]]] = {
+            "english": (_table(english.encode(asks), english.encode(facts)), lambda d: 1 - d),
+            "wide": (_table(wide.questions(asks), wide.texts(facts)), wide_relevance),
+        }
+        means[language] = {}
+        for model, (table, relevance) in read.items():
+            right = [relevance(row[at]) for at, row in enumerate(table)]
+            other = [
+                relevance(d) for at, row in enumerate(table) for i, d in enumerate(row) if i != at
+            ]
+            raw = [statistics.mean(row[at] for at, row in enumerate(table))]
+            raw.append(statistics.mean(d for r in table for d in r))
+            means[language][model] = [
+                round(x, 3) for x in (statistics.mean(right), statistics.mean(other), *raw)
+            ]
+            lowest[f"{language} {model}"] = round(min(right), 3)
+    _report("relevance of the right memory, of another; raw distances of both", means)
+    _report("lowest relevance of a right memory", lowest)
+    now = means["English"]
+    assert now["wide"][0] == pytest.approx(now["english"][0], abs=0.1)
+    assert now["wide"][1] == pytest.approx(now["english"][1], abs=0.1)
+    floor = RecallSettings().abstain_floor
+    assert lowest["English wide"] > floor
+    assert lowest["Norwegian wide"] > floor
+
+
+def test_the_floor_for_a_forget_would_not_fit_the_wide_distances(wide: ManyLanguagesModel) -> None:
+    """Why a forget keeps to the English vectors: 0.80 would match nearly everything."""
+    texts = [fact[0] for fact in _FACTS]
+    table = _table(wide.texts(list(_AGAIN)), wide.texts(texts))
+    other = [1 - d for at, row in enumerate(table) for i, d in enumerate(row) if i != at]
+    same = [1 - row[at] for at, row in enumerate(table)]
+    _report(
+        "raw similarity: the same again, something else",
+        f"{min(same):.2f} to {max(same):.2f}, {min(other):.2f} to {max(other):.2f}",
+    )
+    assert min(same) > max(other)

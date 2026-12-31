@@ -25,7 +25,6 @@ import pytest
 from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
-from persona.stores.memory_vectors import MemoryVectors
 from persona.stores.pyramid import EpisodicPyramid
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
@@ -87,9 +86,7 @@ def app_client(
         assert app.state.memory_backend is not None, "memory_backend must compose on Postgres"
         # A deterministic, fast embedder (mirrors test_forget_crosslayer.py's seam-swap):
         # the assertions hinge on exact-string self-similarity, not paraphrase quality.
-        app.state.memory_backend._vectors = MemoryVectors(  # noqa: SLF001 (test seam)
-            embedder
-        )
+        app.state.memory_backend._embedder = embedder  # noqa: SLF001 — test seam
         yield client
     with migrated_engine.begin() as conn:
         conn.execute(text("DELETE FROM users WHERE id IN (:a, :b)"), {"a": _OWNER, "b": _OWNER_B})

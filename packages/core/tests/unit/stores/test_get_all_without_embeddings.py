@@ -167,7 +167,8 @@ def test_the_default_still_selects_the_embedding() -> None:
     backend.get_all(persona_id=_PERSONA, store_kind=_KIND)
 
     (statement,) = engine.statements
-    assert _selected(statement) == _ALL_COLUMNS
+    # The wide vector is compared in the database and never read (R9-504).
+    assert _selected(statement) == _ALL_COLUMNS - {"embedding_wide"}
     assert "embedding" in _selected(statement)
 
 
@@ -177,7 +178,9 @@ def test_without_embeddings_postgres_selects_no_vector_column() -> None:
     backend.get_all(persona_id=_PERSONA, store_kind=_KIND, include_embeddings=False)
 
     (statement,) = engine.statements
-    assert {"embedding"} == _VECTOR_COLUMNS, "a new vector column must be left out here too"
+    assert {"embedding", "embedding_wide"} == _VECTOR_COLUMNS, (
+        "a new vector column must be left out here too"
+    )
     assert _selected(statement) == _ALL_COLUMNS - _VECTOR_COLUMNS
 
 

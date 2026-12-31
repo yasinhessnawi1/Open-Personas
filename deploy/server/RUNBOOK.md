@@ -1002,31 +1002,47 @@ lift it there.
 To turn it off, set it to false and restart. New background work runs again at once. Work that
 already waits keeps its time, which is within nine hours after that person's month turned.
 
-## The model that finds memories
+## Finding memories in many languages
 
-Memories are found by a small model that knows English. Another one knows about fifty languages.
-Switching costs nothing for each message, takes about 470 MB more memory in the api, and nobody
-has to wait: until all memories are computed again, a search finds both kinds.
+Memories are found by a small model that knows English. A second one knows many languages. It
+costs nothing for each message. Each memory gets a second vector beside the first, so nothing is
+replaced and nobody has to wait. The setting is `PERSONA_MEMORY_MANY_LANGUAGES` in `common.env`,
+which the api reads and with it the worker and the connectors, since they are one process. **Voice
+runs elsewhere and needs the same value and the same file on its own host.** It needs migration 083,
+which a deploy runs.
 
-1. Take a backup, and set `PERSONA_MEMORY_EMBEDDER_MODEL=paraphrase-multilingual-MiniLM-L12-v2` in
-   `common.env`. Voice needs the same value on its own host. Then restart:
-   `bin/compose.sh up -d --no-build --no-deps api`. New memories now use the new model.
-2. See how many are left, then compute them. This prints counts only:
+**What it takes:** 280 MB on disk and about 600 MB more memory in the api. On this server a
+question takes about 30 ms, and a long memory or a page of a document about 1 second when it is
+saved, in the background, on top of what it took before.
+
+1. Get the file. The app never downloads it, and says so in its log when it is missing:
 
    ```bash
    # on the host, as deploy
+   docker exec open-persona-api python -m persona.stores.many_languages
+   ```
+
+2. Set `PERSONA_MEMORY_MANY_LANGUAGES=write` and run `bin/compose.sh up -d --no-build --no-deps api`.
+   New memories now get both vectors. Searches are as before.
+3. See how many wait, then fill them in. This prints counts only:
+
+   ```bash
    docker exec open-persona-api python -m persona_api.db.memory_vectors
    docker exec open-persona-api python -m persona_api.db.memory_vectors --apply
    ```
 
-   It loads the model a second time while it runs, inside the memory limit of the api, so do it at
-   a quiet time. It may stop halfway: run it again, and it does what is left.
-3. Run it once more without `--apply`. "Every memory uses ..." and exit 0 mean it is done.
+   Up to 1 second for each memory, so 1,000 take up to 20 minutes. It loads the model a second time
+   while it runs, inside the memory limit of the api, so do it at a quiet time. It may be stopped
+   and run again, and does what is left. Go on when it says "0 wait" (exit 0).
+4. Set `search` and restart as in step 2. A persona with a memory that still waits is searched
+   as before until step 3 is done for it, and the log says "some memories have no many-language
+   vector yet". Then run step 3 again.
 
-**To go back:** set the value to `bge-small-en-v1.5`, restart, and run the same command with
-`--apply`. **Before a rollback to a version without this setting, go back first and wait for exit
-0:** the older version compares every row as if the English model had made it, and finds the wrong
-memories.
+**To go back:** set `off` and restart. The first vectors were kept all along. Memories saved while
+it is off have no second vector, so before going forward again start at step 2.
+
+**A rollback to an older version** needs nothing: it does not know the second vector, and the
+database can stay as it is.
 
 ## Withdrawals from a purchase
 

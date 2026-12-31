@@ -40,7 +40,6 @@ from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mi
 from persona.stores.engine import EpisodicConsolidationEngine
 from persona.stores.episodic import EpisodicStore
 from persona.stores.lifecycle import EpisodicSettings
-from persona.stores.memory_vectors import MemoryVectors
 from persona.stores.pyramid import EpisodicPyramid
 from persona.stores.summarizer import StubSummarizer
 from persona_api.app import create_app
@@ -124,9 +123,7 @@ def app_client(
         # seam-swap): the assertions below hinge on exact-string self-similarity, not
         # paraphrase quality, so real_embedder's slow model load buys nothing here.
         app.state.graph_store._embedder = embedder  # noqa: SLF001 — test seam
-        app.state.memory_backend._vectors = MemoryVectors(  # noqa: SLF001 (test seam)
-            embedder
-        )
+        app.state.memory_backend._embedder = embedder  # noqa: SLF001 — test seam
         yield client
     with migrated_engine.begin() as conn:
         conn.execute(text("DELETE FROM users WHERE id = :o"), {"o": _OWNER})

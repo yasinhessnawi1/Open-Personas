@@ -27,6 +27,7 @@ from persona.stores.connector_chunks import (
     recent_with_sources,
 )
 from persona.stores.episodic import EpisodicStore
+from persona.stores.postgres import PostgresBackend
 from pydantic import Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import or_, select
@@ -664,7 +665,7 @@ def forget_preview(
     # R9-287 round 2 LOW-1: the forget takes every node merged into this one, so their own
     # evidence is offered too.
     texts = [node.content, *_member_texts(rls_engine, owner_id, node_id)]
-    episodic = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
+    episodic = _store_for_forgetting(memory_backend, audit_logger)
     personas = _list_all_owner_personas(rls_engine)
     candidates: list[ForgetCandidate] = []
     for row in personas:
@@ -697,6 +698,18 @@ def _member_texts(rls_engine: Engine, owner_id: str, node_id: str) -> list[str]:
 
     with rls_engine.connect() as conn:
         return merged_member_texts(conn, owner_id, node_id)
+
+
+def _store_for_forgetting(backend: Backend, audit_logger: AuditLogger) -> EpisodicStore:
+    """The episodic store for a search that says what to delete.
+
+    ``similarity_floor`` was chosen for the distances of the English model. With the search in
+    many languages on, that floor would mean something else, and deleting a conversation
+    removes what it matches without asking. So these searches keep to the first model (R9-504).
+    """
+    if isinstance(backend, PostgresBackend):
+        backend = backend.with_english_search()
+    return EpisodicStore(backend=backend, audit_logger=audit_logger)
 
 
 def _match_episodic_chunks(
@@ -755,7 +768,7 @@ def match_episodic_by_text(
     Returns bare chunk ids (not full :class:`ForgetCandidate`\\ s): the caller only
     needs ids to feed ``episodic.remove_documents``.
     """
-    store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
+    store = _store_for_forgetting(memory_backend, audit_logger)
     return [
         chunk.id
         for chunk, _similarity in _match_episodic_chunks(
