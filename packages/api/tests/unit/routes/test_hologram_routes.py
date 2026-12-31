@@ -236,13 +236,10 @@ def test_a_worker_without_the_handler_never_gets_the_job(
     assert len(state.backend.owners) == 1
 
 
-def test_a_human_feminine_persona_gets_the_person_without_a_model(
-    client: TestClient, state: SimpleNamespace
-) -> None:
-    queue = _with_worker(client)
-    created = _create(client, presentation={"form": "human", "presents": "feminine"})
-    assert (created["hologram"], created["hologram_status"]) == ({"figure": "person"}, None)
-    assert (queue.enqueued, state.backend.owners) == ([], [])
+def test_a_persona_recorded_as_human_becomes_a_person(client: TestClient, engine: Engine) -> None:
+    # The model answers with a lighthouse, twice.
+    _create(client, presentation={"form": "human", "presents": "feminine"})
+    assert _hologram(engine)["figure"] == "human"
 
 
 def test_a_chosen_hologram_is_left_alone(client: TestClient, state: SimpleNamespace) -> None:
@@ -272,7 +269,6 @@ def test_a_persona_is_created_whatever_breaks(
     def _down(*_a: Any, **_k: Any) -> None:
         raise ConnectionError("down")
 
-    identity: dict[str, Any] = {}
     if where == "queue":
         _with_worker(client)
         monkeypatch.setattr(routes, "enqueue_hologram_create", _down)
@@ -280,13 +276,12 @@ def test_a_persona_is_created_whatever_breaks(
         state.backend.fails = True
     else:
         monkeypatch.setattr(routes.persona_service, "set_hologram", _down)
-        identity = {"presentation": {"form": "human", "presents": "feminine"}}
-    assert _create(client, **identity)["id"] == _PERSONA
+    assert _create(client)["id"] == _PERSONA
     read = client.get(f"/v1/personas/{_PERSONA}").json()
     # Only a design that was started can fail; the web then offers to try again.
     assert (read["hologram"], read["hologram_status"]) == (
         None,
-        "failed" if where == "model" else None,
+        None if where == "queue" else "failed",
     )
 
 
