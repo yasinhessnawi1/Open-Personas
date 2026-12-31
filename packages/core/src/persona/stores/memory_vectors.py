@@ -10,8 +10,9 @@ text that an older version of the app changed does not keep the vector of its ol
 - ``off``: the English model only.
 - ``write``: the api gives every memory its second vector, stored and new ones, in the background
   (:mod:`persona.stores.memory_vectors_fill`). Searches use the English one.
-- ``search``: searches use the wide vector. Where a persona still has a memory without one, the
-  search uses the English vectors instead, so no memory is ever left out.
+- ``search``: searches use the wide vector. Up to three memories of the last ten minutes may still
+  wait for theirs and come last. With more, or an older one, the search uses the English vectors
+  instead. How often that happens is in the log, once an hour.
 
 A save never computes the second vector: it stores a memory as it always did, and wakes the
 keeper. So no turn waits for the model, and nothing about saving, stopping or forgetting changes.
@@ -61,6 +62,9 @@ WIDE_DIM: Final = DIMENSION
 #: adds relevance to recency and importance, so the reading has to be spread as it was, or the
 #: newest memory would beat the right one. Held to real texts by ``test_memory_models_live``.
 RELEVANCE_PER_DISTANCE: Final = 2.3
+
+#: How often a process says how many searches were English ones.
+_REPORT_S: Final = 3600.0
 
 #: After the model could not be used, how long it is left alone.
 _TRY_AGAIN_S: Final = 300.0
@@ -114,6 +118,37 @@ def wide_relevance(distance: float) -> float:
 memory_was_saved: Final = threading.Event()
 
 
+class SearchCount:
+    """Says once an hour how many searches had to be English ones, when any had to be."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._began = clock()
+        self._all = self._english = 0
+
+    def add(self, *, in_english: bool) -> None:
+        with self._lock:
+            self._all += 1
+            self._english += in_english
+            if self._clock() - self._began < _REPORT_S:
+                return
+            every, english = self._all, self._english
+            self._all = self._english = 0
+            self._began = self._clock()
+        if english:
+            _log.warning(
+                "{n} of {all} memory searches in the last hour were English ones, because "
+                "memories waited for their many-language vector or the model was not there",
+                n=english,
+                all=every,
+            )
+
+
+#: The searches of this process.
+_searches: Final = SearchCount()
+
+
 def _on_an_event_loop() -> bool:
     try:
         asyncio.get_running_loop()
@@ -150,6 +185,11 @@ class WideVectors:
         """A memory was committed without its second vector."""
         if self.step is not ManyLanguages.OFF:
             memory_was_saved.set()
+
+    def searched(self, *, in_english: bool) -> None:
+        """Count a search that found something, in the last step."""
+        if self.step is ManyLanguages.SEARCH:
+            _searches.add(in_english=in_english)
 
     def for_question(self, text: str) -> list[float] | None:
         """The vector to search with, in the last step.

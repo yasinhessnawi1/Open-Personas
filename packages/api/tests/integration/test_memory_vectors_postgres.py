@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from persona.audit import MemoryAuditLogger
-from persona.schema.chunks import PersonaChunk
+from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
+from persona.stores import memory_vectors
 from persona.stores import postgres as postgres_module
 from persona.stores.episodic import EpisodicStore
 from persona.stores.many_languages import ModelNotReadyError
@@ -116,7 +117,7 @@ def _fill_all(engine: Engine, model: _Wide | None = None) -> _Wide:
     model = model or _Wide()
     fill = WideVectorFill(engine, model)
     for _ in range(20):
-        if fill.step(2) == 0:
+        if not fill.step():
             return model
     raise AssertionError("it never ends")
 
@@ -163,7 +164,7 @@ def test_the_steps_one_after_the_other_and_back(people: Engine) -> None:
     assert (back.id, back.distance, back.relevance) == ("p1-boat", 0.0, None)
 
 
-def test_while_one_memory_waits_none_is_left_out(people: Engine) -> None:
+def test_while_an_old_memory_waits_the_search_is_an_english_one(people: Engine) -> None:
     _save_and_fill(people, "dog", "boat")
     _save_and_fill(people, "choir", persona="p2")
     _save(_backend(people, _WRITE), "camera")
@@ -173,6 +174,90 @@ def test_while_one_memory_waits_none_is_left_out(people: Engine) -> None:
     assert found[0].id == "p1-camera"
     assert all(h.relevance is None for h in found), "one model for the whole answer"
     assert _hits(search, "choir", persona="p2")[0].relevance is not None, "p2 has all of them"
+
+
+def _save_now(engine: Engine, *words: str, edited: bool = False) -> None:
+    """Saved a moment ago. ``edited``: an old memory that somebody changed just now."""
+    now = datetime.now(UTC)
+    provenance = ChunkProvenance(
+        source=WriteSource.SYSTEM, logical_id="x", version=1, written_at=now, written_by="test"
+    )
+    chunks = [
+        PersonaChunk(
+            id=f"p1-{word}",
+            text=f"about the {word}",
+            created_at=_AT if edited else now,
+            provenance=provenance.model_copy(update={"logical_id": word}) if edited else None,
+        )
+        for word in words
+    ]
+    _backend(engine, _WRITE).upsert(persona_id="p1", store_kind="episodic", chunks=chunks)
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_up_to_three_fresh_memories_come_last_in_a_wide_search(
+    people: Engine, *, edited: bool
+) -> None:
+    _save_and_fill(people, "dog", "boat")
+    _save_now(people, "choir", "camera", "fence", edited=edited)
+    search = _backend(people, _SEARCH)
+    # Asked for one that waits: its English score would be the best of all, and is not used.
+    found = _hits(search, "camera")
+    assert {h.id for h in found[:2]} == {"p1-dog", "p1-boat"}
+    assert {h.id for h in found[2:]} == {"p1-choir", "p1-camera", "p1-fence"}
+    assert [(h.distance, h.relevance, h.similarity) for h in found[2:]] == [(None, 0.0, 0.0)] * 3
+    assert _hits(search, "boat", top_k=1)[0].id == "p1-boat", "never in the place of an answer"
+
+    _save_now(people, "bread", edited=edited)
+    found = _hits(search, "camera")
+    assert found[0].id == "p1-camera", "a fourth one: English again"
+    assert all(h.relevance is None for h in found)
+
+
+def test_fresh_memories_alone_are_searched_in_english(people: Engine) -> None:
+    """A new persona: without one vector there is no order among them."""
+    _save_now(people, "dog", "boat", "bread")
+    found = _hits(_backend(people, _SEARCH), "boat")
+    assert (found[0].id, found[0].relevance) == ("p1-boat", None)
+
+
+def test_one_old_memory_beside_a_fresh_one_makes_the_search_english(people: Engine) -> None:
+    _save_and_fill(people, "dog")
+    _save(_backend(people, _OFF), "boat")
+    _save_now(people, "bread")
+    assert all(h.relevance is None for h in _hits(_backend(people, _SEARCH), "dog"))
+
+
+def test_searches_are_counted_by_the_vectors_that_answered(
+    people: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted: list[bool] = []
+
+    class _Count:
+        def add(self, *, in_english: bool) -> None:
+            counted.append(in_english)
+
+    monkeypatch.setattr(memory_vectors, "_searches", _Count())
+    _save_and_fill(people, "dog")
+    search = _backend(people, _SEARCH)
+    _hits(search, "dog")
+    _hits(search, "dog", persona="p2")  # nothing there: nothing to count
+    _save(_backend(people, _OFF), "boat")
+    _hits(search, "dog")
+    _hits(_backend(people, _SEARCH, _Gone()), "dog")
+    _hits(search.with_english_search(), "dog")  # a forget: meant to be English
+    _hits(_backend(people, _WRITE), "dog")
+    assert counted == [False, True, True]
+
+
+def test_the_newest_memory_is_filled_first_also_when_it_is_an_edit(people: Engine) -> None:
+    _save(_backend(people, _OFF), "dog", "boat")
+    _save_now(people, "bread", edited=True)
+    model = _Wide()
+    fill = WideVectorFill(people, model)
+    while fill.step():
+        pass
+    assert model.seen == ["about the bread", "about the boat", "about the dog"]
 
 
 def test_a_memory_saved_in_the_middle_of_a_search_is_not_lost(
@@ -240,7 +325,7 @@ def test_a_memory_forgotten_while_the_model_runs_stays_forgotten(people: Engine)
             store.remove_documents("p1", ["p1-dog"])
             return super().texts(texts)
 
-    WideVectorFill(people, _Slow()).step()
+    _fill_all(people, _Slow())
     with people.connect() as conn:
         left = conn.execute(text("SELECT id, embedding_wide IS NULL FROM memory_chunks")).all()
     assert [tuple(row) for row in left] == [("p1-boat", False)]
@@ -258,13 +343,13 @@ def test_one_memory_that_always_fails_does_not_stop_the_others(people: Engine) -
     now = [0.0]
     model = _Chokes()
     fill = WideVectorFill(people, model, clock=lambda: now[0])
-    while fill.step(3):
+    while fill.step():
         pass
     assert _wide_rows(people) == 3
     assert _hits(_backend(people, _SEARCH), "bread")[0].id == "p1-bread", "still found, in English"
     now[0] = 3601.0
-    assert fill.step(3) == 1, "tried again after an hour"
-    assert fill.step(3) == 0
+    assert fill.step(), "tried again after an hour"
+    assert not fill.step()
 
 
 def test_filling_does_everybody_once_and_touches_nothing_else(people: Engine) -> None:
@@ -298,7 +383,7 @@ def test_a_memory_that_changed_while_it_was_filled_keeps_waiting(people: Engine)
             _backend(people, _OFF).upsert(persona_id="p1", store_kind="episodic", chunks=[changed])
             return super().texts(texts)
 
-    assert WideVectorFill(people, _Slow()).step() == 1
+    assert WideVectorFill(people, _Slow()).step()
     assert _wide_rows(people) == 0
     _fill_all(people)
     assert _hits(_backend(people, _SEARCH), "boat")[0].relevance == pytest.approx(1.0, abs=1e-5)

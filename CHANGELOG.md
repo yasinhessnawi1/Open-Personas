@@ -32,6 +32,8 @@ Per-spec entries are added by the close-out phase of each spec.
   instead of 97 in English, on the same machine and at no cost for each message.
   `PERSONA_MEMORY_MANY_LANGUAGES` goes from `off` to `write` (the API gives stored and new memories a
   second vector in the background, so no message waits for it) to `search`.
+  A memory of the last few minutes that still waits for its vector comes last in a search. The log
+  says once an hour how many searches had to use the English vectors.
   The English vectors stay, so `off` is the way back. Migration 083 adds two empty
   columns. Postgres only. The knowledge graph keeps the model it has, and so does the search that
   says what a forget deletes.
