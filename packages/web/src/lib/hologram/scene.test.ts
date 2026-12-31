@@ -163,7 +163,7 @@ it("draws skin, hair and clothes in lights of their own", async () => {
   );
 });
 
-it("turns a figure without a body also beside a chat, and shows it large", async () => {
+it("turns a figure without a body also beside a chat, all of it in view", async () => {
   const scene = createHologram(document.createElement("canvas"), {
     hologram: { figure: "robot" },
     colors: hologramColors("p"),
@@ -179,5 +179,8 @@ it("turns a figure without a body also beside a chat, and shows it large", async
   }
   expect(Math.max(...turns)).toBeGreaterThan(0.25);
   expect(Math.min(...turns)).toBeLessThan(-0.25);
-  expect(gl.camera?.position.z).toBeLessThan(7);
+  // The widest, a star, reaches 0.72 to each side: none of it may be cut off.
+  const { fov = 0, aspect = 0, position } = gl.camera ?? {};
+  const half = Math.tan((fov * Math.PI) / 360) * aspect * (position?.z ?? 0);
+  expect(half).toBeGreaterThan(0.72);
 });

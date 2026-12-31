@@ -176,9 +176,7 @@ export function createHologram(
       camera.aspect = width / height;
       // For a whole body the next frame moves the camera.
       if (!figure?.body) {
-        // Beside a chat the panel is tall and narrow, so it comes closer.
-        const wide = body === "chat" ? 2.5 : 3.1;
-        const distance = Math.max(3.55, wide / Math.min(1, camera.aspect));
+        const distance = Math.max(3.55, 3.1 / Math.min(1, camera.aspect));
         camera.position.set(0, 0.06, distance);
         camera.lookAt(0, -0.09, 0);
       }
