@@ -538,6 +538,8 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **In a long chat the message box and the persona stay in view.** On a wide screen the whole page
+  scrolled, with the box at the very end. Now only the messages scroll.
 - **A persona that can edit files now does so when you ask.** Its instructions named only the older
   ways to a file, so it changed a copy in the code sandbox, or gave up, and your file stayed as it
   was. It now reads the file and edits it in place, and says that a file is changed only once it is.
