@@ -27,7 +27,7 @@ from persona.imagegen import (
     wants_generated_portrait,
 )
 from persona.logging import get_logger
-from persona.schema.persona import PersonaHologram, PersonaPresentation
+from persona.schema.persona import PersonaPresentation
 from persona.tools.audit import JSONLToolAuditLogger, ToolAuditEvent
 from persona_runtime.routing import tier_for
 from pydantic import ValidationError
@@ -748,9 +748,8 @@ def _start_hologram_after_create(
 ) -> bool:
     """Give a new persona that names no hologram one; say whether one is being made.
 
-    A persona recorded as human and feminine gets the library's person at once, with no model
-    call. Any other gets a design, made in the background. Never raises: the persona exists by
-    now, and without a hologram it shows the web's default figure.
+    It is made in the background. Never raises: the persona exists by now, and without a
+    hologram it shows the web's default figure.
     """
     if not _hologram_generation_enabled(request):
         return False
@@ -760,15 +759,6 @@ def _start_hologram_after_create(
             yaml_str, persona_id=persona_id, owner_id=owner_id
         ).identity
         if identity.hologram is not None:
-            return False
-        if hologram_design_service.wants_person_figure(identity):
-            with state.rls_engine.begin() as conn:
-                persona_service.set_hologram(
-                    conn,
-                    persona_id=persona_id,
-                    hologram=PersonaHologram(figure="person"),
-                    replaces=persona_service.NO_HOLOGRAM,
-                )
             return False
         _require_hologram_model(request)
         _count_hologram(request, owner_id=owner_id)
