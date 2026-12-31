@@ -3,11 +3,16 @@
 What the other languages gain, what happens to the end of a long text, and whether recall can
 read the wide distances as it reads the English ones. The people and their memories are
 invented. The measured numbers are printed as warnings, so a run shows them without a failure.
+
+Only on arm64, as the server: another processor computes other numbers with this model, and the
+app does not use it there. The workflow ``search-model.yml`` runs this.
 """
 
 from __future__ import annotations
 
+import platform
 import statistics
+import sys
 import warnings
 from typing import TYPE_CHECKING
 
@@ -20,7 +25,14 @@ from persona.stores.memory_vectors import wide_relevance
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-pytestmark = [pytest.mark.integration, pytest.mark.timeout(900)]
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.timeout(1200),
+    pytest.mark.skipif(
+        platform.machine().lower() not in ("aarch64", "arm64") or sys.platform != "linux",
+        reason="the many-language model is used on arm64 Linux only",
+    ),
+]
 
 #: A memory in English and Norwegian, and a question about it in other words.
 _FACTS = (

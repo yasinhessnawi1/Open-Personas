@@ -1017,7 +1017,7 @@ priority that rests as long as it works: long memories, everything from before t
 whatever was saved while the model was missing. There is nothing to start by hand.
 
 1. Look at the memory of the machine: `free -m` should show 1,500 or more under `available`.
-   Then get the file, and see that this processor gives the numbers we kept. The app never
+   Then get the file, and see that it says "can use it". The app never
    downloads it, and says so in its log when it is missing.
 
    ```bash
@@ -1055,10 +1055,12 @@ docker exec <the voice container> python -m persona.stores.many_languages
 docker exec <the voice container> python -m persona.stores.many_languages --check
 ```
 
-Its processor (x86) is of another kind than the api's (arm64), and int8 numbers can differ a little.
-So voice only searches with the second vector and never stores one; the api fills in what a call
-said. `--check` says whether its questions fit the stored memories: do not set `search` there when
-it says "NOT the same".
+**Today this does nothing for voice, because its host is amd64.** The numbers of this model depend on
+the processor: on amd64 the same sentence came out as far from arm64 as two different sentences.
+So the app compares three kept sentences each time it loads the model, and on a machine that
+computes something else it does not use it: `--check` says "can NOT use it", the log says why, and
+calls go on finding memories in English, as before. Voice also never stores such a vector; the
+api fills in what a call said. For calls in other languages voice needs an arm64 host.
 
 **To go back:** set `off` and restart. The first vectors were kept all along. Memories saved while
 it is off have no second vector, so before going forward again start at step 2.

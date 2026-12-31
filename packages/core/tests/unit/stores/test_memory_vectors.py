@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 from persona.audit import MemoryAuditLogger
 from persona.recall.config import RecallSettings
@@ -148,6 +151,19 @@ def test_a_long_text_is_read_to_its_end_in_pieces_that_fit(words: int) -> None:
     assert all((piece[0], piece[1], piece[-1]) == (0, 7, 2) for piece in pieces)
     read = [token - 100 for piece in pieces for token in piece[2:-1]]
     assert read == list(range(words)), "nothing lost, nothing twice"
+
+
+def test_a_processor_that_computes_other_numbers_is_refused() -> None:
+    kept = json.loads(many_languages._CHECK_FILE.read_text(encoding="utf-8"))  # noqa: SLF001
+    assert kept["key"] == many_languages.MODEL_KEY
+    right = [
+        list(np.frombuffer(base64.b64decode(one), dtype="<f2").astype(float))
+        for one in kept["vectors"]
+    ]
+    assert len(right[0]) == WIDE_DIM
+    assert many_languages._apart(right) < 1e-6  # noqa: SLF001
+    other = [[x + 0.02 * (-1) ** n for n, x in enumerate(one)] for one in right]
+    assert many_languages._apart(other) > many_languages.SAME_WITHIN  # noqa: SLF001
 
 
 def _chunk(distance: float, relevance: float | None = None) -> PersonaChunk:

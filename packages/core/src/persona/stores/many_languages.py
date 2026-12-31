@@ -4,9 +4,13 @@ An int8 ONNX file, run by onnxruntime: no pickle and no code from the model's pa
 and both files are fixed by hash and checked before the first use. The app never downloads:
 ``python -m persona.stores.many_languages`` does, once for each machine, into the same cache as
 the other models. Without the file :class:`ModelNotReadyError` says so, and the caller goes on
-with the English model. With ``--check`` that command also compares this machine's numbers with
-the ones in ``many_languages_check.json``: a processor of another kind computes int8 a little
-differently, and a question made on one is compared with memories made on another.
+with the English model.
+
+The numbers of an int8 model depend on the processor: on an arm64 and an amd64 machine the same
+sentence came out as far apart as two different sentences (0.08, measured 2026-12-31). So the
+model encodes three kept sentences when it loads and compares them with
+``many_languages_check.json``, made on arm64 as the server is. A machine that computes something
+else does not get to use the model, since its questions would not fit the stored memories.
 
 The model was trained with a word in front of each text, so a question and a stored text are
 encoded in two ways. It reads 512 tokens at a time: the vector of a longer stored text is the
@@ -47,6 +51,15 @@ _SHA256: Final = {
 }
 _LONGEST: Final = 512
 _MOST_PIECES: Final = 8
+_CHECK_TEXTS: Final = (
+    "USER: Min søster Tuva har begynt å bake surdeigsbrød.\nASSISTANT: Så fint.",
+    "USER: The garage in Moss fixes the rear brakes for 4,200 kroner.\nASSISTANT: A fair price.",
+    "USER: Mein Hund Balder hat Angst vor Feuerwerk.\nASSISTANT: Ein ruhiges Zimmer hilft.",
+)
+_CHECK_FILE: Final = Path(__file__).with_name("many_languages_check.json")
+#: The largest cosine distance between two machines that cannot matter: the nearest right and
+#: wrong memories lie about 0.06 apart.
+SAME_WITHIN: Final = 0.003
 _FETCH: Final = "python -m persona.stores.many_languages"
 
 
@@ -84,7 +97,8 @@ class ManyLanguagesModel:
     key = MODEL_KEY
     dimension = DIMENSION
 
-    def __init__(self) -> None:
+    def __init__(self, *, checked: bool = True) -> None:
+        self._checked = checked
         self._lock = threading.Lock()
         self._loaded: tuple[Any, Any] | None = None
 
@@ -113,33 +127,46 @@ class ManyLanguagesModel:
                     options,
                     providers=["CPUExecutionProvider"],
                 )
-                self._loaded = (tokenizer, session)
+                loaded = (tokenizer, session)
+                if self._checked:
+                    apart = _apart(_run(loaded, "passage: ", _CHECK_TEXTS, pieces=1))
+                    if apart > SAME_WITHIN:
+                        msg = (
+                            "this processor computes other numbers with the many-language search "
+                            f"model than the ones stored ({apart:.3f} apart)"
+                        )
+                        raise ModelNotReadyError(msg)
+                self._loaded = loaded
                 _log.info("many-language search model loaded key={key}", key=self.key)
             return self._loaded
 
     def _encode(self, prefix: str, texts: Sequence[str], *, pieces: int) -> list[list[float]]:
-        if not texts:
-            return []
-        import numpy as np
+        return _run(self._load(), prefix, texts, pieces=pieces) if texts else []
 
-        tokenizer, session = self._load()
-        wanted = [one.name for one in session.get_inputs()]
-        vectors: list[list[float]] = []
-        # One at a time: nothing is padded, so a text has the same vector in any company.
-        for text in texts:
-            total = np.zeros(self.dimension)
-            for piece in _pieces(tokenizer, prefix, text)[:pieces]:
-                ids = np.array([piece], dtype=np.int64)
-                inputs = {
-                    "input_ids": ids,
-                    "attention_mask": np.ones_like(ids),
-                    "token_type_ids": np.zeros_like(ids),
-                }
-                hidden = session.run(None, {name: inputs[name] for name in wanted})[0][0]
-                mean = hidden.mean(axis=0)
-                total += mean / np.linalg.norm(mean)
-            vectors.append([float(x) for x in total / np.linalg.norm(total)])
-        return vectors
+
+def _run(
+    loaded: tuple[Any, Any], prefix: str, texts: Sequence[str], *, pieces: int
+) -> list[list[float]]:
+    import numpy as np
+
+    tokenizer, session = loaded
+    wanted = [one.name for one in session.get_inputs()]
+    vectors: list[list[float]] = []
+    # One at a time: nothing is padded, so a text has the same vector in any company.
+    for text in texts:
+        total = np.zeros(DIMENSION)
+        for piece in _pieces(tokenizer, prefix, text)[:pieces]:
+            ids = np.array([piece], dtype=np.int64)
+            inputs = {
+                "input_ids": ids,
+                "attention_mask": np.ones_like(ids),
+                "token_type_ids": np.zeros_like(ids),
+            }
+            hidden = session.run(None, {name: inputs[name] for name in wanted})[0][0]
+            mean = hidden.mean(axis=0)
+            total += mean / np.linalg.norm(mean)
+        vectors.append([float(x) for x in total / np.linalg.norm(total)])
+    return vectors
 
 
 def _pieces(tokenizer: Any, prefix: str, text: str) -> list[list[int]]:  # noqa: ANN401 - no stubs
@@ -160,56 +187,38 @@ def shared_model() -> ManyLanguagesModel:
     return ManyLanguagesModel()
 
 
-_CHECK_TEXTS: Final = (
-    "USER: Min søster Tuva har begynt å bake surdeigsbrød.\nASSISTANT: Så fint.",
-    "USER: The garage in Moss fixes the rear brakes for 4,200 kroner.\nASSISTANT: A fair price.",
-    "USER: Mein Hund Balder hat Angst vor Feuerwerk.\nASSISTANT: Ein ruhiges Zimmer hilft.",
-)
-_CHECK_FILE: Final = Path(__file__).with_name("many_languages_check.json")
-#: The largest cosine distance between two machines that cannot matter: the nearest right and
-#: wrong memories lie about 0.06 apart.
-SAME_WITHIN: Final = 0.003
-
-
-def check_numbers() -> float:
-    """The largest cosine distance between this machine's vectors and the kept ones."""
+def _apart(vectors: Sequence[Sequence[float]]) -> float:
+    """The largest cosine distance between these vectors and the kept ones."""
     import numpy as np
 
     kept = [
         np.frombuffer(base64.b64decode(one), dtype="<f2").astype(np.float64)
         for one in json.loads(_CHECK_FILE.read_text(encoding="utf-8"))["vectors"]
     ]
-    now = np.array(shared_model().texts(_CHECK_TEXTS))
     return max(
-        1.0 - float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
-        for a, b in zip(now, kept, strict=True)
-    )
-
-
-def _packed() -> str:
-    """This machine's vectors, as the check file holds them."""
-    import numpy as np
-
-    vectors = np.array(shared_model().texts(_CHECK_TEXTS), dtype="<f2")
-    return json.dumps(
-        {"key": MODEL_KEY, "vectors": [base64.b64encode(v.tobytes()).decode() for v in vectors]}
+        1.0 - float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+        for a, b in zip(vectors, kept, strict=True)
     )
 
 
 def _main(arguments: Sequence[str]) -> int:
+    import numpy as np
+
     fetch()
     sys.stdout.write(f"{_REPO} is here and is the right file.\n")
-    if "--print" in arguments:
-        sys.stdout.write(f"CHECKFILE {_packed()}\n")
     if "--check" not in arguments:
         return 0
-    apart = check_numbers()
-    same = apart <= SAME_WITHIN
+    vectors = ManyLanguagesModel(checked=False).texts(_CHECK_TEXTS)
+    if "--print" in arguments:
+        packed = [base64.b64encode(np.array(v, dtype="<f2").tobytes()).decode() for v in vectors]
+        sys.stdout.write(f"CHECKFILE {json.dumps({'key': MODEL_KEY, 'vectors': packed})}\n")
+    apart = _apart(vectors)
+    fits = apart <= SAME_WITHIN
     sys.stdout.write(
-        f"This machine's numbers are {'the same' if same else 'NOT the same'} as the kept ones: "
-        f"at most {apart:.5f} apart, {SAME_WITHIN} allowed.\n"
+        f"This machine {'can' if fits else 'can NOT'} use it: its numbers are at most {apart:.5f} "
+        f"from the kept ones, and {SAME_WITHIN} is allowed.\n"
     )
-    return 0 if same else 1
+    return 0 if fits else 1
 
 
 if __name__ == "__main__":  # pragma: no cover - run by an operator and by CI
