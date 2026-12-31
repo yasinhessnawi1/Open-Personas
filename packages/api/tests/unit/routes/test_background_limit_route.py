@@ -24,7 +24,12 @@ from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import subscription as subscription_t
 from persona_api.jobs.queue import HELD_PRIORITY, JobQueue
 from persona_api.services import background_limit
-from persona_api.services.background_limit import BackgroundGate, month_usage, month_window
+from persona_api.services.background_limit import (
+    CATCH_UP_WITHIN,
+    BackgroundGate,
+    month_usage,
+    month_window,
+)
 from sqlalchemy import insert, select, update
 
 if TYPE_CHECKING:
@@ -83,8 +88,13 @@ class _Person:
             )
 
     def hold(self, *keys: str) -> None:
-        """Memory that waits for the next month, as the worker leaves it."""
-        until = month_window(None, now=datetime.now(UTC)).end + timedelta(hours=3)
+        """Memory that waits for the next month, as the worker leaves it.
+
+        Later than what counts as due soon, which keeps its time when the limit is lifted. Three
+        hours into the month was within that from 18:00 UTC on the last day of a month.
+        """
+        month_end = month_window(None, now=datetime.now(UTC)).end
+        until = month_end + CATCH_UP_WITHIN + timedelta(hours=1)
         for key in keys:
             JobQueue(self.engine).enqueue(
                 type="synthesis",
