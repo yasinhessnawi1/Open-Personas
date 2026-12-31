@@ -538,13 +538,8 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
-- **A made hologram shows who the persona is, not a tool of its job.** The model was told to pick a tool
-  or a place and never a person, so a cooking mentor became a knife. It now first decides what the persona
-  is. A person becomes a person: the model picks clothes that suit the work; the face and the hair are
-  chance, so nothing is guessed from a name, a gender or an origin. A persona that says it is an animal,
-  a robot or a thing becomes that, with a front that looks at you. A new persona recorded as a woman no
-  longer always gets the same figure. Stored holograms stay; "Make another" on the persona's page makes
-  a new one.
+- **In a long chat the message box and the persona stay in view.** On a wide screen the whole page
+  scrolled, with the box at the very end. Now only the messages scroll.
 - **A persona that can edit files now does so when you ask.** Its instructions named only the older
   ways to a file, so it changed a copy in the code sandbox, or gave up, and your file stayed as it
   was. It now reads the file and edits it in place, and says that a file is changed only once it is.
@@ -1466,6 +1461,13 @@ Per-spec entries are added by the close-out phase of each spec.
   is nothing to migrate and nothing to redo, and the system does not guess on
   your behalf: if a persona never said, it still does not say, and nothing
   changes for it.
+- **A made hologram shows who the persona is, not a tool of its job.** The model was told to pick a tool
+  or a place and never a person, so a cooking mentor became a knife. It now first decides what the persona
+  is. A person becomes a person: the model picks clothes that suit the work; the face and the hair are
+  chance, so nothing is guessed from a name, a gender or an origin. A persona that says it is an animal,
+  a robot or a thing becomes that, with a front that looks at you. A new persona recorded as a woman no
+  longer always gets the same figure. Stored holograms stay; "Make another" on the persona's page makes
+  a new one.
 
 ## [1.2.1] - 2026-09-20
 
