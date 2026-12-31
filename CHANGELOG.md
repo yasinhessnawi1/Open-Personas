@@ -546,6 +546,8 @@ Per-spec entries are added by the close-out phase of each spec.
 - **Beside a chat the persona talks at the pace of a voice.** It moved for the second or two in which
   the text arrived. It now says the reply in its own time, up to about 14 seconds after a long one,
   and shows a feeling with the sentence it belongs to. A new message stops the old answer.
+- **In a long chat the message box and the persona stay in view.** On a wide screen the whole page
+  scrolled, with the box at the very end. Now only the messages scroll.
 - **A persona that can edit files now does so when you ask.** Its instructions named only the older
   ways to a file, so it changed a copy in the code sandbox, or gave up, and your file stayed as it
   was. It now reads the file and edits it in place, and says that a file is changed only once it is.
