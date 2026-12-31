@@ -539,9 +539,9 @@ Per-spec entries are added by the close-out phase of each spec.
 
 ### Fixed
 - **Holograms are easy to see and to tell apart.** Violet and blue figures were drawn much darker than
-  green ones, and skin, hair and clothes had one colour. Now all are about as bright, a face stands out
-  from the hair and the clothes, and the hair has a second colour, so two personas with the same
-  colour still differ. The small round pictures come closer to the face. Beside a chat a person fills
+  green ones, and skin, hair and clothes had one colour. Now all are about as bright. In the people you
+  can pick or have made, the face stands out from the hair and the clothes, and the hair has a second
+  colour, so two personas with the same colour still differ. The small round pictures come closer to the face. Beside a chat a person fills
   the tall panel instead of standing small in the middle.
 - **Beside a chat the persona talks at the pace of a voice.** It moved for the second or two in which
   the text arrived. It now says the reply in its own time, up to about 14 seconds after a long one,

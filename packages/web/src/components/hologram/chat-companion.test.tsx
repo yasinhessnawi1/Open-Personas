@@ -7,15 +7,18 @@ import { ChatCompanionPanel } from "./chat-companion-panel";
 
 let getLevel: () => number = () => 0;
 let felt: unknown;
+let body: unknown;
 vi.mock("./persona-hologram", () => ({
   PersonaHologram: (props: {
     label: string;
     state: string;
     getLevel: () => number;
     felt: unknown;
+    body: unknown;
   }) => {
     getLevel = props.getLevel;
     felt = props.felt;
+    body = props.body;
     return <p>{`${props.label} ${props.state}`}</p>;
   },
 }));
@@ -39,6 +42,7 @@ const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
 it("listens, thinks until the first words, then says them", () => {
   const { rerender } = render(<ChatCompanion {...props} streaming={false} />);
   expect(screen.getByText("Old Oak listening")).toBeInTheDocument();
+  expect(body).toBe("chat");
   rerender(<ChatCompanion {...props} />);
   expect(screen.getByText("Old Oak thinking")).toBeInTheDocument();
   rerender(<ChatCompanion {...props} reply="Good morning to you" />);
@@ -85,4 +89,15 @@ it("feels what the reply says, each time as something new", () => {
   wait(3000);
   expect(felt).toEqual({ feeling: "surprise" });
   expect(felt).not.toBe(first);
+});
+
+it("still shows the last feeling when it has said the last word", () => {
+  const { rerender } = render(<ChatCompanion {...props} />);
+  const reply = "Oh no. 😟 But wow. 😲";
+  rerender(<ChatCompanion {...props} reply={reply} streaming={false} />);
+  wait(1000);
+  expect(felt).toEqual({ feeling: "worry" });
+  wait(5000);
+  expect(felt).toEqual({ feeling: "surprise" });
+  expect(vi.getTimerCount()).toBe(0);
 });

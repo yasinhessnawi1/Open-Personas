@@ -74,7 +74,7 @@ export function createHologram(
   let time = 0;
   let last = 0;
   let level = 0;
-  let shot: Shot = body === "chat" ? "beside" : "whole";
+  let shot: Shot = "whole";
   const mood = new Mood();
   const direct = body && createDirector(body);
   /** What the camera looks at now. */
@@ -139,6 +139,7 @@ export function createHologram(
     figure = next;
     root.add(next.object);
     if (next.body) {
+      if (body === "chat") shot = "beside";
       stage.stretch();
       film(next.body, shot, 1);
     }
@@ -175,7 +176,9 @@ export function createHologram(
       camera.aspect = width / height;
       // For a whole body the next frame moves the camera.
       if (!figure?.body) {
-        const distance = Math.max(3.55, 3.1 / Math.min(1, camera.aspect));
+        // Beside a chat the panel is tall and narrow, so it comes closer.
+        const wide = body === "chat" ? 2.5 : 3.1;
+        const distance = Math.max(3.55, wide / Math.min(1, camera.aspect));
         camera.position.set(0, 0.06, distance);
         camera.lookAt(0, -0.09, 0);
       }

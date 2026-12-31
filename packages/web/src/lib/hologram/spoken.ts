@@ -30,6 +30,8 @@ export interface Said {
   level: number;
   /** A feeling that comes now. */
   feeling: Feeling | null;
+  /** Nothing more comes until something new is written. */
+  isDone: boolean;
 }
 
 /** Where the sentence around `at` begins. */
@@ -116,8 +118,9 @@ export function createSpoken() {
       }
 
       let feeling: Feeling | null = null;
+      const all = feelingsIn(text);
       if (now - feltAt >= BETWEEN_S) {
-        const due = feelingsIn(text).slice(felt);
+        const due = all.slice(felt);
         for (const next of due) {
           if (place < sentenceOf(text, next.at)) break;
           feeling = next.feeling;
@@ -133,6 +136,7 @@ export function createSpoken() {
         state: speaks ? "speaking" : streaming ? "thinking" : "listening",
         level: isOpen ? (VOWEL.test(sign) ? 0.75 : 0.3) : 0,
         feeling,
+        isDone: !speaks && !streaming && felt >= all.length,
       };
     },
   };

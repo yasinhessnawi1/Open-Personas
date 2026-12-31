@@ -31,7 +31,7 @@ function useSpoken(streaming: boolean, reply: string) {
     };
     step();
     const timer = setInterval(() => {
-      if (step().state === "listening") clearInterval(timer);
+      if (step().isDone) clearInterval(timer);
     }, STEP_MS);
     return () => clearInterval(timer);
   }, [spoken, streaming, reply]);
