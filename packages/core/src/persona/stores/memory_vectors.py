@@ -58,7 +58,7 @@ class _Extra:
 
 
 _EXTRAS: Mapping[str, _Extra] = {
-    MANY_LANGUAGES_MODEL: _Extra(f"sentence-transformers/{MANY_LANGUAGES_MODEL}", 0.55),
+    MANY_LANGUAGES_MODEL: _Extra(f"sentence-transformers/{MANY_LANGUAGES_MODEL}", 0.65),
 }
 
 

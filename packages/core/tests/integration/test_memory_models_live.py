@@ -178,4 +178,4 @@ def test_the_scale_gives_distances_the_meaning_they_had(vectors: MemoryVectors) 
         assert max(other) < 0.80
     _report("means: the same again, a question, something else", means)
     for base, scaled in zip(means[BASE_MODEL], means[MANY_LANGUAGES_MODEL], strict=True):
-        assert scaled == pytest.approx(base, abs=0.08)
+        assert scaled == pytest.approx(base, abs=0.04)
