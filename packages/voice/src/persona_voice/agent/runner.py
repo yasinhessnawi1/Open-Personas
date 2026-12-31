@@ -53,6 +53,7 @@ from persona.stores import (
     SelfFactsStore,
     WorldviewStore,
 )
+from persona.stores.memory_vectors import WideVectors
 from persona.stores.postgres import PostgresBackend
 from persona.timezone import resolve_timezone
 from persona.tools import build_default_toolbox
@@ -411,7 +412,10 @@ def _build_stores(
     (R9-188): the sink is chosen once from configuration at the composition root,
     and every consumer shares that one instance.
     """
-    backend = PostgresBackend(engine=engine, embedder=embedder)
+    # A call searches with the wide vectors and never stores one: a save here runs on the event
+    # loop, and whether this machine's numbers equal the api's is for a check to say. The api
+    # fills them in (R9-504).
+    backend = PostgresBackend(engine=engine, embedder=embedder, wide=WideVectors(stores=False))
     audit = audit_logger
     return {
         "identity": IdentityStore(backend=backend, audit_logger=audit),

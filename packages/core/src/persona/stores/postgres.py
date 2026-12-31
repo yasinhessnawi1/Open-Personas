@@ -283,7 +283,7 @@ class PostgresBackend:
         for chunk in chunks:
             verify_content_hash(chunk)
         embeddings = self._embedder.encode([c.text for c in chunks]) if chunks else []
-        wide = self._wide.for_texts([c.text for c in chunks]) if chunks else None
+        wide = self._wide.for_texts([c.text for c in chunks])
         rows: list[dict[str, Any]] = []
         for chunk, embedding in zip(chunks, embeddings, strict=True):
             if len(embedding) != EMBEDDING_DIM:
@@ -296,8 +296,8 @@ class PostgresBackend:
         # Named in every row, empty too: saving over a row must also drop its old wide vector.
         for place, row in enumerate(rows):
             made = made_from(self._wide.model_key, row["content_hash"])
-            row["embedding_wide"] = wide[place] if wide is not None else None
-            row["embedding_wide_of"] = made if wide is not None else None
+            row["embedding_wide"] = wide[place]
+            row["embedding_wide_of"] = made if wide[place] is not None else None
         return rows
 
     def reinforce(
@@ -758,7 +758,7 @@ class PostgresBackend:
             self._told_about_missing = True
             _log.warning(
                 "some memories have no many-language vector yet, so their personas are searched "
-                "in English; run python -m persona_api.db.memory_vectors --apply"
+                "in English until the api has filled it in"
             )
         return found
 

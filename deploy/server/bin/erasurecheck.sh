@@ -9,6 +9,10 @@
 # And it counts the withdrawals from a purchase that wait for their refund at Stripe (R9-456):
 # a new one within the hour, and every open one again once a day, at 07:00 UTC.
 #
+# With PERSONA_MEMORY_MANY_LANGUAGES=search it counts the memories that have waited an hour for
+# their second vector (R9-504): the api fills them in within minutes, and until then their
+# personas are searched in English, so one still there means the api cannot (its log says why).
+#
 # Each count is its own psql call, so one that fails never hides the other (R9-293 round 3).
 # Before migration 069 has added personas.create_complete (a deploy between its build and its
 # migrate), the abandoned-create count is skipped with a notice, not failed; the withdrawals
@@ -36,6 +40,10 @@ WITHDRAWALS_TABLE_SQL="SELECT count(*) FROM information_schema.tables WHERE tabl
 # 65 minutes, not 60: the timer may start a moment late, and telling twice is better than never.
 DUE="> now() - interval '65 minutes' OR extract(hour FROM now() AT TIME ZONE 'UTC') = 7"
 WITHDRAWALS_SQL="SELECT (SELECT count(*) FROM purchase_withdrawals WHERE refunded_at IS NULL AND (requested_at ${DUE})) + (SELECT count(*) FROM retained_billing_records WHERE reason = 'withdrawal_open' AND (occurred_at ${DUE}))"
+
+# The end of embedding_wide_of is the hash of the text that vector was made from.
+VECTORS_SQL="SELECT count(*) FROM memory_chunks WHERE superseded_by IS NULL AND created_at < now() - interval '60 minutes' AND (embedding_wide IS NULL OR embedding_wide_of IS NULL OR right(embedding_wide_of, length(content_hash)) <> content_hash)"
+COMMON_ENV="${OP_ENV_DIR:-/opt/open-persona/env}/common.env"
 
 # One count, as a whole number on stdout; any failure or other answer returns non-zero.
 count() {
@@ -77,6 +85,18 @@ if column="$(count "${COLUMN_SQL}")"; then
 else
   check_failed "erasurecheck: could not count abandoned persona creates"
   status=1
+fi
+
+if grep -qE "^PERSONA_MEMORY_MANY_LANGUAGES=[\"']?search[\"']?[[:space:]]*\$" "${COMMON_ENV}" 2> /dev/null; then
+  if vectors="$(count "${VECTORS_SQL}")"; then
+    if [ "${vectors}" != "0" ]; then
+      check_failed "erasurecheck: ${vectors} memories wait for their many-language vector; see RUNBOOK.md, Finding memories in many languages"
+      status=1
+    fi
+  else
+    check_failed "erasurecheck: could not count memories without a many-language vector"
+    status=1
+  fi
 fi
 
 if table="$(count "${WITHDRAWALS_TABLE_SQL}")"; then

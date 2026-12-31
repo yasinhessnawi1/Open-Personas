@@ -39,6 +39,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, TypeVar, cast
 
 from persona.audit import AuditAction
@@ -160,6 +161,7 @@ from persona_runtime.task_origination.reschedule_flow import (
     assemble_reschedule_echo,
     change_has_passed,
 )
+from persona_runtime.threads import finish_in_thread
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -1078,8 +1080,14 @@ class ConversationLoop:
             # R9-316: the completion was shown, so the turn is served (charged the flat
             # floor, as always) even if this write is refused for a forgotten conversation.
             self._last_turn_served = True
-            self._write_episodic(
-                persona_id, user_message, completion_text, conversation.conversation_id
+            await finish_in_thread(
+                partial(
+                    self._write_episodic,
+                    persona_id,
+                    user_message,
+                    completion_text,
+                    conversation.conversation_id,
+                )
             )
             yield _final_chunk(None)
             return
@@ -2310,7 +2318,16 @@ class ConversationLoop:
         # Before the memory is written, so the memory of a turn is not older than its messages
         # (:class:`~persona_runtime.retrieval.OwnChat` relies on it).
         now = datetime.now(UTC)
-        self._write_episodic(persona_id, user_message, assistant_text, conversation.conversation_id)
+        # In a thread: an embedding model runs in it, for a second or more on a long answer.
+        await finish_in_thread(
+            partial(
+                self._write_episodic,
+                persona_id,
+                user_message,
+                assistant_text,
+                conversation.conversation_id,
+            )
+        )
         self._turn_log_writer.write(turn_log)
         # Persist the multimodal content when the turn carried images (so the
         # stored turn matches what the model saw); the API persistence boundary

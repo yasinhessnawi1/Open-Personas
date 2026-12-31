@@ -30,9 +30,9 @@ Per-spec entries are added by the close-out phase of each spec.
   memories knew English only: with invented memories it found the right one for 20 to 23 of 100
   questions that were Norwegian or crossed the two languages. `multilingual-e5-base` finds 87 to 93, and 93
   instead of 97 in English, on the same machine and at no cost for each message.
-  `PERSONA_MEMORY_MANY_LANGUAGES` goes from `off` to `write` (new memories get a second vector) to
-  `search`; `python -m persona_api.db.memory_vectors --apply` fills in the stored ones beside the
-  running app. The English vectors stay, so `off` is the way back. Migration 083 adds two empty
+  `PERSONA_MEMORY_MANY_LANGUAGES` goes from `off` to `write` (memories get a second vector, and the
+  API fills in the stored ones by itself in the background) to `search`.
+  The English vectors stay, so `off` is the way back. Migration 083 adds two empty
   columns. Postgres only. The knowledge graph keeps the model it has, and so does the search that
   says what a forget deletes.
 - **People as holograms show what they feel, and look at you.** While a persona writes in a chat, its

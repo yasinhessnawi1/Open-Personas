@@ -8,8 +8,8 @@ text that an older version of the app changed does not keep the vector of its ol
 ``PERSONA_MEMORY_MANY_LANGUAGES`` goes in three steps:
 
 - ``off``: the English model only.
-- ``write``: new memories get both vectors, searches use the English one. Now the stored ones
-  can be filled in (:mod:`persona.stores.memory_vectors_fill`).
+- ``write``: new memories get both vectors, searches use the English one. The stored ones are
+  filled in by the app itself (:mod:`persona.stores.memory_vectors_fill`).
 - ``search``: searches use the wide vector. Where a persona still has a memory without one, the
   search uses the English vectors instead, so no memory is ever left out.
 
@@ -18,6 +18,7 @@ Every memory keeps its English vector, so ``off`` is the whole way back.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
@@ -51,6 +52,10 @@ WIDE_DIM: Final = DIMENSION
 #: adds relevance to recency and importance, so the reading has to be spread as it was, or the
 #: newest memory would beat the right one. Held to real texts by ``test_memory_models_live``.
 RELEVANCE_PER_DISTANCE: Final = 2.3
+
+#: How many characters one save computes itself, about two pieces of the model and two seconds.
+#: The keeper does the rest a moment later.
+_AT_ONCE: Final = 4000
 
 #: After the model could not be used, how long it is left alone.
 _TRY_AGAIN_S: Final = 300.0
@@ -95,12 +100,22 @@ def wide_relevance(distance: float) -> float:
     return min(1.0, max(0.0, 1.0 - RELEVANCE_PER_DISTANCE * distance))
 
 
+def _on_an_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 class WideVectors:
     """The wide model behind the setting. Never raises: ``None`` means "use the English one".
 
     Args:
         step: How far it is switched on. ``None`` reads the setting.
         model: The model. ``None`` is the one this process shares.
+        stores: Whether saves here compute the vector. A process that only searches leaves it
+            to the keeper in the api.
     """
 
     def __init__(
@@ -108,10 +123,12 @@ class WideVectors:
         step: ManyLanguages | None = None,
         model: WideModel | None = None,
         *,
+        stores: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.step = ManyLanguagesSettings().many_languages if step is None else step
         self._model: WideModel = shared_model() if model is None else model
+        self._stores = stores
         self._clock = clock
         self._rest_until = 0.0
 
@@ -119,11 +136,22 @@ class WideVectors:
     def model_key(self) -> str:
         return self._model.key
 
-    def for_texts(self, texts: Sequence[str]) -> list[list[float]] | None:
-        """Vectors to store beside the English ones, from the second step on."""
-        if self.step is ManyLanguages.OFF:
-            return None
-        return self._try(self._model.texts, texts)
+    def for_texts(self, texts: Sequence[str]) -> list[list[float] | None]:
+        """Vectors to store beside the English ones, from the second step on.
+
+        ``None`` leaves a text to the keeper: what is too long for a save to wait for, and
+        everything when an event loop runs in this thread, where all other turns would wait.
+        """
+        nothing: list[list[float] | None] = [None] * len(texts)
+        if self.step is ManyLanguages.OFF or not self._stores or _on_an_event_loop():
+            return nothing
+        fits = 0
+        room = _AT_ONCE
+        while fits < len(texts) and len(texts[fits]) <= room:
+            room -= len(texts[fits])
+            fits += 1
+        made = self._try(self._model.texts, texts[:fits]) if fits else None
+        return nothing if made is None else [*made, *nothing[fits:]]
 
     def for_question(self, text: str) -> list[float] | None:
         """The vector to search with, in the last step."""

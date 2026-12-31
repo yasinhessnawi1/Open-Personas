@@ -4,7 +4,9 @@ An int8 ONNX file, run by onnxruntime: no pickle and no code from the model's pa
 and both files are fixed by hash and checked before the first use. The app never downloads:
 ``python -m persona.stores.many_languages`` does, once for each machine, into the same cache as
 the other models. Without the file :class:`ModelNotReadyError` says so, and the caller goes on
-with the English model.
+with the English model. With ``--check`` that command also compares this machine's numbers with
+the ones in ``many_languages_check.json``: a processor of another kind computes int8 a little
+differently, and a question made on one is compared with memories made on another.
 
 The model was trained with a word in front of each text, so a question and a stored text are
 encoded in two ways. It reads 512 tokens at a time: the vector of a longer stored text is the
@@ -13,7 +15,9 @@ mean over its pieces, so that its end can be found too. After eight pieces it st
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import sys
 import threading
 from functools import cache
@@ -156,6 +160,57 @@ def shared_model() -> ManyLanguagesModel:
     return ManyLanguagesModel()
 
 
-if __name__ == "__main__":  # pragma: no cover - run by an operator and by CI
+_CHECK_TEXTS: Final = (
+    "USER: Min søster Tuva har begynt å bake surdeigsbrød.\nASSISTANT: Så fint.",
+    "USER: The garage in Moss fixes the rear brakes for 4,200 kroner.\nASSISTANT: A fair price.",
+    "USER: Mein Hund Balder hat Angst vor Feuerwerk.\nASSISTANT: Ein ruhiges Zimmer hilft.",
+)
+_CHECK_FILE: Final = Path(__file__).with_name("many_languages_check.json")
+#: The largest cosine distance between two machines that cannot matter: the nearest right and
+#: wrong memories lie about 0.06 apart.
+SAME_WITHIN: Final = 0.003
+
+
+def check_numbers() -> float:
+    """The largest cosine distance between this machine's vectors and the kept ones."""
+    import numpy as np
+
+    kept = [
+        np.frombuffer(base64.b64decode(one), dtype="<f2").astype(np.float64)
+        for one in json.loads(_CHECK_FILE.read_text(encoding="utf-8"))["vectors"]
+    ]
+    now = np.array(shared_model().texts(_CHECK_TEXTS))
+    return max(
+        1.0 - float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+        for a, b in zip(now, kept, strict=True)
+    )
+
+
+def _packed() -> str:
+    """This machine's vectors, as the check file holds them."""
+    import numpy as np
+
+    vectors = np.array(shared_model().texts(_CHECK_TEXTS), dtype="<f2")
+    return json.dumps(
+        {"key": MODEL_KEY, "vectors": [base64.b64encode(v.tobytes()).decode() for v in vectors]}
+    )
+
+
+def _main(arguments: Sequence[str]) -> int:
     fetch()
     sys.stdout.write(f"{_REPO} is here and is the right file.\n")
+    if "--print" in arguments:
+        sys.stdout.write(f"CHECKFILE {_packed()}\n")
+    if "--check" not in arguments:
+        return 0
+    apart = check_numbers()
+    same = apart <= SAME_WITHIN
+    sys.stdout.write(
+        f"This machine's numbers are {'the same' if same else 'NOT the same'} as the kept ones: "
+        f"at most {apart:.5f} apart, {SAME_WITHIN} allowed.\n"
+    )
+    return 0 if same else 1
+
+
+if __name__ == "__main__":  # pragma: no cover - run by an operator and by CI
+    raise SystemExit(_main(sys.argv[1:]))

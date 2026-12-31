@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import asyncio
+import threading
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from persona.audit import MemoryAuditLogger
 from persona.recall.config import RecallSettings
 from persona.recall.contiguity import DrillStop, QuestionType
 from persona.recall.fusion import fuse
@@ -14,6 +17,7 @@ from persona.recall.gate import passes_confidence
 from persona.recall.models import RecallLeg
 from persona.schema.chunks import PersonaChunk
 from persona.stores import many_languages
+from persona.stores.episodic import EpisodicStore
 from persona.stores.many_languages import ManyLanguagesModel, ModelNotReadyError
 from persona.stores.memory_vectors import (
     WIDE_DIM,
@@ -22,6 +26,7 @@ from persona.stores.memory_vectors import (
     WideVectors,
     wide_relevance,
 )
+from persona.stores.memory_vectors_fill import WideVectorKeeper
 from pydantic import ValidationError
 
 if TYPE_CHECKING:
@@ -61,7 +66,7 @@ def test_it_is_off_unless_somebody_switches_it_on(
     model = _Model()
     wide = WideVectors(model=model)
     assert wide.step is ManyLanguages.OFF
-    assert wide.for_texts(["a"]) is None
+    assert wide.for_texts(["a"]) == [None]
     assert wide.for_question("a") is None
     wide.warm()
     assert model.asked == [], "off never touches the model"
@@ -76,10 +81,10 @@ def test_a_step_nobody_knows_is_refused(monkeypatch: pytest.MonkeyPatch) -> None
 def test_the_second_step_stores_and_the_third_searches_too() -> None:
     model = _Model()
     write = WideVectors(ManyLanguages.WRITE, model)
-    assert write.for_texts(["a", "b"]) is not None
+    assert None not in write.for_texts(["a", "b"])
     assert write.for_question("a") is None
     search = WideVectors(ManyLanguages.SEARCH, model)
-    assert search.for_texts(["c"]) is not None
+    assert None not in search.for_texts(["c"])
     assert search.for_question("d") == [1.0] * WIDE_DIM
     assert model.asked == [("text", ["a", "b"]), ("text", ["c"]), ("question", ["d"])]
 
@@ -92,7 +97,7 @@ def test_a_model_that_fails_is_left_alone_for_a_while(model: _Model) -> None:
     now = [0.0]
     wide = WideVectors(ManyLanguages.SEARCH, model, clock=lambda: now[0])
     assert wide.for_question("a") is None
-    assert wide.for_texts(["a"]) is None
+    assert wide.for_texts(["a"]) == [None]
     assert len(model.asked) == 1
     now[0] = 301.0
     assert wide.for_question("a") is None
@@ -177,3 +182,80 @@ def test_recall_reads_the_relevance_and_not_the_close_distances_of_the_wide_mode
     assert stop.stopped(
         added=0, seed_relevance=wide_relevance(0.1), neighbour_relevance=wide_relevance(0.3)
     )
+
+
+def test_a_save_computes_what_is_short_and_leaves_the_rest_to_the_keeper() -> None:
+    model = _Model()
+    wide = WideVectors(ManyLanguages.WRITE, model)
+    made = wide.for_texts(["a" * 1500, "b" * 1500, "c" * 1500, "d"])
+    assert [one is not None for one in made] == [True, True, False, False]
+    assert [len(text) for _, texts in model.asked for text in texts] == [1500, 1500]
+    assert wide.for_texts(["e" * 5000]) == [None]
+
+
+def test_a_save_on_an_event_loop_never_waits_for_the_model() -> None:
+    model = _Model()
+    wide = WideVectors(ManyLanguages.WRITE, model)
+
+    async def on_the_loop() -> list[list[float] | None]:
+        return wide.for_texts(["a"])
+
+    assert asyncio.run(on_the_loop()) == [None]
+    assert model.asked == []
+
+
+def test_a_process_that_only_searches_stores_none() -> None:
+    model = _Model()
+    voice = WideVectors(ManyLanguages.SEARCH, model, stores=False)
+    assert voice.for_texts(["a"]) == [None]
+    assert voice.for_question("a") is not None
+
+
+class _Fill:
+    def __init__(self, *answers: int | Exception) -> None:
+        self.answers = list(answers)
+        self.asked = threading.Event()
+
+    def step(self) -> int:
+        self.asked.set()
+        answer = self.answers.pop(0) if self.answers else 0
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def test_the_keeper_rests_longer_when_nothing_waits_and_after_trouble() -> None:
+    keeper = WideVectorKeeper(_Fill(4, 0, RuntimeError("secret words")), idle_s=10.0)  # type: ignore[arg-type]
+    assert [keeper._once() < 1, keeper._once(), keeper._once()] == [True, 10.0, 300.0]  # noqa: SLF001
+
+
+def test_the_keeper_ends_when_it_is_asked_to() -> None:
+    fill = _Fill()
+    keeper = WideVectorKeeper(fill, idle_s=60.0)  # type: ignore[arg-type]
+    keeper.start()
+    assert fill.asked.wait(5)
+    keeper.close()
+    keeper._thread.join(5)  # noqa: SLF001
+    assert not keeper._thread.is_alive()  # noqa: SLF001
+
+
+def test_an_episodic_search_orders_by_relevance_and_not_by_raw_distance() -> None:
+    """A memory from last month that answers, and one from now that does not."""
+    now = datetime.now(UTC)
+
+    def one(name: str, distance: float, days: int) -> PersonaChunk:
+        return PersonaChunk(
+            id=name,
+            text=name,
+            created_at=now - timedelta(days=days),
+            distance=distance,
+            relevance=wide_relevance(distance),
+        )
+
+    class _Found:
+        def query(self, **_kwargs: object) -> list[PersonaChunk]:
+            return [one("right", 0.12, 5), one("newer", 0.36, 0)]
+
+    store = EpisodicStore(backend=_Found(), audit_logger=MemoryAuditLogger())  # type: ignore[arg-type]
+    # Raw similarities of 0.88 and 0.64 lie too close: the newer one would win by its age.
+    assert [c.id for c in store.query("p", "x", 2)] == ["right", "newer"]

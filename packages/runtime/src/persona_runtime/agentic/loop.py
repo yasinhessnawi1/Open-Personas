@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import time
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 from persona.audit import AuditAction
@@ -102,6 +103,7 @@ from persona_runtime.routing import served_identity, tier_for
 from persona_runtime.safety_intercept import InterceptAction, classify_user_message
 from persona_runtime.side_calls import side_call_scope
 from persona_runtime.skill_sections import LoadedSkillText, find_section, read_skill_section
+from persona_runtime.threads import finish_in_thread
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -442,7 +444,7 @@ class AgenticLoop:
                 started_at=started_at,
                 finished_at=datetime.now(UTC),
             )
-            self._write_episodic_summary(persona_id, run)
+            await finish_in_thread(partial(self._write_episodic_summary, persona_id, run))
             await self._emit(on_event, RunEvent.finished(run))
             return run
         # The care directive for a person in distress, for every prompt of this run whose text
@@ -774,7 +776,7 @@ class AgenticLoop:
         if status is not RunStatus.ERROR:
             # A run that broke has no outcome to remember, and the environment that broke
             # it is the last place to add a write. The failure is recorded on the run.
-            self._write_episodic_summary(persona_id, run)
+            await finish_in_thread(partial(self._write_episodic_summary, persona_id, run))
         await self._emit(on_event, RunEvent.finished(run))
         return run
 

@@ -5,15 +5,18 @@
   counts only while that is true.
 
 Both are empty on every row, and stay so until ``PERSONA_MEMORY_MANY_LANGUAGES`` is set and
-``python -m persona_api.db.memory_vectors`` fills them. Code from before this migration goes on
+the api fills them. Code from before this migration goes on
 reading and writing rows without them.
 
-No vector index, as for ``embedding``: a search reads the rows of one persona, and an approximate
-index drops rows when it filters afterwards. No rewrite, no backfill, no new table: the table
-keeps its row level security.
+No vector index, although ``embedding`` has one (HNSW, ``idx_memory_embedding``): a search reads the
+rows of one persona, which the plain indexes find, and HNSW filters by persona only after it
+stopped looking, so it can return too few of them. Building one would also hold the table. Add one
+when a single persona has so many memories that reading them is slow.
+
+No rewrite, no backfill, no new table: the table keeps its row level security.
 
 Idempotent: on a fresh database ``001_initial`` already built both from the canonical model.
-Downgrade drops both. Only computed numbers are lost, and the command makes them again.
+Downgrade drops both. Only computed numbers are lost, and the api makes them again.
 
 Revision ID: 083_memory_wide_vector
 Revises: 082_purchase_withdrawals

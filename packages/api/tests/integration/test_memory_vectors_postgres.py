@@ -6,6 +6,7 @@ different ones, so an answer from the wrong column or the wrong model would be a
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -16,9 +17,8 @@ from persona.schema.chunks import PersonaChunk
 from persona.stores import postgres as postgres_module
 from persona.stores.many_languages import ModelNotReadyError
 from persona.stores.memory_vectors import WIDE_DIM, ManyLanguages, WideVectors, wide_relevance
-from persona.stores.memory_vectors_fill import WideVectorFill
+from persona.stores.memory_vectors_fill import WideVectorFill, WideVectorKeeper
 from persona.stores.postgres import PostgresBackend
-from persona_api.db import memory_vectors as command
 from persona_api.services.memory_service import match_episodic_by_text
 from sqlalchemy import text
 
@@ -142,7 +142,7 @@ def test_the_steps_one_after_the_other_and_back(people: Engine) -> None:
     assert _wide_rows(people) == 1
     assert _hits(write, "bread")[0].relevance is None, "the second step searches in English"
 
-    assert WideVectorFill(people, _Wide()).run() == 2
+    _fill_all(people)
     search = _backend(people, _SEARCH)
     for word in ("dog", "boat", "bread"):
         best = _hits(search, word)[0]
@@ -203,9 +203,7 @@ def test_a_text_changed_by_an_older_version_loses_its_old_vector(people: Engine)
         )
     [hit] = _hits(_backend(people, _SEARCH), "boat")
     assert (hit.distance, hit.relevance) == (0.0, None), "the English vector answers"
-    fill = WideVectorFill(people, _Wide())
-    assert fill.counts() == (0, 1)
-    assert fill.run() == 1
+    assert _fill_all(people).seen == ["about the boat"]
     [hit] = _hits(_backend(people, _SEARCH), "boat")
     assert hit.relevance == pytest.approx(1.0, abs=1e-5)
 
@@ -222,31 +220,35 @@ def test_without_the_model_memories_are_saved_and_found(people: Engine) -> None:
     assert _hits(gone, "boat")[0].id == "p1-boat"
 
 
+def _fill_all(engine: Engine, model: _Wide | None = None) -> _Wide:
+    model = model or _Wide()
+    fill = WideVectorFill(engine, model)
+    for _ in range(20):
+        if fill.step(2) == 0:
+            return model
+    raise AssertionError("it never ends")
+
+
 def test_filling_does_everybody_once_and_touches_nothing_else(people: Engine) -> None:
     _save(_backend(people, _OFF), "dog", "boat", "bread")
     _save(_backend(people, _OFF), "choir", persona="p2")
     rest = "SELECT id, text, content_hash, embedding::text, strength FROM memory_chunks ORDER BY id"
     with people.connect() as conn:
         before = conn.execute(text(rest)).all()
-    steps: list[int] = []
-    assert WideVectorFill(people, _Wide()).run(batch=3, on_batch=steps.append) == 4
-    assert steps == [3, 4]
+    assert len(_fill_all(people).seen) == 4
+    assert _wide_rows(people) == 4
     with people.connect() as conn:
         assert conn.execute(text(rest)).all() == before
-    again = _Wide()
-    assert WideVectorFill(people, again).run() == 0
-    assert again.seen == [], "a second run computes nothing"
+    assert _fill_all(people).seen == [], "a second time computes nothing"
 
 
 def test_a_crash_keeps_what_was_done(people: Engine) -> None:
     _save(_backend(people, _OFF), "dog", "boat", "bread", "choir", "camera")
     with pytest.raises(RuntimeError, match="the machine stopped"):
-        WideVectorFill(people, _Wide(stop_after=2)).run(batch=2)
-    assert WideVectorFill(people, _Wide()).counts() == (2, 3)
-    rest = _Wide()
-    assert WideVectorFill(people, rest).run(batch=2) == 3
-    assert len(rest.seen) == 3
-    assert WideVectorFill(people, _Wide()).counts() == (5, 0)
+        _fill_all(people, _Wide(stop_after=2))
+    assert _wide_rows(people) == 2
+    assert len(_fill_all(people).seen) == 3
+    assert _wide_rows(people) == 5
 
 
 def test_a_memory_that_changed_while_it_was_filled_keeps_waiting(people: Engine) -> None:
@@ -258,9 +260,27 @@ def test_a_memory_that_changed_while_it_was_filled_keeps_waiting(people: Engine)
             _backend(people, _OFF).upsert(persona_id="p1", store_kind="episodic", chunks=[changed])
             return super().texts(texts)
 
-    fill = WideVectorFill(people, _Slow())
-    assert fill.run() == 0
-    assert fill.counts() == (0, 1)
+    assert WideVectorFill(people, _Slow()).step() == 1
+    assert _wide_rows(people) == 0
+    _fill_all(people)
+    assert _hits(_backend(people, _SEARCH), "boat")[0].relevance == pytest.approx(1.0, abs=1e-5)
+
+
+def test_what_a_save_missed_comes_back_by_itself(people: Engine) -> None:
+    """One save without the model sends the persona to the English search, and the keeper back."""
+    _save(_backend(people, _WRITE), "dog")
+    _save(_backend(people, _WRITE, _Gone()), "boat")
+    search = _backend(people, _SEARCH)
+    assert _hits(search, "boat")[0].relevance is None
+    keeper = WideVectorKeeper(WideVectorFill(people, _Wide()), idle_s=0.05)
+    keeper.start()
+    try:
+        until = time.monotonic() + 10
+        while _hits(search, "boat")[0].relevance is None and time.monotonic() < until:
+            time.sleep(0.05)
+    finally:
+        keeper.close()
+    assert _hits(search, "boat")[0].relevance == pytest.approx(1.0, abs=1e-5)
 
 
 def test_what_a_forget_deletes_does_not_depend_on_the_setting(people: Engine) -> None:
@@ -276,32 +296,6 @@ def test_what_a_forget_deletes_does_not_depend_on_the_setting(people: Engine) ->
     for backend in (search, _backend(people, _OFF)):
         gone = match_episodic_by_text(backend, MemoryAuditLogger(), "p1", ["the dog"], 0.80)
         assert gone == ["p1-dog"]
-
-
-def test_the_command_looks_first_then_works_and_prints_no_memory(
-    people: Engine,
-    database_url: str,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _save(_backend(people, _OFF), "dog", "boat")
-    monkeypatch.setenv("DATABASE_URL", database_url)
-    monkeypatch.delenv("PERSONA_MEMORY_MANY_LANGUAGES", raising=False)
-    fetched: list[bool] = []
-    monkeypatch.setattr(command, "fetch", lambda: fetched.append(True))
-    monkeypatch.setattr(command, "shared_model", _Wide)
-    assert command.main([]) == 1
-    assert (_wide_rows(people), fetched) == (0, [])
-    assert command.main(["--apply"]) == 0
-    assert (_wide_rows(people), fetched) == (2, [True])
-    said = capsys.readouterr().out
-    assert "0 memories have their vector for many languages, 2 wait." in said
-    assert "is off here" in said
-    assert "dog" not in said
-    assert "p1" not in said
-
-    monkeypatch.setattr(command, "role_sees_every_tenant", lambda _engine: False)
-    assert command.main([]) == 2
 
 
 def test_the_two_views_of_the_table_agree() -> None:

@@ -1007,37 +1007,58 @@ already waits keeps its time, which is within nine hours after that person's mon
 Memories are found by a small model that knows English. A second one knows many languages. It
 costs nothing for each message. Each memory gets a second vector beside the first, so nothing is
 replaced and nobody has to wait. The setting is `PERSONA_MEMORY_MANY_LANGUAGES` in `common.env`,
-which the api reads and with it the worker and the connectors, since they are one process. **Voice
-runs elsewhere and needs the same value and the same file on its own host.** It needs migration 083,
-which a deploy runs.
+which the api reads and with it the worker and the connectors, since they are one process. It needs
+migration 083, which a deploy runs.
 
 **What it takes:** 280 MB on disk and about 600 MB more memory in the api. On this server a
-question takes about 30 ms, and a memory about 1 second for each 350 words when it is
-saved, in the background, on top of what it took before.
+question takes about 30 ms, and a memory about 1 second for each 350 words. The api computes a
+short one when it saves it. The rest it does itself in the background, with one thread of low
+priority that rests as long as it works: long memories, everything from before the switch, and
+whatever was saved while the model was missing. There is nothing to start by hand.
 
-1. Get the file. The app never downloads it, and says so in its log when it is missing:
+1. Look at the memory of the machine: `free -m` should show 1,500 or more under `available`.
+   Then get the file, and see that this processor gives the numbers we kept. The app never
+   downloads it, and says so in its log when it is missing.
 
    ```bash
    # on the host, as deploy
    docker exec open-persona-api python -m persona.stores.many_languages
+   docker exec open-persona-api env OMP_NUM_THREADS=1 python -m persona.stores.many_languages --check
    ```
 
+   The check loads the model beside the app for a moment, so leave it out below 1,500 MB, or when
+   `docker stats --no-stream open-persona-api` shows more than 3 GB of its 4.
 2. Set `PERSONA_MEMORY_MANY_LANGUAGES=write` and run `bin/compose.sh up -d --no-build --no-deps api`.
-   New memories now get both vectors. Searches are as before.
-3. See how many wait, then fill them in. This prints counts only:
+   Searches are as before, and the api begins to fill in.
+3. See how many still wait. 1,000 memories take 20 to 60 minutes. Go on at 0:
 
    ```bash
-   # on the host, as deploy
-   docker exec open-persona-api python -m persona_api.db.memory_vectors
-   docker exec open-persona-api python -m persona_api.db.memory_vectors --apply
+   # on the host, as deploy, in /opt/open-persona/repo/deploy/server
+   bin/compose.sh exec -T postgres psql -U persona -d persona -Atc \
+     "SELECT count(*) FROM memory_chunks WHERE embedding_wide IS NULL"
    ```
 
-   Allow 1 second for each 350 words, so 1,000 memories take 10 to 30 minutes. It loads the model a second time
-   while it runs, inside the memory limit of the api, so do it at a quiet time. It may be stopped
-   and run again, and does what is left. Go on when it says "0 wait" (exit 0).
-4. Set `search` and restart as in step 2. A persona with a memory that still waits is searched
-   as before until step 3 is done for it, and the log says "some memories have no many-language
-   vector yet". Then run step 3 again.
+4. Set `search` and restart as in step 2.
+
+From then on the hourly `bin/erasurecheck.sh` counts the memories that have waited for an hour and
+raises an alert. While a persona has one, its searches stay in English, and the api's log says "some
+memories have no many-language vector yet". The usual reason is that the file is gone: the log
+then says "many-language vectors wait", with the command from step 1.
+
+**Voice** runs on its own host and needs the same setting there, and its own copy of the file in the
+model folder of its container. Get it and check it there, with the voice container's name from
+`docker ps`:
+
+```bash
+# on the host that voice runs on
+docker exec <the voice container> python -m persona.stores.many_languages
+docker exec <the voice container> python -m persona.stores.many_languages --check
+```
+
+Its processor (x86) is of another kind than the api's (arm64), and int8 numbers can differ a little.
+So voice only searches with the second vector and never stores one; the api fills in what a call
+said. `--check` says whether its questions fit the stored memories: do not set `search` there when
+it says "NOT the same".
 
 **To go back:** set `off` and restart. The first vectors were kept all along. Memories saved while
 it is off have no second vector, so before going forward again start at step 2.

@@ -785,8 +785,9 @@ memory_chunks = Table(
     ),
     # The second vector, for a search in many languages, and what it was made from (R9-504,
     # migration 083). Empty until PERSONA_MEMORY_MANY_LANGUAGES says otherwise. No vector
-    # index, as for ``embedding``: a search reads one persona's rows, and an approximate index
-    # drops rows when it filters afterwards.
+    # index, unlike ``embedding`` below: a search reads one persona's rows, which the plain
+    # indexes find, and HNSW filters by persona only after it stopped looking, so it can
+    # return too few of them.
     Column("embedding_wide", Vector(WIDE_DIM)),
     Column("embedding_wide_of", Text),
     Column("content_hash", Text, nullable=False),

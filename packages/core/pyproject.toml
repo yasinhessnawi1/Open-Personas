@@ -213,6 +213,7 @@ packages = ["src/persona"]
 include = [
     "src/persona/py.typed",
     "src/persona/skills/catalog.toml",
+    "src/persona/stores/many_languages_check.json",
     "src/persona/skills/builtin/**/SKILL.md",
     "src/persona/skills/builtin/**/sections/*.md",
     "src/persona/skills/builtin/**/supplements/*.md",

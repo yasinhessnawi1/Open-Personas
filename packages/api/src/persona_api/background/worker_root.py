@@ -182,6 +182,7 @@ if TYPE_CHECKING:
     from persona.imagegen.protocol import ImageBackend
     from persona.stores.backend import Backend
     from persona.stores.embedder import Embedder
+    from persona.stores.memory_vectors_fill import WideVectorKeeper
     from persona.tasks import ResumeTrigger, StuckReport, Task, TaskCheckpoint
     from persona_runtime.legs import CheckpointWriter, LegOutcome
     from persona_runtime.tier import TierRegistry
@@ -1579,6 +1580,21 @@ def _shared_copy_hooks(
     return (SharedCopySweep(platform_engine),)
 
 
+def _memory_vector_keeper(platform_engine: Engine | None) -> WideVectorKeeper | None:
+    """What fills in the vectors for many languages, when that is switched on (R9-504)."""
+    from persona.stores.many_languages import shared_model
+    from persona.stores.memory_vectors import ManyLanguages, ManyLanguagesSettings
+    from persona.stores.memory_vectors_fill import WideVectorFill, WideVectorKeeper
+
+    if (
+        platform_engine is None
+        or platform_engine.dialect.name != "postgresql"
+        or ManyLanguagesSettings().many_languages is ManyLanguages.OFF
+    ):
+        return None
+    return WideVectorKeeper(WideVectorFill(platform_engine, shared_model()))
+
+
 def _build_milestone_hook(
     *,
     rls_engine: Engine,
@@ -2132,8 +2148,12 @@ def start_in_process_worker(
         else None
     )
 
+    keeper = _memory_vector_keeper(platform_engine)
+
     def _on_drain() -> None:
         leg_drain.request_drain()
+        if keeper is not None:
+            keeper.close()
         if erase_sweep is not None:
             erase_sweep.close()  # its waiting thread (R9-284 round 8 LOW-3)
 
@@ -2162,4 +2182,6 @@ def start_in_process_worker(
     )
     handle = InProcessWorker(worker, job_types=frozenset(registry.types()))
     handle.start()
+    if keeper is not None:
+        keeper.start()
     return handle
