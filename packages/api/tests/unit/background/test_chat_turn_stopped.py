@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -401,12 +402,51 @@ async def test_a_stop_at_any_moment_around_the_last_word_gives_one_charge(
 
     status, content = _row(engine, handle.assistant_message_id)
     assert content == "".join(_ANSWER)
-    assert stopped is (ticks == 0)  # one step later the answer is complete
-    if stopped:
+    if ticks == 0:
+        assert stopped is True
         assert (status, len(ledger.keyed), ledger.unkeyed) == ("cancelled", 1, [])
     else:
+        # One step later the answer is whole. A stop while its memory is saved comes too late:
+        # the turn ends as a complete one (R9-504 moved that save off the event loop).
         assert (status, ledger.keyed, len(ledger.unkeyed)) == ("complete", {}, 1)
         assert "done" in kinds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_a_stop_while_the_memory_is_saved_loses_and_doubles_nothing(
+    engine: Engine, *, deleted: bool
+) -> None:
+    """The person's stop comes too late, and a deleted conversation still counts as cancelled."""
+    begun, may_end = threading.Event(), threading.Event()
+    ledger = _Ledger()
+    registry = _registry(engine, ledger)
+    loop = _loop(_Model())
+    store = loop._stores["episodic"]  # noqa: SLF001
+    real = store.write
+    saved: list[str] = []
+
+    def slow(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        begun.set()
+        may_end.wait(10)
+        saved.append(current_user_id.get() or "nobody")
+        real(*args, **kwargs)
+
+    store.write = slow  # type: ignore[method-assign]
+    handle = _start(registry, engine, loop)
+    assert await asyncio.to_thread(begun.wait, 10)
+    assert (registry.request_cancel if deleted else registry.request_stop)(_CONV) is True
+    await asyncio.sleep(0.05)
+    assert handle.task is not None
+    assert not handle.task.done()
+    may_end.set()
+    await _ended(handle)
+
+    assert saved == [_OWNER], "once, in the scope of its owner"
+    status, content = _row(engine, handle.assistant_message_id)
+    assert content == "".join(_ANSWER)
+    charges = len(ledger.keyed) + len(ledger.unkeyed)
+    assert (status, charges) == (("cancelled", 0) if deleted else ("complete", 1))
 
 
 @pytest.mark.asyncio
