@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -42,7 +43,6 @@ from pydantic import ValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
 _SETTING = "PERSONA_MEMORY_MANY_LANGUAGES"
 
@@ -374,3 +374,23 @@ def test_an_episodic_search_orders_by_relevance_and_not_by_raw_distance() -> Non
     store = EpisodicStore(backend=_Found(), audit_logger=MemoryAuditLogger())  # type: ignore[arg-type]
     # Raw similarities of 0.88 and 0.64 lie too close: the newer one would win by its age.
     assert [c.id for c in store.query("p", "x", 2)] == ["right", "newer"]
+
+
+def test_the_kept_numbers_are_the_servers_and_ci_has_its_own(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GitHub's arm64 numbers in the app's file once made the server refuse the model."""
+    github = Path(__file__).parents[2] / "integration/data/many_languages_github_arm64.json"
+    packed = json.loads(github.read_text(encoding="utf-8"))["vectors"]
+    numbers = [
+        [float(x) for x in np.frombuffer(base64.b64decode(one), dtype="<f2")] for one in packed
+    ]
+    assert many_languages._apart(_kept()) == pytest.approx(0, abs=1e-6)  # noqa: SLF001
+    assert many_languages._apart(numbers) > many_languages.SAME_WITHIN  # noqa: SLF001
+    _machine(monkeypatch, numbers)
+    monkeypatch.setattr(many_languages, "fetch", lambda: None)
+    assert many_languages._main(["--check"]) == 1  # noqa: SLF001
+    assert many_languages._main(["--check", "--against", str(github)]) == 0  # noqa: SLF001
+    said = capsys.readouterr().out
+    assert "can NOT use it" in said
+    assert "can use it" in said

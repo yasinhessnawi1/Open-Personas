@@ -549,6 +549,9 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **The server can use the many-language memory search (R9-504).** The numbers it is compared with
+  came from another arm64 machine, up to 0.02 away, so the check refused the server. They now come
+  from the server, and CI compares its own machine with that machine's earlier numbers.
 - **Holograms are easy to see and to tell apart.** Violet and blue figures were drawn much darker than
   green ones, and skin, hair and clothes had one colour. Now all are about as bright. In the people you
   can pick or have made, the face stands out from the hair and the clothes, and the hair has a second

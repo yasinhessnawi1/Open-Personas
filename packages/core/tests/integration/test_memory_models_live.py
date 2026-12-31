@@ -4,8 +4,9 @@ What the other languages gain, what happens to the end of a long text, and wheth
 read the wide distances as it reads the English ones. The people and their memories are
 invented. The measured numbers are printed as warnings, so a run shows them without a failure.
 
-Only on arm64, as the server: another processor computes other numbers with this model, and the
-app does not use it there. The workflow ``search-model.yml`` runs this.
+Only on arm64, the family of the server. The workflow ``search-model.yml`` runs this on GitHub's
+machine, whose numbers are up to 0.02 from the server's, so run it on the server too before the
+search is switched on there.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.recall.config import RecallSettings
 from persona.stores.embedder import SentenceTransformerEmbedder
-from persona.stores.many_languages import ManyLanguagesModel, shared_model
+from persona.stores.many_languages import ManyLanguagesModel
 from persona.stores.memory_vectors import wide_relevance
 
 if TYPE_CHECKING:
@@ -130,7 +131,8 @@ def english() -> SentenceTransformerEmbedder:
 
 @pytest.fixture(scope="module")
 def wide() -> ManyLanguagesModel:
-    return shared_model()
+    # Unchecked: GitHub's arm64 machine is not the server, whose numbers are the kept ones.
+    return ManyLanguagesModel(checked=False)
 
 
 def _table(asks: list[list[float]], texts: list[list[float]]) -> Table:

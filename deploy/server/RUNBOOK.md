@@ -1052,8 +1052,9 @@ memory cannot be done: the log says "a memory got no many-language vector", the 
 is tried again every hour.
 
 **Voice stays `off`** until its processor fits. It runs on its own amd64 host, and the numbers of this
-model depend on the processor: on one amd64 machine the same sentence came out 0.01 from arm64 and
-on another up to 0.10, where different sentences are about 0.2 apart. Calls go on finding memories
+model depend on the processor: against one arm64 machine, the same sentence came out 0.01 away on
+one amd64 machine and up to 0.10 on another, where different sentences are about 0.2 apart. The
+kept numbers come from the core host (Neoverse-N1), so another arm64 machine may be refused too. Calls go on finding memories
 in English, and the api gives what a call said its second vector. To see whether a host fits, get
 the file into the model folder of the voice container and check it there:
 
