@@ -1015,8 +1015,9 @@ question takes about 30 ms, and a memory about 1 second for each 350 words. No m
 that: a memory is saved as before, and one thread of low priority in the api gives it its second
 vector a moment later. The same thread does everything from before the switch and whatever was saved
 while the model was missing, the newest first, and rests as long as it works. There is nothing to
-start by hand. Until a new memory has its vector, usually a few seconds, that persona is searched
-in English.
+start by hand. Until a new memory has its vector, usually a few seconds, it comes last in a search:
+up to three of the last ten minutes may wait like that. With more of them, or an older one, that
+persona is searched in English until they are done.
 
 1. Look at the memory of the machine: `free -m` should show 1,500 or more under `available`.
    Then get the file, and see that it says "can use it". The app never
@@ -1043,7 +1044,9 @@ in English.
 4. Set `search` and restart as in step 2.
 
 From then on the hourly `bin/erasurecheck.sh` counts the memories that have waited for an hour and
-raises an alert. While a persona has one, its searches stay in English. Two reasons are likely. The
+raises an alert. While a persona has one, its searches stay in English. How often that happened is in
+the api's log once an hour, when it happened at all: "12 of 340 memory searches in the last hour
+were English ones". A few in a busy hour are normal. Two reasons for an alert are likely. The
 file is gone: the api's log says "many-language vectors wait", with the command from step 1. Or one
 memory cannot be done: the log says "a memory got no many-language vector", the others go on, and it
 is tried again every hour.

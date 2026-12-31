@@ -357,7 +357,7 @@ describe("ApprovalsInbox", () => {
     );
     expect(document.body.textContent).not.toContain("bjorn@example.com");
     expect(
-      screen.getByText("Updated. Please confirm the change again."),
+      await screen.findByText("Updated. Please confirm the change again."),
     ).toBeTruthy();
   });
 

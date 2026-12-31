@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from pgvector.sqlalchemy import Vector
@@ -41,6 +41,7 @@ from sqlalchemy import (
     Table,
     Text,
     and_,
+    case,
     delete,
     func,
     literal,
@@ -128,11 +129,22 @@ _COLUMNS_WITHOUT_VECTORS = tuple(c for c in _ALL_COLUMNS if not isinstance(c.typ
 _ENGLISH = "embedding"
 _WIDE = "embedding_wide"
 
+#: So many memories may wait for their wide vector, each for so long, before a search goes back to
+#: the English ones. In a lively chat the newest answers always wait a few seconds.
+MOST_FRESH = 3
+FRESH = timedelta(minutes=10)
+
 #: How the guard in migration 062 identifies itself.
 _FOREIGN_KEY_VIOLATION = "23503"
 #: Postgres broke a lock cycle by failing this transaction. Nothing of it landed.
 _DEADLOCK_DETECTED = "40P01"
 _OWNER_GUARD_PREFIX = "memory_chunks_owner_guard:"
+
+
+def last_saved() -> ColumnElement[datetime]:
+    """When a row got its text: an edit keeps ``created_at`` and an import may bring an old one."""
+    row = _memory_chunks.c
+    return func.greatest(row.created_at, func.coalesce(row.written_at, row.created_at))
 
 
 def wide_is_missing(model_key: str) -> ColumnElement[bool]:
@@ -171,7 +183,6 @@ class PostgresBackend:
     ) -> None:
         self._wide = WideVectors() if wide is None else wide
         self._searches_wide = True
-        self._told_about_missing = False
         self._engine = engine
         self._embedder = embedder
         self._embedding_model = embedding_model
@@ -740,23 +751,26 @@ class PostgresBackend:
     ) -> list[PersonaChunk]:
         """The current chunks nearest to ``text``, nearest first.
 
-        With the search in many languages on, the wide vectors answer, and only if every
-        current row of this kind has one. That is part of the same statement, so a row saved
-        in between cannot be lost: the answer is whole, or empty and the English vectors, which
-        every row has, are searched instead.
+        With the search in many languages on, the wide vectors answer if every current row of
+        this kind has one. A few rows that were saved just now may still wait for theirs: they
+        come after all others, without a distance and with relevance 0, because an English
+        score says nothing beside a wide one. With more of them, or an older one, the English
+        vectors, which every row has, are searched instead. All of that is one statement, so a
+        row saved in between cannot be lost.
         """
         wide = self._wide.for_question(text) if self._searches_wide else None
         if wide is not None:
             found = self._nearest(_WIDE, wide, persona_id, store_kind, top_k, where)
-            if found:
+            # Rows without a vector alone are in no order at all.
+            if any(c.distance is not None for c in found):
+                self._wide.searched(in_english=False)
                 return found
         embeddings = self._embedder.encode([text])
         if not embeddings:
             return []
         found = self._nearest(_ENGLISH, embeddings[0], persona_id, store_kind, top_k, where)
-        if wide is not None and found and not self._told_about_missing:
-            self._told_about_missing = True
-            _log.info("a memory has no many-language vector yet: this search was an English one")
+        if found and self._searches_wide:
+            self._wide.searched(in_english=True)
         return found
 
     def _nearest(
@@ -779,22 +793,35 @@ class PostgresBackend:
             _memory_chunks.c.kind == store_kind,
             _memory_chunks.c.superseded_by.is_(None),
         )
-        stmt = select(*_ALL_COLUMNS, distance).where(current).order_by(distance).limit(top_k)
         if column == _WIDE:
-            missing = select(literal(1)).where(current, wide_is_missing(self._wide.model_key))
-            stmt = stmt.where(~missing.correlate(None).exists())
+            missing = wide_is_missing(self._wide.model_key)
+            distance = case((missing, None), else_=_memory_chunks.c[column].cosine_distance(vector))
+            distance = distance.label("distance")
+        stmt = select(*_ALL_COLUMNS, distance).where(current).limit(top_k)
+        if column == _WIDE:
+            old = last_saved() <= func.now() - FRESH
+            waiting = select(func.count()).select_from(_memory_chunks).where(current, missing)
+            stmt = stmt.where(
+                ~select(literal(1)).where(current, missing, old).correlate(None).exists(),
+                waiting.correlate(None).scalar_subquery() <= MOST_FRESH,
+            ).order_by(distance.nulls_last(), _memory_chunks.c.created_at.desc())
+        else:
+            stmt = stmt.order_by(distance)
         # Optional exact-match metadata filter (the only `where` shape the
         # typed stores currently pass). Applied against the JSONB column.
         for key, value in (where or {}).items():
             stmt = stmt.where(_memory_chunks.c.metadata[key].astext == str(value))
         with self._engine.connect() as conn:
             rows = conn.execute(stmt).mappings().all()
-        chunks = [self._row_to_chunk(dict(r), distance=float(r["distance"])) for r in rows]
         if column == _ENGLISH:
-            return chunks
-        return [
-            c.model_copy(update={"relevance": wide_relevance(c.distance or 0.0)}) for c in chunks
-        ]
+            return [self._row_to_chunk(dict(r), distance=float(r["distance"])) for r in rows]
+        chunks: list[PersonaChunk] = []
+        for row in rows:
+            apart = None if row["distance"] is None else float(row["distance"])
+            relevance = 0.0 if apart is None else wide_relevance(apart)
+            chunk = self._row_to_chunk(dict(row), distance=apart)
+            chunks.append(chunk.model_copy(update={"relevance": relevance}))
+        return chunks
 
     # -- row <-> chunk ------------------------------------------------------
 

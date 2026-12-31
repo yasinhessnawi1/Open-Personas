@@ -32,6 +32,7 @@ from persona.stores.memory_vectors import (
     WIDE_DIM,
     ManyLanguages,
     ManyLanguagesSettings,
+    SearchCount,
     WideVectors,
     memory_was_saved,
     wide_relevance,
@@ -273,7 +274,7 @@ def test_recall_reads_the_relevance_and_not_the_close_distances_of_the_wide_mode
 
 
 class _Fill:
-    def __init__(self, *answers: int | Exception) -> None:
+    def __init__(self, *answers: bool | Exception) -> None:
         self.answers = list(answers)
         self.asked = threading.Event()
 
@@ -282,16 +283,16 @@ class _Fill:
     def load(self) -> None:
         self.niceness.append("loaded")
 
-    def step(self) -> int:
+    def step(self) -> bool:
         self.asked.set()
-        answer = self.answers.pop(0) if self.answers else 0
+        answer = self.answers.pop(0) if self.answers else False
         if isinstance(answer, Exception):
             raise answer
         return answer
 
 
 def test_the_keeper_rests_longer_when_nothing_waits_and_after_trouble() -> None:
-    keeper = WideVectorKeeper(_Fill(4, 0, RuntimeError("secret words")), idle_s=10.0)  # type: ignore[arg-type]
+    keeper = WideVectorKeeper(_Fill(True, False, RuntimeError("secret words")), idle_s=10.0)  # type: ignore[arg-type]
     assert [keeper._once() < 1, keeper._once(), keeper._once()] == [True, 10.0, 300.0]  # noqa: SLF001
 
 
@@ -331,6 +332,26 @@ def test_a_save_wakes_the_keeper() -> None:
     WideVectors(ManyLanguages.WRITE, _Model()).saved()
     assert fill.asked.wait(5), "long before its next look"
     keeper.close()
+
+
+def test_a_process_says_once_an_hour_how_many_searches_were_english_ones() -> None:
+    said: list[str] = []
+    sink = logger.add(lambda message: said.append(str(message)), level="WARNING")
+    now = [0.0]
+    count = SearchCount(clock=lambda: now[0])
+    try:
+        for in_english in (True, False, True):
+            count.add(in_english=in_english)
+        assert said == []
+        now[0] = 3600.0
+        count.add(in_english=False)
+        assert len(said) == 1
+        assert "2 of 4 memory searches" in said[0]
+        now[0] = 7200.0
+        count.add(in_english=False)
+        assert len(said) == 1, "nothing to say about an hour without one"
+    finally:
+        logger.remove(sink)
 
 
 def test_an_episodic_search_orders_by_relevance_and_not_by_raw_distance() -> None:
