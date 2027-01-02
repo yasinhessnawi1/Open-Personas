@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     from persona_runtime.turn_preparer import PreparedTurn, TurnPreparer
     from sqlalchemy import Engine
 
+    from persona_api.services.prepared_memory_watch import PreparedMemoryWatch
+
 __all__ = [
     "MAX_FACTS",
     "EmptyTextError",
@@ -100,10 +102,20 @@ def prepare_turn(
     persona_id: str,
     message: str,
     earlier: Sequence[tuple[Literal["user", "assistant"], str]],
+    watch: PreparedMemoryWatch | None = None,
 ) -> PreparedTurn:
-    """The instructions for one message, or the crisis gate's fixed reply. Reads only."""
+    """The instructions for one message, or the crisis gate's fixed reply. Reads only.
+
+    ``watch`` counts the turns that got no memory although the persona has some.
+    """
     turns = [(role, _printable(text)) for role, text in earlier]
-    return factory.build_turn_preparer(persona_id).prepare(_required(_printable(message)), turns)
+    turn = factory.build_turn_preparer(persona_id).prepare(_required(_printable(message)), turns)
+    if watch is not None:
+        watch.saw(
+            turn.memory,
+            has_memories=lambda: bool(factory.episodic_store_for(persona_id).recent(persona_id, 1)),
+        )
+    return turn
 
 
 def save_turn(

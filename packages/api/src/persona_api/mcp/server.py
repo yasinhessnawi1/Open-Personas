@@ -58,6 +58,7 @@ from persona_api.errors import (
 )
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import claude_connector_service as service
+from persona_api.services.prepared_memory_watch import PreparedMemoryWatch
 from persona_api.services.shared_turns import SharedTurns
 
 if TYPE_CHECKING:
@@ -185,6 +186,13 @@ class PreparedTurnResult(BaseModel):
     crisis: bool
     instructions: str | None
     fixed_reply: str | None
+    memory: Literal["found", "none", "unavailable"] | None = Field(
+        default=None,
+        description="Whether instructions hold something the persona remembers. found: at least "
+        "one earlier conversation or piece of knowledge. none: nothing was found for this "
+        "message. unavailable: its memory could not be read or did not fit, so there may be "
+        "more. null when crisis is true.",
+    )
 
 
 class SavedTurnResult(BaseModel):
@@ -249,6 +257,7 @@ def _build_server(
             return nullcontext(factory)
         return shared.source_for(user_id, persona_id)
 
+    watch = PreparedMemoryWatch()
     server = MCPServer(
         "Open Personas",
         version=version("persona-api"),
@@ -294,7 +303,8 @@ def _build_server(
         """Get the instructions for answering one message as the persona, with what it remembers.
 
         Use instructions as the system prompt, then answer the message. If crisis is true, show
-        fixed_reply exactly as it is and do not write an answer.
+        fixed_reply exactly as it is and do not write an answer. memory says whether the
+        instructions hold something the persona remembers: found, none or unavailable.
         """
         earlier = [(t.role, t.content) for t in earlier_turns]
         user_id = _user_of(ctx)
@@ -302,7 +312,11 @@ def _build_server(
         def prepare() -> PreparedTurn:
             with source_for(user_id, persona_id) as source:
                 return service.prepare_turn(
-                    source, persona_id=persona_id, message=message, earlier=earlier
+                    source,
+                    persona_id=persona_id,
+                    message=message,
+                    earlier=earlier,
+                    watch=watch,
                 )
 
         turn = await _as_user(user_id, prepare)
@@ -310,6 +324,7 @@ def _build_server(
             crisis=turn.fixed_reply is not None,
             instructions=turn.instructions,
             fixed_reply=turn.fixed_reply,
+            memory=turn.memory,
         )
 
     @server.tool(

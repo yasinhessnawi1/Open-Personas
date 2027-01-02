@@ -549,6 +549,13 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A persona you talk to in Claude gets its earlier conversations again.** The connector had room
+  for a much smaller prompt than our own chat, and when it was full it dropped every memory at once.
+  It now uses the size of the chat (`PERSONA_CHAT_PROMPT_TOKENS`) and leaves out the least relevant
+  memory first. A new chat starts with the newest turns. `prepare_turn` has a new field
+  `memory` (`found`, `none`, `unavailable`, and null in a crisis), and a persona that got no memory
+  is no longer told to say that it remembers. For operators: the log says once a day how many turns
+  got no memory although the persona has some, and warns when that jumps. Typed chat is as it was.
 - **A server deploy removes its old images again (R9-509).** Docker 29 no longer lists untagged images
   unless it is asked for all of them, so the clean-up after a deploy found nothing to remove, and the
   disk filled until the nightly backup refused to run.

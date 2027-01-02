@@ -68,7 +68,7 @@ EARLY_RETRIEVE_TOP_K = 8
 #: (alongside similarity) once a conversation is in progress, so the tail of
 #: the previous session surfaces even when the current message is not
 #: semantically near it ("what were we talking about?").
-_MIN_RECENCY = 2
+MIN_RECENCY = 2
 
 #: The RRF constant that joins two searches of the same store (the value every other fusion
 #: in the repo defaults to).
@@ -222,7 +222,7 @@ def _recall_episodic(
     Returns the search itself and what to show of it.
     """
     similar, saw_everything = _query(store, persona_id, user_message, k, own_chat)
-    recent = store.recent(persona_id, min(k, max(_MIN_RECENCY, k // 2))) if recency else []
+    recent = store.recent(persona_id, min(k, max(MIN_RECENCY, k // 2))) if recency else []
     search = EpisodicSearch(
         similar=tuple(similar),
         recent=tuple(recent),

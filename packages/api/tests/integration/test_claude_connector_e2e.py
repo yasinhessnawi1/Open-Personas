@@ -38,7 +38,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
     from pathlib import Path
 
     from persona.schema.conversation import ConversationMessage
@@ -138,6 +138,33 @@ class _NullTurnLog:
         pass
 
 
+class _KnowsTwoTopics:
+    """The test embedder, which knows no meaning, except that these words mean the same.
+
+    So a search finds a memory about a topic among many others, as the real model would. That
+    the real model knows that two sentences mean the same is not tested here.
+    """
+
+    _TOPICS = (("lokaler", "kontor"), ("premises", "office"))
+
+    def __init__(self, plain: HashEmbedder384) -> None:
+        self._plain = plain
+        self.model_name = plain.model_name
+        self.dimension = plain.dimension
+
+    def encode(self, texts: Sequence[str]) -> list[list[float]]:
+        return self._plain.encode([self._topic_of(words) for words in texts])
+
+    def _topic_of(self, words: str) -> str:
+        found = (t[0] for t in self._TOPICS if any(word in words.lower() for word in t))
+        return next(found, words)
+
+
+@pytest.fixture
+def embedder(embedder: HashEmbedder384) -> _KnowsTwoTopics:
+    return _KnowsTwoTopics(embedder)
+
+
 @pytest.fixture
 def app_engine(migrated_engine: Engine) -> Iterator[Engine]:
     app_url = os.environ.get("APP_DATABASE_URL")
@@ -234,10 +261,15 @@ def _save(client: TestClient, user: str = "alice", **changes: Any) -> str:  # no
     return str(result["structuredContent"]["status"])
 
 
-def _instructions(client: TestClient, user: str, message: str = "Where do I live?") -> str:
+def _prepared(client: TestClient, user: str, message: str = "Where do I live?") -> dict[str, Any]:
     result = _call(client, user, "prepare_turn", persona_id=f"p_{user}", message=message)
     assert result["isError"] is False, result
-    return str(result["structuredContent"]["instructions"])
+    answer: dict[str, Any] = result["structuredContent"]
+    return answer
+
+
+def _instructions(client: TestClient, user: str, message: str = "Where do I live?") -> str:
+    return str(_prepared(client, user, message)["instructions"])
 
 
 def _chunks(engine: Engine, persona_id: str) -> list[str]:
@@ -571,3 +603,148 @@ def test_a_consolidation_job_after_connector_turns_asks_no_model_and_charges_not
     )
     consolidate(1)
     assert model.calls > 0
+
+
+# --- what the persona remembers in the next chat -------------------------------------------
+
+_REMEMBERS = "You do remember across conversations"
+
+
+@pytest.fixture(params=["false", "true"], ids=["two paths", "unified recall"])
+def _each_recall(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both ways to recall. The unified one with an open gate, as production runs it."""
+    monkeypatch.setenv("PERSONA_RECALL_UNIFIED_ENABLED", request.param)
+    monkeypatch.setenv("PERSONA_RECALL_RERANK_ENABLED", "false")
+    for limit in ("FLOOR", "MARGIN_FLOOR", "MASS_FLOOR"):
+        monkeypatch.setenv(f"PERSONA_RECALL_ABSTAIN_{limit}", "0")
+
+
+def _save_others(client: TestClient, count: int = 25) -> None:
+    for n in range(count):
+        _save(client, turn_id=f"other{n}", message=f"Small talk {n}.", reply="Yes.", facts=[])
+
+
+@pytest.mark.usefixtures("_each_recall")
+@pytest.mark.parametrize(
+    ("message", "fact", "asked", "answer"),
+    [
+        (
+            "Demo Fjord AS har flyttet til nye lokaler.",
+            "Demo Fjord AS har lokaler i Bod\u00f8.",
+            "Hvilket kontor bruker de n\u00e5?",
+            "Bod\u00f8",
+        ),
+        (
+            "Demo Fjord AS moved to new premises.",
+            "The office of Demo Fjord AS is in Bergen.",
+            "Which premises do they use now?",
+            "Bergen",
+        ),
+    ],
+    ids=["Norwegian", "English"],
+)
+def test_1_a_saved_fact_is_there_in_a_new_chat_asked_in_other_words(
+    client: TestClient, message: str, fact: str, asked: str, answer: str
+) -> None:
+    """1: with 25 newer turns after it, so only the search can bring it."""
+    _save(client, message=message, facts=[fact])
+    _save_others(client)
+    prepared = _prepared(client, "alice", asked)
+    assert answer in prepared["instructions"]
+    assert prepared["memory"] == "found"
+    assert _REMEMBERS in prepared["instructions"]
+
+
+@pytest.mark.usefixtures("_each_recall")
+def test_2_last_time_is_the_newest_turns(client: TestClient) -> None:
+    """2: in a new chat, with more turns than one search reads."""
+    _save_others(client, 30)
+    prepared = _prepared(client, "alice", "What did we talk about last time?")
+    assert "Small talk 29." in prepared["instructions"]
+    assert "Small talk 28." in prepared["instructions"]
+    assert prepared["memory"] == "found"
+
+
+@pytest.mark.usefixtures("_each_recall")
+def test_3_when_recall_raises_the_answer_comes_and_claims_nothing(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3: a memory is there, and reading it fails."""
+    _save(client)
+
+    def broken(*_: object, **__: object) -> list[PersonaChunk]:
+        msg = "the memory cannot be read"
+        raise RuntimeError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(EpisodicStore, "query", broken)
+        patched.setattr(EpisodicStore, "recent", broken)
+        prepared = _prepared(client, "alice")
+    assert prepared["crisis"] is False
+    assert prepared["memory"] == "unavailable"
+    assert "Oslo" not in prepared["instructions"]
+    assert _REMEMBERS not in prepared["instructions"]
+    assert "Do not claim to remember" in prepared["instructions"]
+    assert _prepared(client, "alice")["memory"] == "found"
+
+
+@pytest.mark.usefixtures("_each_recall")
+def test_4_a_new_persona_has_none_and_is_not_pushed_to_remember(client: TestClient) -> None:
+    """4: and another person's memories do not count."""
+    _save(client, "bob")
+    prepared = _prepared(client, "alice", "What did we talk about last time?")
+    assert prepared["memory"] == "none"
+    assert _REMEMBERS not in prepared["instructions"]
+    assert "never invent one" in prepared["instructions"]
+
+
+@pytest.mark.usefixtures("_each_recall")
+def test_5_a_deleted_turn_stays_gone_with_every_fact(
+    client: TestClient, app_engine: Engine, embedder: HashEmbedder384
+) -> None:
+    """5: from the next chat too, and a late retry does not bring it back."""
+    backend = PostgresBackend(engine=app_engine, embedder=embedder)
+    audit = MemoryAuditLogger()
+    _save(client)
+    _save(client, turn_id="t2", message="I like rye bread.", facts=[])
+    assert "Lives in Oslo." in _prepared(client, "alice")["instructions"]
+
+    views = _as_alice(lambda: memory_service.episodic_window(backend, audit, "p_alice")).gists
+    for words, left in (("Oslo", "found"), ("rye bread", "none")):
+        (turn,) = [view for view in views if words in view.text]
+        assert _as_alice(
+            lambda turn=turn: memory_service.episodic_delete(
+                backend,
+                audit,
+                "p_alice",
+                turn.id,
+                rls_engine=app_engine,
+                owner_id="alice",
+                is_gist=True,
+            )
+        )
+        assert _save(client) == "already_saved"
+        for asked in ("Where do I live?", "What did we talk about last time?"):
+            prepared = _prepared(client, "alice", asked)
+            assert prepared["memory"] == left
+            for gone in ("I moved to Oslo.", "Lives in Oslo.", "Moved this year.", words):
+                assert gone not in prepared["instructions"]
+
+
+@pytest.mark.usefixtures("_each_recall")
+def test_6_long_turns_do_not_push_every_memory_out(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """6: one by one in a small prompt, and all of them in one as large as our own chat's."""
+    for n in range(6):
+        _save(client, turn_id=f"t{n}", message=f"Trip {n}. " + "It rained. " * 250, facts=[])
+
+    def standing() -> int:
+        prepared = _prepared(client, "alice")
+        assert prepared["memory"] == "found"
+        return sum(f"Trip {n}." in prepared["instructions"] for n in range(6))
+
+    monkeypatch.delenv("PERSONA_CHAT_PROMPT_TOKENS", raising=False)
+    assert 0 < standing() < 6  # noqa: PLR2004
+    monkeypatch.setenv("PERSONA_CHAT_PROMPT_TOKENS", "16384")
+    assert standing() == 6  # noqa: PLR2004

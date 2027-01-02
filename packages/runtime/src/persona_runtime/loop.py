@@ -74,7 +74,7 @@ from persona_runtime.background import (
     brought_in,
     recalled_in,
 )
-from persona_runtime.cache_friendly import opaque_session_id
+from persona_runtime.cache_friendly import opaque_session_id, prompt_budget
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
 from persona_runtime.errors import (
@@ -107,7 +107,6 @@ from persona_runtime.logging import (
 )
 from persona_runtime.proactive_mcp_gap import build_mcp_gap_question, detect_mcp_gap
 from persona_runtime.proactive_tool_gap import build_tool_gap_question, detect_tool_gap
-from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
 from persona_runtime.retrieval import (
@@ -262,10 +261,7 @@ def _backend_max_tokens(
     """
     value = getattr(backend, "max_tokens", None)
     stated = value if isinstance(value, int) and value > 0 else None
-    if prompt_tokens is None:
-        return stated or DEFAULT_PROMPT_TOKENS + section_tokens
-    wanted = prompt_tokens + section_tokens
-    return wanted if stated is None else min(stated, wanted)
+    return prompt_budget(prompt_tokens, section_tokens=section_tokens, stated=stated)
 
 
 _ROUTING_SUMMARY_AXES: tuple[str, ...] = ("cost", "quality", "latency")

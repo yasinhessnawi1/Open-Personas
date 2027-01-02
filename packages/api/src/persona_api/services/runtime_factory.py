@@ -995,7 +995,13 @@ class RuntimeFactory:
             user_name_provider=parts.user_name_provider,
             unified_recall=parts.unified_recall,
             core_block_provider=parts.core_block_provider,
+            prompt_tokens=self._chat_prompt_tokens(),
         )
+
+    @staticmethod
+    def _chat_prompt_tokens() -> int | None:
+        """The size of a chat prompt here. One place, so chat and the connector cannot differ."""
+        return ChatPromptSettings().tokens
 
     def episodic_store_for(self, persona_id: str) -> EpisodicStore:
         """The episodic store, once the persona is known to be the caller's (else a 404)."""
@@ -1016,6 +1022,7 @@ class RuntimeFactory:
             stores=self._build_stores(),
             crisis_encoder=self._crisis_encoder,
             unified_recall=self._build_unified_recall(copy_id, account_wide=False),
+            prompt_tokens=self._chat_prompt_tokens(),
         )
 
     def shared_episodic_store_for(self, copy_id: str) -> EpisodicStore:
@@ -2568,7 +2575,7 @@ class RuntimeFactory:
             background_reader=(
                 self._build_background_reader(persona_id) if cache_friendly else None
             ),
-            prompt_tokens=ChatPromptSettings().tokens if typed else None,
+            prompt_tokens=self._chat_prompt_tokens() if typed else None,
             # Last: it opens the persona's connections, which the loop closes. Nothing that
             # could still fail comes after it.
             toolbox=await self._build_toolbox(  # type: ignore[arg-type]

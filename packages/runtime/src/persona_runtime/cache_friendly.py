@@ -17,7 +17,14 @@ import hashlib
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-__all__ = ["CacheFriendlyPromptSettings", "ChatPromptSettings", "opaque_session_id"]
+from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
+
+__all__ = [
+    "CacheFriendlyPromptSettings",
+    "ChatPromptSettings",
+    "opaque_session_id",
+    "prompt_budget",
+]
 
 
 class CacheFriendlyPromptSettings(BaseSettings):
@@ -36,6 +43,8 @@ class CacheFriendlyPromptSettings(BaseSettings):
 class ChatPromptSettings(BaseSettings):
     """The size of a typed chat's prompt (``PERSONA_CHAT_PROMPT_*``), with either layout.
 
+    A turn prepared for somebody else's model (:mod:`~persona_runtime.turn_preparer`) has the same.
+
     Attributes:
         tokens: How many tokens the whole prompt may take, instructions included. ``None``
             (the default): :data:`~persona_runtime.prompt.DEFAULT_PROMPT_TOKENS`. A window
@@ -45,6 +54,22 @@ class ChatPromptSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PERSONA_CHAT_PROMPT_", extra="ignore")
 
     tokens: int | None = Field(default=None, ge=1024)
+
+
+def prompt_budget(
+    prompt_tokens: int | None, *, section_tokens: int = 0, stated: int | None = None
+) -> int:
+    """How many tokens a whole prompt may take. One rule for a chat and for a prepared turn.
+
+    Args:
+        prompt_tokens: The operator's size (:attr:`ChatPromptSettings.tokens`), or ``None``.
+        section_tokens: What comes on top of that size or of the default.
+        stated: The window the model's backend states, which stays the upper bound.
+    """
+    if prompt_tokens is None:
+        return stated or DEFAULT_PROMPT_TOKENS + section_tokens
+    wanted = prompt_tokens + section_tokens
+    return wanted if stated is None else min(stated, wanted)
 
 
 def opaque_session_id(conversation_id: str) -> str:

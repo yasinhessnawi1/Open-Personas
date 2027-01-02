@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Iterator  # noqa: TC003 - a fixture annotation
+from datetime import UTC, datetime
 from pathlib import Path  # noqa: TC003 - a fixture annotation
 from types import SimpleNamespace
 from typing import Any
@@ -29,9 +30,12 @@ from _erase_seed import (
 )
 from persona.errors import PersonaNotFoundError
 from persona.recall import core_memory
+from persona.schema.chunks import PersonaChunk
 from persona.schema.persona import Persona
+from persona.stores import EpisodicStore
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.services.runtime_factory import RuntimeFactory
+from persona_runtime.turn_preparer import PreparedTurn  # noqa: TC002 - an annotation
 from sqlalchemy import text
 
 COPY, OWN = PERSONA, SIBLING
@@ -172,3 +176,65 @@ def test_a_copy_never_gets_the_chat_loop_so_no_model_reads_its_memories(
         asyncio.run(factory.build_conversation_loop(COPY))
     said = factory.build_shared_turn_preparer(COPY).prepare(SECRET).instructions or ""
     assert SECRET in said
+
+
+# ----- what a prepared turn holds, through the real factory ------------------------------------
+
+
+@pytest.fixture
+def no_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The unified recall as it is run in production: its gate lets everything through."""
+    for limit in ("FLOOR", "MARGIN_FLOOR", "MASS_FLOOR"):
+        monkeypatch.setenv(f"PERSONA_RECALL_ABSTAIN_{limit}", "0")
+
+
+def _prepare(seeded: Seeded, persona_id: str) -> PreparedTurn:
+    factory = _factory(seeded)
+    build = (
+        factory.build_shared_turn_preparer if persona_id == COPY else factory.build_turn_preparer
+    )
+    return build(persona_id).prepare("Which boat was late?")
+
+
+@pytest.mark.parametrize("persona_id", [OWN, COPY])
+@pytest.mark.usefixtures("no_gate")
+def test_6_a_turn_has_the_room_of_a_chat_on_this_server(
+    seeded: Seeded, persona_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """6: one setting for both, and what does not fit goes one by one. A copy is no exception."""
+    long = " The boat was late again." * 110
+    now = datetime.now(UTC)
+    seeded.memory.upsert(
+        persona_id=persona_id,
+        store_kind="episodic",
+        chunks=[
+            PersonaChunk(id=f"long{n}", text=f"Demo Fjord AS {n}.{long}", created_at=now)
+            for n in range(6)
+        ],
+    )
+
+    def standing() -> int:
+        turn = _prepare(seeded, persona_id)
+        assert turn.memory == "found"
+        return sum(f"Demo Fjord AS {n}." in (turn.instructions or "") for n in range(6))
+
+    monkeypatch.delenv("PERSONA_CHAT_PROMPT_TOKENS", raising=False)
+    assert 0 < standing() < 6  # noqa: PLR2004
+    monkeypatch.setenv("PERSONA_CHAT_PROMPT_TOKENS", "16384")
+    assert standing() == 6  # noqa: PLR2004
+
+
+@pytest.mark.parametrize("persona_id", [OWN, COPY])
+def test_3_a_recall_that_raises_is_said_and_not_hidden(
+    seeded: Seeded, persona_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3: an own persona and a copy."""
+
+    def broken(*_: object, **__: object) -> list[object]:
+        raise RuntimeError
+
+    monkeypatch.setattr(EpisodicStore, "query", broken)
+    monkeypatch.setattr(EpisodicStore, "recent", broken)
+    turn = _prepare(seeded, persona_id)
+    assert turn.memory == "unavailable"
+    assert "You do remember across conversations" not in (turn.instructions or "")
