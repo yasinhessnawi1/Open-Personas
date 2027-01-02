@@ -10,7 +10,8 @@ balances straight to :func:`maybe_auto_topup`, whose own guards decide everythin
 those balances constitute a crossing of the $2 line, whether the caller is a Pro,
 opted-in, active subscriber, and whether a charge fires. The voice process never learns
 what "$2" means, so the rule cannot desync across two processes, and a stale voice build
-can never authorise a charge under an outdated threshold.
+can never authorise a charge under an outdated threshold. One check comes before those
+guards: background work buys no credits for an owner who lifted its limit (R9-418).
 
 Registered ONLY when the Stripe gateway is active (see
 ``worker_root._register_auto_topup_tenant``): community and flag-off boots do not register

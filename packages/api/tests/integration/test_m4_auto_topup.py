@@ -378,7 +378,6 @@ def test_a_background_charge_on_the_real_ledger_queues_one_trigger(
     """From 201 to 196 credits: one job, also when the charge is delivered twice."""
     from persona_api.config import APIConfig, Edition
     from persona_api.editions import build_background_credits_policy
-    from persona_api.services.background_limit import choose_background_limit, has_lifted_limit
 
     uid = "u_r9_418"
     _seed(migrated_engine, uid)
@@ -415,7 +414,23 @@ def test_a_background_charge_on_the_real_ledger_queues_one_trigger(
         ("auto_topup_trigger", 201, 196)
     ]
 
+
+@pytest.mark.parametrize("choice", ["for_good", "this_month"])
+def test_either_way_of_lifting_the_limit_counts(migrated_engine: Engine, choice: str) -> None:
+    """Both let background work use all credits, so for both it must not buy more (R9-418)."""
+    from persona_api.services.background_limit import (
+        choose_background_limit,
+        has_lifted_limit,
+        month_usage,
+    )
+
+    uid = f"u_r9_418_{choice}"
+    _seed(migrated_engine, uid)
     now = datetime.now(UTC)
     assert has_lifted_limit(migrated_engine, user_id=uid, now=now) is False
-    choose_background_limit(migrated_engine, user_id=uid, now=now, enabled=False)
+    if choice == "for_good":
+        choose_background_limit(migrated_engine, user_id=uid, now=now, enabled=False)
+    else:
+        month = month_usage(migrated_engine, user_id=uid, now=now).month
+        choose_background_limit(migrated_engine, user_id=uid, now=now, continue_month=month.start)
     assert has_lifted_limit(migrated_engine, user_id=uid, now=now) is True
