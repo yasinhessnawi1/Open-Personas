@@ -115,14 +115,15 @@ class EmbeddedConnectors:
     async def send_system_email(self, *, to: str, subject: str, text: str) -> bool:
         """Send an email from the product itself; ``False`` when there is no email channel.
 
-        Raises what the email channel raises when the provider refuses it.
+        An answer to it goes to the sender address, not to a persona. Raises what the email
+        channel raises when the provider refuses it.
         """
         from persona_connectors.email.connector import EmailConnector
 
         email = self._bundle.deliverers.get("email")
         if not isinstance(email, EmailConnector):
             return False
-        await email.send_system_email(to=to, subject=subject, text=text)
+        await email.send_system_email(to=to, subject=subject, text=text, answers_to_sender=True)
         return True
 
     def start(self) -> None:

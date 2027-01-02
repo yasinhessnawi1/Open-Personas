@@ -188,11 +188,14 @@ class EmailConnector:
         text: str,
         in_reply_to: str | None = None,
         references: str | None = None,
+        answers_to_sender: bool = False,
     ) -> None:
         """Send a plain system email — the bot speaking, no persona (link-instruction, etc.).
 
         The ``From`` is our product identity (no persona display-name); used by the flow
         transport's ``send_system`` for the link-instruction / no-personas / ``/new`` replies.
+        With ``answers_to_sender`` an answer goes to the sender address, where a person reads
+        it, and not to the inbound one, where a persona would answer.
 
         Raises:
             PostmarkApiError: Postmark refused it. The caller waits, or logs it, as it does
@@ -204,7 +207,7 @@ class EmailConnector:
             to=to,
             subject=subject,
             text_body=text,
-            reply_to=self._reply_to,
+            reply_to=None if answers_to_sender else self._reply_to,
             headers=headers or None,
         )
 

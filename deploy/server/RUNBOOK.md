@@ -1087,8 +1087,9 @@ alert is how you hear of a request.
 The confirmation email needs a sender that is confirmed at Postmark: confirm the domain there (its
 DKIM and Return-Path records in the DNS), then set `PERSONA_CONNECTORS_EMAIL_FROM_ADDRESS` in
 `api.env` and run `bin/compose.sh up -d --no-build --no-deps api` (a plain restart does not read the
-file again). Take an address nobody writes from: mail from the sender address counts as our own and
-is dropped. Until then the page says that no email could be sent.
+file again). Take a mailbox somebody reads: an answer to the confirmation goes there, not to a
+persona. Mail written from that address to a persona counts as our own and is dropped. Until the
+address is set, the page says that no email could be sent.
 
 List what waits, the withdrawals of erased accounts included:
 
