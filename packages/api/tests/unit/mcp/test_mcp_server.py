@@ -99,7 +99,7 @@ class _Factory:
         self.seen: list[str | None] = []
         self.saved: set[str] = set()
 
-    def build_turn_preparer(self, persona_id: str) -> _Factory:
+    def build_turn_preparer(self, persona_id: str, **_: object) -> _Factory:
         self.hook()
         self.seen.append(current_user_id.get())
         if persona_id != "p1":
@@ -110,7 +110,7 @@ class _Factory:
         if message == "crisis":
             return PreparedTurn(fixed_reply="Please call 113.")
         said = f"{current_user_id.get()}:{message}:{len(earlier)}"
-        return PreparedTurn(instructions=said, memory="none")
+        return PreparedTurn(instructions=said, memory="none", recall_failed=True)
 
     def recent(self, persona_id: str, limit: int) -> list[Any]:  # noqa: ARG002
         return []

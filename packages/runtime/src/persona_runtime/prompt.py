@@ -579,11 +579,15 @@ class GraphContext(BaseModel):
     An empty bundle renders nothing → byte-identical Phase-1 prompt
     (criterion 9): the graph is additive presence, invisible until there is
     knowledge.
+
+    ``failed`` says that it is empty because reading the graph raised an error. It is
+    never rendered; only a prepared turn reads it (:mod:`~persona_runtime.prepared_recall`).
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     items: tuple[GraphKnowledgeItem, ...] = ()
+    failed: bool = False
 
 
 #: Version of the graph usage-guidance artifact (D-K3-5, Spec 10 discipline).

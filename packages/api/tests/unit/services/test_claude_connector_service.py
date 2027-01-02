@@ -69,7 +69,7 @@ class _Factory:
     def episodic_store_for(self, persona_id: str) -> _Store:  # noqa: ARG002
         return self.store
 
-    def build_turn_preparer(self, persona_id: str) -> _Factory:  # noqa: ARG002
+    def build_turn_preparer(self, persona_id: str, **_: object) -> _Factory:  # noqa: ARG002
         return self
 
     def prepare(self, message: str, earlier: Sequence[tuple[str, str]]) -> PreparedTurn:

@@ -663,7 +663,9 @@ def test_a_copy_says_what_it_remembers_too(
         monkeypatch.setenv(f"PERSONA_RECALL_ABSTAIN_{limit}", "0")
 
     def memory() -> str:
-        turn = world.tool(ANN, "prepare_turn", persona_id=world.copies[ANN], message="And?")
+        # The words of a memory itself: the test embedder puts other words as often below zero,
+        # where the unified recall holds them back.
+        turn = world.tool(ANN, "prepare_turn", persona_id=world.copies[ANN], message="ANNS fact")
         return str(turn["structuredContent"]["memory"])
 
     world.save(BEN, world.copies[BEN], "BENS")

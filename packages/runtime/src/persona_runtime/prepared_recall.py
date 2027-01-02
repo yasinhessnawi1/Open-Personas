@@ -121,10 +121,13 @@ def recall_for_prepared_turn(
     def graph(query: str) -> GraphContext:
         assert graph_retrieval is not None
         try:
-            return graph_retrieval(query)
+            found = graph_retrieval(query)
         except Exception as exc:  # noqa: BLE001 - the answer must still come
             failures.add(exc)
             return GraphContext()
+        # A wrapper that caught the error itself says so, and has logged it.
+        failures.any = failures.any or found.failed
+        return found
 
     def unified(query: str) -> UnifiedProjection:
         assert unified_recall is not None

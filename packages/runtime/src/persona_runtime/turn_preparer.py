@@ -68,6 +68,8 @@ class PreparedTurn(BaseModel):
             because nothing of what was found had room. The summary of the person is in the
             instructions in all three cases when there is one, and does not count: it is always
             there, and holds no conversation.
+        recall_failed: A search of the memory raised an error, also when another one still
+            found something. For our own count, not for the caller.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -75,6 +77,7 @@ class PreparedTurn(BaseModel):
     instructions: str | None = None
     fixed_reply: str | None = None
     memory: MemoryState | None = None
+    recall_failed: bool = False
 
 
 class TurnPreparer:
@@ -159,7 +162,9 @@ class TurnPreparer:
             safety_directive=verdict.soft_directive,
             user_name=self._user_name_provider() if self._user_name_provider else None,
         )
-        return PreparedTurn(instructions=instructions, memory=state(held))
+        return PreparedTurn(
+            instructions=instructions, memory=state(held), recall_failed=recalled.failed
+        )
 
 
 def _holds_memory(context: RetrievedContext) -> bool:

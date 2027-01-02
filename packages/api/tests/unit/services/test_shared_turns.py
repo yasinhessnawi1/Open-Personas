@@ -38,14 +38,14 @@ class _Factory:
         self.taken: list[Persona] = []
         self.fail = False
 
-    def build_turn_preparer(self, persona_id: str) -> Any:  # noqa: ANN401
+    def build_turn_preparer(self, persona_id: str, **_: object) -> Any:  # noqa: ANN401
         return ("own", persona_id)
 
     def episodic_store_for(self, persona_id: str) -> Any:  # noqa: ANN401
         return ("own", persona_id)
 
-    def build_shared_turn_preparer(self, copy_id: str) -> Any:  # noqa: ANN401
-        return ("shared", copy_id)
+    def build_shared_turn_preparer(self, copy_id: str, *, own_turns: object = ()) -> Any:  # noqa: ANN401
+        return ("shared", copy_id, own_turns)
 
     def shared_episodic_store_for(self, copy_id: str) -> Any:  # noqa: ANN401
         return ("shared", copy_id)
@@ -94,7 +94,11 @@ def test_a_copy_is_taken_over_once_and_uses_the_shared_doors(
 ) -> None:
     for _ in range(2):
         with turns.source_for(MEMBER, copy_id) as source:
-            assert source.build_turn_preparer(copy_id) == ("shared", copy_id)
+            assert source.build_turn_preparer(copy_id, own_turns={"t"}) == (
+                "shared",
+                copy_id,
+                {"t"},
+            )
             assert source.episodic_store_for(copy_id) == ("shared", copy_id)
     [taken] = factory.taken
     assert (taken.persona_id, taken.owner_id) == (copy_id, MEMBER)

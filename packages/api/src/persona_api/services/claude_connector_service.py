@@ -30,7 +30,9 @@ import hashlib
 import json
 import re
 import unicodedata
+from contextlib import suppress
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
@@ -46,7 +48,7 @@ from persona_api.services import persona_service
 from persona_api.services.conversation_memory_forget import is_forgotten
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
     from persona.stores.episodic import EpisodicStore
     from persona_runtime.turn_preparer import PreparedTurn, TurnPreparer
@@ -84,7 +86,9 @@ class EmptyTextError(ValueError):
 class TurnSource(Protocol):
     """The two things this needs from ``RuntimeFactory``. Both 404 on a persona not the caller's."""
 
-    def build_turn_preparer(self, persona_id: str) -> TurnPreparer: ...
+    def build_turn_preparer(
+        self, persona_id: str, *, own_turns: Collection[str] = ()
+    ) -> TurnPreparer: ...
 
     def episodic_store_for(self, persona_id: str) -> EpisodicStore: ...
 
@@ -106,16 +110,40 @@ def prepare_turn(
 ) -> PreparedTurn:
     """The instructions for one message, or the crisis gate's fixed reply. Reads only.
 
-    ``watch`` counts the turns that got no memory although the persona has some.
+    What was already saved of this chat is not recalled: ``earlier`` has it. ``watch`` counts
+    the turns that got no memory although the persona has some, and those with a failed search.
     """
     turns = [(role, _printable(text)) for role, text in earlier]
-    turn = factory.build_turn_preparer(persona_id).prepare(_required(_printable(message)), turns)
+    own = _own_turns(turns)
+    preparer = factory.build_turn_preparer(persona_id, own_turns=own)
+    turn = preparer.prepare(_required(_printable(message)), turns)
+
+    def has_memories() -> bool:
+        newest = factory.episodic_store_for(persona_id).recent(persona_id, 2 * len(own) + 1)
+        return any(chunk.text not in own for chunk in newest)
+
     if watch is not None:
-        watch.saw(
-            turn.memory,
-            has_memories=lambda: bool(factory.episodic_store_for(persona_id).recent(persona_id, 1)),
-        )
+        watch.saw(turn.memory, failed=turn.recall_failed, has_memories=has_memories)
     return turn
+
+
+def _own_turns(
+    earlier: Sequence[tuple[Literal["user", "assistant"], str]],
+) -> frozenset[str]:
+    """The finished turns of this chat, as :func:`save_turn` stores them."""
+    found = set()
+    for (asked_by, asked), (answered_by, answer) in pairwise(earlier):
+        if (asked_by, answered_by) == ("user", "assistant"):
+            with suppress(EmptyTextError):  # such a turn cannot be saved
+                found.add(_turn_text(asked, answer))
+    return frozenset(found)
+
+
+def _turn_text(message: str, reply: str) -> str:
+    """One turn as it is stored: no blank lines, and feeling tags as emoji, as in our own chat."""
+    said = _required(_no_blank_lines(message))
+    answered = _required(_no_blank_lines(convert_text(reply)))
+    return f"USER: {said}\nASSISTANT: {answered}"
 
 
 def save_turn(
@@ -160,11 +188,9 @@ def save_turn(
             ),
         )
 
-    # The feeling tags become emoji, as in our own chat.
-    said = _required(_no_blank_lines(message))
-    answered = _required(_no_blank_lines(convert_text(reply)))
-    body = f"USER: {said}\nASSISTANT: {answered}"
-    chunks = [chunk("", body, WriteSource.SYSTEM, CLAUDE_CONNECTOR_CHUNK_SOURCE)]
+    chunks = [
+        chunk("", _turn_text(message, reply), WriteSource.SYSTEM, CLAUDE_CONNECTOR_CHUNK_SOURCE)
+    ]
     for n, fact in enumerate(facts):
         line = _required(" ".join(_printable(fact).split()))
         chunks.append(chunk(f"_{n}", line, WriteSource.PERSONA_SELF, CLAUDE_CONNECTOR_FACT_SOURCE))

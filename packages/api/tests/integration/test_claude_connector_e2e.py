@@ -8,6 +8,7 @@ that fail the test when anything asks them for an answer.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -143,7 +144,13 @@ class _KnowsTwoTopics:
 
     So a search finds a memory about a topic among many others, as the real model would. That
     the real model knows that two sentences mean the same is not tested here.
+
+    All vectors also share one direction. Two texts of the plain embedder are as often a little
+    below zero as above it, and below zero the gate of the unified recall holds them back even
+    when it is open. The real model puts any two sentences above zero.
     """
+
+    _SHARED = 0.5
 
     _TOPICS = (("lokaler", "kontor"), ("premises", "office"))
 
@@ -153,7 +160,13 @@ class _KnowsTwoTopics:
         self.dimension = plain.dimension
 
     def encode(self, texts: Sequence[str]) -> list[list[float]]:
-        return self._plain.encode([self._topic_of(words) for words in texts])
+        plain = self._plain.encode([self._topic_of(words) for words in texts])
+        return [self._with_shared(vector) for vector in plain]
+
+    def _with_shared(self, vector: list[float]) -> list[float]:
+        moved = [vector[0] + self._SHARED, *vector[1:]]
+        length = math.sqrt(sum(x * x for x in moved))
+        return [x / length for x in moved]
 
     def _topic_of(self, words: str) -> str:
         found = (t[0] for t in self._TOPICS if any(word in words.lower() for word in t))
@@ -729,6 +742,35 @@ def test_5_a_deleted_turn_stays_gone_with_every_fact(
             assert prepared["memory"] == left
             for gone in ("I moved to Oslo.", "Lives in Oslo.", "Moved this year.", words):
                 assert gone not in prepared["instructions"]
+
+
+@pytest.mark.usefixtures("_each_recall")
+def test_the_open_chat_is_not_an_earlier_conversation(client: TestClient) -> None:
+    """The second message of a new persona's first chat, with text that a save cleans."""
+    message, reply = "I moved to Oslo.\n\nIt is cold.", "{{#happy}} Welcome!\n\nTell me more."
+    _save(client, message=message, reply=reply)
+    earlier = [{"role": "user", "content": message}, {"role": "assistant", "content": reply}]
+
+    def prepared() -> dict[str, Any]:
+        result = _call(
+            client,
+            "alice",
+            "prepare_turn",
+            persona_id="p_alice",
+            message="And now?",
+            earlier_turns=earlier,
+        )
+        answer: dict[str, Any] = result["structuredContent"]
+        return answer
+
+    first = prepared()
+    assert first["memory"] == "none"
+    assert "Oslo" not in first["instructions"]
+    _save(client, conversation_id="c0", turn_id="t0", message="I like rye bread.", facts=[])
+    second = prepared()
+    assert second["memory"] == "found"
+    assert "rye bread" in second["instructions"]
+    assert "Oslo" not in second["instructions"]
 
 
 @pytest.mark.usefixtures("_each_recall")

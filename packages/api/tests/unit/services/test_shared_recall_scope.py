@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator  # noqa: TC003 - a fixture annotation
+from collections.abc import Callable, Iterator  # noqa: TC003 - fixture annotations
 from datetime import UTC, datetime
 from pathlib import Path  # noqa: TC003 - a fixture annotation
 from types import SimpleNamespace
@@ -28,13 +28,16 @@ from _erase_seed import (
     chunk,
     legacy_edition,
 )
+from loguru import logger as loguru_logger
 from persona.errors import PersonaNotFoundError
 from persona.recall import core_memory
 from persona.schema.chunks import PersonaChunk
 from persona.schema.persona import Persona
 from persona.stores import EpisodicStore
 from persona_api.middleware.rls_context import current_user_id
+from persona_api.services import claude_connector_service as service
 from persona_api.services.runtime_factory import RuntimeFactory
+from persona_api.services.shared_turns import _CopyTurns
 from persona_runtime.turn_preparer import PreparedTurn  # noqa: TC002 - an annotation
 from sqlalchemy import text
 
@@ -238,3 +241,118 @@ def test_3_a_recall_that_raises_is_said_and_not_hidden(
     turn = _prepare(seeded, persona_id)
     assert turn.memory == "unavailable"
     assert "You do remember across conversations" not in (turn.instructions or "")
+
+
+def test_3_a_failed_graph_search_reaches_the_prepared_turn(
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3: through the factory's own wrapper, which catches the error before the preparer does."""
+    monkeypatch.setattr(EpisodicStore, "query", lambda *_, **__: [])
+    monkeypatch.setattr(EpisodicStore, "recent", lambda *_: [])
+    graph = _Graph()
+    lines: list[str] = []
+    sink = loguru_logger.add(lambda line: lines.append(str(line)), level="DEBUG")
+    try:
+        turn = _factory(seeded, graph).build_turn_preparer(OWN).prepare("my private question")
+    finally:
+        loguru_logger.remove(sink)
+    assert graph.touched
+    assert turn.memory == "unavailable"
+    assert turn.recall_failed is True
+    logged = "".join(lines)
+    assert "RuntimeError" in logged
+    assert "the graph was asked for" not in logged
+    assert "my private question" not in logged
+
+
+_ASKED = "I moved to Bergen.\r\n\r\nIt rains a lot."
+_ANSWERED = "{{#happy}} Lovely!\n\n\nTell me more."
+
+
+@pytest.fixture
+def connector(seeded: Seeded, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
+    """Save and prepare through the service, for the own persona or the copy, with no memories."""
+
+    def insert_once(*, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> bool:
+        seeded.memory.upsert(persona_id=persona_id, store_kind=store_kind, chunks=chunks)
+        return True
+
+    # Chroma has no such write. One that always writes is enough for turns that are all new.
+    monkeypatch.setattr(seeded.memory, "insert_once", insert_once, raising=False)
+    # Nothing is deleted here, and this database has no table for the marks.
+    monkeypatch.setattr(service, "is_forgotten", lambda *_, **__: False)
+    factory = _factory(seeded)
+
+    def source(persona_id: str) -> Any:  # noqa: ANN401
+        EpisodicStore(backend=seeded.memory, audit_logger=seeded.audit).delete(persona_id)
+        return _CopyTurns(factory) if persona_id == COPY else factory
+
+    def save(turns: Any, persona_id: str, turn: str, asked: str, answered: str) -> None:  # noqa: ANN401
+        assert service.save_turn(
+            turns,
+            engine=seeded.engine,
+            owner_id=OWNER,
+            persona_id=persona_id,
+            conversation_id="c",
+            turn_id=turn,
+            message=asked,
+            reply=answered,
+            facts=[f"Fact {turn} number {n}." for n in range(3)],
+        )
+
+    return lambda persona_id: (source(persona_id), save)
+
+
+@pytest.mark.parametrize("persona_id", [OWN, COPY])
+@pytest.mark.usefixtures("no_gate")
+def test_the_open_chat_is_not_an_earlier_conversation(
+    connector: Callable[..., Any], persona_id: str
+) -> None:
+    """Its saved turns and their facts stay out, and give their places to other memories."""
+    turns, save = connector(persona_id)
+    counted: list[tuple[str | None, bool]] = []
+
+    def saw(memory: str | None, *, failed: bool, has_memories: Callable[[], bool]) -> None:
+        assert failed is False
+        counted.append((memory, has_memories()))
+
+    watch = SimpleNamespace(saw=saw)
+
+    def prepare(earlier: list[tuple[str, str]]) -> PreparedTurn:
+        return service.prepare_turn(
+            turns,
+            persona_id=persona_id,
+            message="And where do I live now?",
+            earlier=earlier,  # type: ignore[arg-type]
+            watch=watch,  # type: ignore[arg-type]
+        )
+
+    chat = [(_ASKED, _ANSWERED), *((f"Question {n}", f"Answer {n}") for n in range(8))]
+    earlier = [line for a, b in chat for line in (("user", a), ("assistant", b))]
+    for n, (asked, answered) in enumerate(chat):
+        save(turns, persona_id, f"own{n}", asked, answered)
+
+    alone = prepare(earlier)
+    assert alone.memory == "none"
+    assert "From earlier conversations" not in (alone.instructions or "")
+    assert counted == [("none", False)], "and it is not counted as a turn that missed something"
+
+    save(turns, persona_id, "other", "I keep bees.", "Nice.")
+    beside = prepare(earlier)
+    assert beside.memory == "found"
+    assert "I keep bees." in (beside.instructions or "")
+    assert "Fact own" not in (beside.instructions or "")
+    assert "I moved to Bergen." not in (beside.instructions or "")
+
+    # In a new chat the same turns are earlier conversations.
+    assert "From earlier conversations" in (prepare([]).instructions or "")
+
+
+@pytest.mark.usefixtures("no_gate")
+def test_another_chats_turn_with_the_same_question_stays(connector: Callable[..., Any]) -> None:
+    turns, save = connector(OWN)
+    save(turns, OWN, "other", "Hi", "Good to see you, the boat is ready.")
+    turn = service.prepare_turn(
+        turns, persona_id=OWN, message="And?", earlier=[("user", "Hi"), ("assistant", "Hello")]
+    )
+    assert "the boat is ready" in (turn.instructions or "")

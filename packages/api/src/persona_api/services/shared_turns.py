@@ -46,7 +46,7 @@ from persona_api.services.shared_definition import (
 from persona_api.services.shared_persona_service import answered_sensitive_data, list_shared_with
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Collection, Iterator, Sequence
 
     from persona.schema.persona import Persona
     from persona.stores.episodic import EpisodicStore
@@ -63,7 +63,9 @@ _ROUNDS = 5
 class TurnFactory(TurnSource, Protocol):
     """What this needs from ``RuntimeFactory``."""
 
-    def build_shared_turn_preparer(self, copy_id: str) -> TurnPreparer: ...
+    def build_shared_turn_preparer(
+        self, copy_id: str, *, own_turns: Collection[str] = ()
+    ) -> TurnPreparer: ...
 
     def shared_episodic_store_for(self, copy_id: str) -> EpisodicStore: ...
 
@@ -87,8 +89,10 @@ class _CopyTurns:
     def __init__(self, factory: TurnFactory) -> None:
         self._factory = factory
 
-    def build_turn_preparer(self, persona_id: str) -> TurnPreparer:
-        return self._factory.build_shared_turn_preparer(persona_id)
+    def build_turn_preparer(
+        self, persona_id: str, *, own_turns: Collection[str] = ()
+    ) -> TurnPreparer:
+        return self._factory.build_shared_turn_preparer(persona_id, own_turns=own_turns)
 
     def episodic_store_for(self, persona_id: str) -> EpisodicStore:
         return self._factory.shared_episodic_store_for(persona_id)
