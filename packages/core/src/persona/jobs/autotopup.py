@@ -48,7 +48,8 @@ class AutoTopupPayload(JobPayload):
         old_balance: The balance BEFORE the deduct that prompted this trigger.
         new_balance: The balance after it.
         source: The surface that observed the crossing (``voice``), for attribution in
-            logs. It never affects the decision.
+            logs. The api reads one value of it: ``background`` buys nothing for an owner who
+            lifted their limit for background work (R9-418).
         call_id: The call the crossing happened on. Part of the idempotency identity, so
             one crossing on one call enqueues once no matter how many times the meter
             re-fires.

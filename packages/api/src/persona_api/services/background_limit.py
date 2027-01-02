@@ -74,6 +74,8 @@ __all__ = [
     "always_open",
     "catch_up_at",
     "choose_background_limit",
+    "has_lifted_limit",
+    "is_background_reason",
     "is_background_step",
     "month_usage",
     "month_window",
@@ -503,6 +505,17 @@ def choose_background_limit(
     with rls_connection(rls_engine, user_id) as conn:
         if _account(conn, user_id=user_id, now=now).limit_lifted:
             release_held_on(conn, user_id, now=now, due_after=now + CATCH_UP_WITHIN)
+
+
+def is_background_reason(reason: str) -> bool:
+    """Whether a ledger reason is one of background work."""
+    return LEDGER_GROUPS.get(_source(reason)) is LedgerGroup.BACKGROUND
+
+
+def has_lifted_limit(rls_engine: Engine, *, user_id: str, now: datetime) -> bool:
+    """Whether the person lets background work go on whatever it used, now or this month."""
+    with rls_connection(rls_engine, user_id) as conn:
+        return _account(conn, user_id=user_id, now=now).limit_lifted
 
 
 def is_background_step(

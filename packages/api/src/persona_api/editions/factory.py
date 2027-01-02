@@ -16,6 +16,7 @@ from persona_api.config import Edition
 from persona_api.editions.credits_policy import (
     CreditsPolicy,
     MeteredCreditsPolicy,
+    ReportingCreditsPolicy,
     UnlimitedCreditsPolicy,
 )
 from persona_api.editions.owner_resolver import (
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from persona_api.services.background_limit import BackgroundGate, HeldUntil, MayStart
 
 __all__ = [
+    "build_background_credits_policy",
     "build_background_gate",
     "build_background_hold",
     "build_credits_policy",
@@ -68,6 +70,47 @@ def build_credits_policy(config: APIConfig) -> CreditsPolicy:
             daily_cap=config.credits_max_per_day, background_limit=has_background_limit(config)
         )
     return UnlimitedCreditsPolicy()
+
+
+def build_background_credits_policy(config: APIConfig, *, rls_engine: Engine) -> CreditsPolicy:
+    """The credits policy of work that no open chat or page waits for (R9-418).
+
+    The same policy, and a charge that takes a balance below the auto-top-up line reports it.
+    Only where payments are on, because without them no worker takes the reported job, and only
+    where background work has a limit: the owner allowed it to start a purchase on that
+    condition (D-OWNER-12-27-d).
+    """
+    if not (has_background_limit(config) and config.stripe_billing_active()):
+        return build_credits_policy(config)
+    # Here and not above: the queue and the billing package import this package.
+    from persona_api.billing.topup_trigger import (  # noqa: PLC0415
+        ASKED_FOR_SOURCE,
+        BACKGROUND_SOURCE,
+        crosses_auto_topup_line,
+        queue_topup_trigger,
+    )
+    from persona_api.jobs.queue import JobQueue  # noqa: PLC0415
+    from persona_api.services.background_limit import is_background_reason  # noqa: PLC0415
+
+    queue = JobQueue(rls_engine)
+    background = queue_topup_trigger(queue, source=BACKGROUND_SOURCE)
+    asked_for = queue_topup_trigger(queue, source=ASKED_FOR_SOURCE)
+
+    def report(
+        *, user_id: str, reason: str, billing_key: str, old_balance: int, new_balance: int
+    ) -> None:
+        if crosses_auto_topup_line(old_balance, new_balance):
+            trigger = background if is_background_reason(reason) else asked_for
+            trigger(
+                owner_id=user_id,
+                job_id=billing_key,
+                old_balance=old_balance,
+                new_balance=new_balance,
+            )
+
+    return ReportingCreditsPolicy(
+        daily_cap=config.credits_max_per_day, background_limit=True, report=report
+    )
 
 
 def has_background_limit(config: APIConfig) -> bool:

@@ -78,6 +78,7 @@ from persona_api.approvals.record import UnrecordedApprovals
 from persona_api.config import Edition
 from persona_api.db.audit_factory import build_audit_logger, build_tool_audit_logger
 from persona_api.editions.factory import (
+    build_background_credits_policy,
     build_background_gate,
     build_background_hold,
     build_credits_policy,
@@ -438,6 +439,11 @@ def build_worker_registry(
                 bucket_seconds=graph_settings.consolidation_bucket_seconds,
             )
 
+    # R9-418: nobody looks at the balance after these charges, so the ledger reports the one
+    # that takes it below the auto-top-up line. The person's picture (avatar) and the spoken
+    # ask keep the plain policy: the second one reports its own charge.
+    background_credits = build_background_credits_policy(config, rls_engine=rls_engine)
+
     register_synthesis_handler(
         registry,
         runner=synthesizer,
@@ -446,7 +452,7 @@ def build_worker_registry(
         queue=JobQueue(rls_engine),
         held_until=background_held_until,
         # Spec M3 (T5): owner-billed extractor cost, idempotent + fail-soft.
-        credits_policy=build_credits_policy(config),
+        credits_policy=background_credits,
         rls_engine=rls_engine,
         cost_source=(runtime_factory.metadata_resolver if runtime_factory is not None else None),
         floor=config.agentic_credit_floor,
@@ -478,7 +484,7 @@ def build_worker_registry(
         generator=build_title_refresh_generator(title_backend),
         event_channel=event_channel,
         # Spec M3 (T5): owner-billed title model call, idempotent + fail-soft.
-        credits_policy=build_credits_policy(config),
+        credits_policy=background_credits,
         rls_engine=rls_engine,
         cost_source=(runtime_factory.metadata_resolver if runtime_factory is not None else None),
         floor=config.agentic_credit_floor,
@@ -532,7 +538,7 @@ def build_worker_registry(
             event_channel=event_channel,
             # Spec M3 (T5): owner-billed extraction model call AND sandbox render,
             # idempotent + fail-soft.
-            credits_policy=build_credits_policy(config),
+            credits_policy=background_credits,
             rls_engine=rls_engine,
             cost_source=(
                 runtime_factory.metadata_resolver if runtime_factory is not None else None
@@ -591,7 +597,7 @@ def build_worker_registry(
             queue=JobQueue(rls_engine),
             held_until=background_held_until,
             # Spec M3 (T5): owner-billed summarizer cost, idempotent + fail-soft.
-            credits_policy=build_credits_policy(config),
+            credits_policy=background_credits,
             rls_engine=rls_engine,
             cost_source=(
                 runtime_factory.metadata_resolver if runtime_factory is not None else None
@@ -652,7 +658,7 @@ def build_worker_registry(
             runnable_guard=kill_switch,
             # Spec M3 (T4b): owner-billed leg billing — the same edition policy the
             # chat/run paths use; the per-leg floor from config.
-            credits_policy=build_credits_policy(config),
+            credits_policy=background_credits,
             agentic_floor=config.agentic_credit_floor,
             # Spec W1 (T12): the continuity window, from the knob .env.example has
             # documented since A2 and nothing read until now.
@@ -848,7 +854,7 @@ def build_worker_registry(
                 held_batch=pipeline,
                 pause_check=may_not_speak_first,
                 # Spec M3 (T5b): owner-billed scan cost, idempotent + fail-soft.
-                credits_policy=build_credits_policy(config),
+                credits_policy=background_credits,
                 rls_engine=rls_engine,
                 cost_source=(
                     runtime_factory.metadata_resolver if runtime_factory is not None else None
@@ -867,7 +873,7 @@ def build_worker_registry(
                 },
                 dial_reader=_dial_reader,
                 pause_check=may_not_speak_first,
-                credits_policy=build_credits_policy(config),
+                credits_policy=background_credits,
                 rls_engine=rls_engine,
                 cost_source=(
                     runtime_factory.metadata_resolver if runtime_factory is not None else None
@@ -913,7 +919,7 @@ def build_worker_registry(
                 # R9-317 item 5: the producer and the grounding judge are owner-billed on
                 # the scan's policy, engine and pricing, with no minimum (D-ORCH-12-08-b),
                 # behind the scan's own pause and dial gates (no spend when either is off).
-                credits_policy=build_credits_policy(config),
+                credits_policy=background_credits,
                 rls_engine=rls_engine,
                 cost_source=(
                     runtime_factory.metadata_resolver if runtime_factory is not None else None
@@ -1536,9 +1542,9 @@ def _register_delegated_turn_tenant(
     to an open tab live and on the connector channel, the reach the task-leg tenant's
     notifiers already have. ``None`` for either is the persist-only / web-only floor.
     """
+    from persona_api.billing.topup_trigger import queue_topup_trigger
     from persona_api.config import Edition
     from persona_api.jobs.handlers.delegated_turn import (
-        queue_topup_trigger,
         register_delegated_turn_handler,
     )
     from persona_api.services.task_origination_composition import (

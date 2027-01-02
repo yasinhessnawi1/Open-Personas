@@ -34,20 +34,17 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from persona.billing import PlanCode
 from persona.errors import CreditsExhaustedError
 from persona.jobs import (
-    AUTO_TOPUP_JOB_TYPE,
     DELEGATED_TURN_JOB_TYPE,
     LONG_LEASE,
     DelegatedTurnPayload,
     JobTypeSpec,
     RetryPolicy,
-    auto_topup_idempotency_key,
     delegated_turn_idempotency_key,
-    make_auto_topup_payload,
 )
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation, ConversationMessage
@@ -57,6 +54,7 @@ from persona_runtime.task_origination import ContractDraft, build_task_originate
 from sqlalchemy import insert, select, text
 
 from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
+from persona_api.billing.topup_trigger import crosses_auto_topup_line
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.services import audit_service
@@ -70,7 +68,7 @@ if TYPE_CHECKING:
     from persona.jobs import JobContext, JobRegistry
     from sqlalchemy import Engine
 
-    from persona_api.jobs.queue import JobQueue
+    from persona_api.billing.topup_trigger import TopupTrigger
     from persona_api.services.runtime_factory import RuntimeFactory
     from persona_api.services.task_steering_service import TaskSteeringService
     from persona_api.services.turn_charge import TurnCharger
@@ -78,9 +76,6 @@ if TYPE_CHECKING:
 __all__ = [
     "DelegatedTurnHandler",
     "DelegatedTurnOutcome",
-    "TopupTrigger",
-    "crosses_auto_topup_line",
-    "queue_topup_trigger",
     "register_delegated_turn_handler",
 ]
 
@@ -94,8 +89,6 @@ _MODALITY = "voice_delegated"
 #: Deterministic user-before-assistant ordering offset (mirrors the V9 transcript writer).
 _ONE_MICROSECOND = timedelta(microseconds=1)
 #: R9-315: the outcome of a delegated turn refused for an empty balance (chat's 402 copy).
-#: The ``source`` a delegated charge's auto-top-up trigger names (log attribution only).
-_TOPUP_SOURCE = "delegated_turn"
 _OUT_OF_CREDITS = f"I couldn't do that, so nothing was changed. {CREDITS_EXHAUSTED_DETAIL}"
 
 
@@ -648,49 +641,6 @@ class DelegatedTurnHandler:
         except Exception:  # noqa: BLE001 — a name lookup must never break the delegated turn
             _log.warning("delegated-turn persona name lookup failed persona={p}", p=persona_id)
         return persona_id
-
-
-class TopupTrigger(Protocol):
-    """Enqueues the auto-top-up evaluation for a balance crossing (Spec M5)."""
-
-    def __call__(self, *, owner_id: str, job_id: str, old_balance: int, new_balance: int) -> None:
-        """Enqueue one trigger for this job's crossing."""
-        ...
-
-
-def crosses_auto_topup_line(old_balance: int, new_balance: int) -> bool:
-    """Whether a charge took the balance across the auto-top-up line (``maybe_auto_topup``'s)."""
-    from persona_api.billing.autotopup import AUTO_TOPUP_THRESHOLD_CREDITS  # noqa: PLC0415
-
-    return old_balance >= AUTO_TOPUP_THRESHOLD_CREDITS > new_balance
-
-
-def queue_topup_trigger(queue: JobQueue) -> TopupTrigger:
-    """The auto-top-up enqueue a delegated charge uses: voice's job, from the api side.
-
-    The same canonical payload and key voice's ``enqueue_auto_topup`` writes (``persona.jobs``
-    ``make_auto_topup_payload`` / ``auto_topup_idempotency_key``), with the job id standing in
-    for voice's call id and turn 0, so a retried job enqueues one trigger. The api worker's
-    ``auto_topup_trigger`` tenant then decides eligibility and charges; this never calls
-    Stripe.
-    """
-
-    def _trigger(*, owner_id: str, job_id: str, old_balance: int, new_balance: int) -> None:
-        trigger = make_auto_topup_payload(
-            old_balance=old_balance,
-            new_balance=new_balance,
-            source=_TOPUP_SOURCE,
-            call_id=job_id,
-            turn_seq=0,
-        )
-        queue.enqueue(
-            type=AUTO_TOPUP_JOB_TYPE,
-            owner_id=owner_id,
-            payload=trigger.model_dump(),
-            idempotency_key=auto_topup_idempotency_key(trigger),
-        )
-
-    return _trigger
 
 
 def _served_identity(served: object | None, events: list[dict[str, object]]) -> tuple[str, str]:

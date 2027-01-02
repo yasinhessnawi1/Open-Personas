@@ -549,6 +549,11 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **Automatic top-up also starts after background work (R9-418).** It started only when a chat, a
+  picture or a call took the balance below 2 dollars. When a routine, a task or a memory job did,
+  nothing started, and no later charge counted as the crossing. Now that charge starts it too, where
+  `PERSONA_BACKGROUND_LIMIT_ENABLED` and payments are both on. Background work does not buy credits
+  for somebody who lifted their limit for background work.
 - **The server can use the many-language memory search (R9-504).** The numbers it is compared with
   came from another arm64 machine, up to 0.02 away, so the check refused the server. They now come
   from the server, and CI compares its own machine with that machine's earlier numbers.

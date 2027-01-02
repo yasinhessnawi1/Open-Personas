@@ -10,7 +10,8 @@ balances straight to :func:`maybe_auto_topup`, whose own guards decide everythin
 those balances constitute a crossing of the $2 line, whether the caller is a Pro,
 opted-in, active subscriber, and whether a charge fires. The voice process never learns
 what "$2" means, so the rule cannot desync across two processes, and a stale voice build
-can never authorise a charge under an outdated threshold.
+can never authorise a charge under an outdated threshold. One check comes before those
+guards: background work buys no credits for an owner who lifted its limit (R9-418).
 
 Registered ONLY when the Stripe gateway is active (see
 ``worker_root._register_auto_topup_tenant``): community and flag-off boots do not register
@@ -20,6 +21,7 @@ byte-identical to a pre-M5 worker (D-M5-24).
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from persona.jobs import (
@@ -33,6 +35,8 @@ from persona.jobs import (
 from persona.logging import get_logger
 
 from persona_api.billing.autotopup import AutoTopupOutcome, maybe_auto_topup
+from persona_api.billing.topup_trigger import BACKGROUND_SOURCE
+from persona_api.services.background_limit import has_lifted_limit
 
 if TYPE_CHECKING:
     from persona.jobs import JobContext, JobRegistry
@@ -74,6 +78,16 @@ class AutoTopupHandler:
 
     async def handle(self, payload: AutoTopupPayload, context: JobContext) -> None:
         """Run the trigger for the job's owner (never the payload's — RLS scope is the job's)."""
+        # The limit is what bounds how often background work can buy credits. Somebody who
+        # lifted it let the work use the credits they have, not buy more (R9-418).
+        if payload.source == BACKGROUND_SOURCE and has_lifted_limit(
+            self._engine, user_id=context.owner_id, now=datetime.now(UTC)
+        ):
+            _log.info(
+                "no auto-top-up: the owner lifted the limit for background work (charge={charge})",
+                charge=payload.call_id,
+            )
+            return
         outcome = maybe_auto_topup(
             rls_engine=self._engine,
             gateway=self._gateway,
