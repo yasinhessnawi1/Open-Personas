@@ -17,6 +17,7 @@ from persona_api.approvals.kill_switch import KillSwitchStore
 from persona_api.background import worker_root
 from persona_api.config import APIConfig, Edition
 from persona_api.editions import build_held_release
+from persona_api.editions.credits_policy import ReportingCreditsPolicy
 from persona_api.events import EVENT_CANDIDATE_JOB_TYPE, build_event_dispatcher
 from persona_api.initiative.deferred_flush import INITIATIVE_DEFERRED_FLUSH_JOB_TYPE
 from persona_api.initiative.handler import INITIATIVE_SCAN_JOB_TYPE
@@ -160,3 +161,23 @@ def test_the_worker_looks_again_after_it_held_a_step(engine: Engine) -> None:
         local.model_copy(update={"edition": Edition.community}), JobRegistry(), on_held=release
     )
     assert worker._executor._on_held is release  # noqa: SLF001
+
+
+def test_every_background_charge_can_start_the_top_up(engine: Engine) -> None:
+    """A tenant built with the plain policy would cross the line in silence (R9-418)."""
+    tree = ast.parse(inspect.getsource(worker_root.build_worker_registry))
+    policies = [
+        ast.unparse(kw.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        for kw in node.keywords
+        if kw.arg == "credits_policy"
+    ]
+    # The one exception draws the person's picture, which is not background work.
+    assert sorted(policies) == ["background_credits"] * 8 + ["build_credits_policy(config)"]
+
+    config = _config(
+        background_limit_enabled=True, billing_stripe_enabled=True, stripe_secret_key="not-a-key"
+    )
+    titles = _registry(engine, config).get(TITLE_REFRESH_JOB_TYPE).handler
+    assert isinstance(titles._credits_policy, ReportingCreditsPolicy)  # type: ignore[attr-defined]  # noqa: SLF001

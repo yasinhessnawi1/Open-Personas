@@ -367,3 +367,55 @@ def test_gateway_bills_the_ten_dollar_pack_as_a_taxed_off_session_invoice() -> N
     assert items.params is not None
     assert items.params["pricing"] == {"price": "price_pack_10_test"}  # never an ad-hoc amount
     assert "amount" not in items.params
+
+
+# --- A charge with nobody looking (R9-418) ------------------------------------
+
+
+def test_a_background_charge_on_the_real_ledger_queues_one_trigger(
+    migrated_engine: Engine,
+) -> None:
+    """From 201 to 196 credits: one job, also when the charge is delivered twice."""
+    from persona_api.config import APIConfig, Edition
+    from persona_api.editions import build_background_credits_policy
+    from persona_api.services.background_limit import choose_background_limit, has_lifted_limit
+
+    uid = "u_r9_418"
+    _seed(migrated_engine, uid)
+    with migrated_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO credits (user_id, balance) VALUES (:u, 201) "
+                "ON CONFLICT (user_id) DO UPDATE SET balance = 201"
+            ),
+            {"u": uid},
+        )
+    policy = build_background_credits_policy(
+        APIConfig(
+            edition=Edition.cloud,
+            background_limit_enabled=True,
+            billing_stripe_enabled=True,
+            stripe_secret_key="not-a-key",
+        ),
+        rls_engine=migrated_engine,
+    )
+    for _delivery in range(2):
+        policy.capture_up_to_idempotent(
+            rls_engine=migrated_engine,
+            user_id=uid,
+            amount=5,
+            reason="task_leg_background:estimate_static",
+            billing_key="task_r9_418:leg:1",
+        )
+    with migrated_engine.begin() as conn:
+        jobs = conn.execute(
+            text("SELECT type, payload FROM jobs WHERE owner_id = :u"), {"u": uid}
+        ).all()
+    assert [(job.type, job.payload["old_balance"], job.payload["new_balance"]) for job in jobs] == [
+        ("auto_topup_trigger", 201, 196)
+    ]
+
+    now = datetime.now(UTC)
+    assert has_lifted_limit(migrated_engine, user_id=uid, now=now) is False
+    choose_background_limit(migrated_engine, user_id=uid, now=now, enabled=False)
+    assert has_lifted_limit(migrated_engine, user_id=uid, now=now) is True

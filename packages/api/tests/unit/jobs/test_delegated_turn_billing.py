@@ -29,13 +29,13 @@ from persona.jobs.delegation import DelegatedTurnPayload
 from persona.schema.conversation import Conversation
 from persona_api.background.chat_turn_worker import ChatTurnHandle, ChatTurnRegistry
 from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
+from persona_api.billing.topup_trigger import queue_topup_trigger
 from persona_api.config import APIConfig, Edition
 from persona_api.editions.credits_policy import MeteredCreditsPolicy
 from persona_api.jobs.handlers import delegated_turn as delegated_turn_module
 from persona_api.jobs.handlers.delegated_turn import (
     DelegatedTurnHandler,
     DelegatedTurnOutcome,
-    queue_topup_trigger,
 )
 from persona_api.services.origination_service import OriginationStatus
 from persona_api.services.turn_charge import (

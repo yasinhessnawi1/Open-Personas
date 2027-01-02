@@ -71,6 +71,7 @@ from persona.credits import (
     wallet_snapshot as _wallet_snapshot,
 )
 from persona.errors import DailySpendCapExceededError
+from persona.logging import get_logger
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -82,12 +83,15 @@ if TYPE_CHECKING:
 __all__ = [
     "CreditsPolicy",
     "MeteredCreditsPolicy",
+    "ReportingCreditsPolicy",
     "UnlimitedCreditsPolicy",
 ]
 
 # The notional balance the community policy reports — large enough that any UI
 # low-balance threshold reads "plenty", small enough to be obviously sentinel.
 _UNLIMITED_BALANCE = 1_000_000_000
+
+_log = get_logger("api.editions.credits_policy")
 
 
 @runtime_checkable
@@ -603,6 +607,69 @@ class MeteredCreditsPolicy:
         self, *, rls_engine: Engine, limit: int, offset: int
     ) -> list[dict[str, object]]:
         return _list_turn_usage(rls_engine=rls_engine, limit=limit, offset=offset)
+
+
+class BalanceReport(Protocol):
+    """Told the balance before and after a charge."""
+
+    def __call__(
+        self, *, user_id: str, reason: str, billing_key: str, old_balance: int, new_balance: int
+    ) -> None:
+        """Take note of one charge."""
+        ...
+
+
+class ReportingCreditsPolicy(MeteredCreditsPolicy):
+    """The metered ledger for background charges, which tells what each did to the balance.
+
+    Chat, runs and calls look at the balance after their own charge and start the automatic
+    top-up. Work in the background has nobody looking, so the ledger reports it (R9-418).
+    """
+
+    def __init__(
+        self, *, report: BalanceReport, daily_cap: int = 0, background_limit: bool = False
+    ) -> None:
+        super().__init__(daily_cap=daily_cap, background_limit=background_limit)
+        self._report = report
+
+    def capture_up_to_idempotent(
+        self,
+        *,
+        rls_engine: Engine,
+        user_id: str,
+        amount: int,
+        reason: str,
+        billing_key: str,
+        cost_cents: float | None = None,
+        cost_basis: str | None = None,
+    ) -> tuple[int, int]:
+        """Charge as the metered ledger does, then report. A failed report undoes nothing."""
+        captured, new_balance = super().capture_up_to_idempotent(
+            rls_engine=rls_engine,
+            user_id=user_id,
+            amount=amount,
+            reason=reason,
+            billing_key=billing_key,
+            cost_cents=cost_cents,
+            cost_basis=cost_basis,
+        )
+        try:
+            self._report(
+                user_id=user_id,
+                reason=reason,
+                billing_key=billing_key,
+                # A charge delivered twice captures 0 the second time, and so changes nothing.
+                old_balance=new_balance + captured,
+                new_balance=new_balance,
+            )
+        except Exception as exc:  # noqa: BLE001 - the charge is made and stands
+            _log.opt(exception=True).error(
+                "a charge was made, but reporting the balance failed: {err_type}",
+                err_type=type(exc).__name__,
+                user_id=user_id,
+                billing_key=billing_key,
+            )
+        return captured, new_balance
 
 
 class UnlimitedCreditsPolicy:

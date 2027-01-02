@@ -16,6 +16,7 @@ from persona_api.editions.credits_policy import (
     UnlimitedCreditsPolicy,
 )
 from persona_api.editions.factory import (
+    build_background_credits_policy,
     build_background_gate,
     build_background_hold,
     build_credits_policy,
@@ -40,6 +41,7 @@ __all__ = [
     "MeteredCreditsPolicy",
     "OwnerResolver",
     "UnlimitedCreditsPolicy",
+    "build_background_credits_policy",
     "build_background_gate",
     "build_background_hold",
     "build_credits_policy",
