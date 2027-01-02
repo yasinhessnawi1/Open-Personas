@@ -34,10 +34,11 @@ def _send(deliverers: dict[str, Any], http: httpx.AsyncClient) -> bool:
     return asyncio.run(host.send_system_email(to="me@example.test", subject="S", text="T"))
 
 
-def _email(http: httpx.AsyncClient) -> EmailConnector:
+def _email(http: httpx.AsyncClient, inbound: str | None = None) -> EmailConnector:
     return EmailConnector(
         client=PostmarkClient(server_token=SecretStr("t"), http=http),
         from_address="in@example.test",
+        inbound_address=inbound,
         recipient_for=lambda _owner: None,
     )
 
@@ -55,6 +56,21 @@ def test_it_goes_out_from_the_product_to_that_address() -> None:
     (mail,) = sent
     assert (mail["To"], mail["Subject"], mail["TextBody"]) == ("me@example.test", "S", "T")
     assert mail["From"] == "Open Personas <in@example.test>"
+
+
+def test_an_answer_to_it_reaches_the_sender_and_not_a_persona() -> None:
+    sent: list[dict[str, Any]] = []
+
+    def _postmark(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"ErrorCode": 0, "MessageID": "m"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(_postmark))
+
+    assert _send({"email": _email(http, inbound="personas@example.test")}, http) is True
+    (mail,) = sent
+    assert mail["From"] == "Open Personas <in@example.test>"
+    assert "ReplyTo" not in mail
 
 
 def test_without_the_email_channel_it_says_so() -> None:
