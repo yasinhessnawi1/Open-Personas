@@ -182,7 +182,8 @@ _PREFLIGHT_STUB = "#!/usr/bin/env bash\nexit 0\n"
 
 # The host of the incident: the api runs :current (A), :previous is B, the migrate run's
 # container still holds C, D is one of the 28 old untagged api builds, E an old api tag.
-# Postgres and Caddy are third-party and tagged; H is an untagged image nobody here built.
+# Postgres and Caddy are third-party: F and G tagged, I pulled by its digest, so without a tag.
+# H is an untagged image nobody here built.
 IMAGES = """\
 sha256:aaa open-persona/api:current open-persona
 sha256:bbb open-persona/api:previous open-persona
@@ -191,6 +192,7 @@ sha256:ddd <none>:<none> open-persona
 sha256:eee open-persona/api:r9-100 open-persona
 sha256:fff pgvector/pgvector:pg16 -
 sha256:ggg caddy:2.10.2 -
+sha256:iii caddy:<none> -
 sha256:hhh <none>:<none> -
 """
 CONTAINERS = """\
@@ -520,6 +522,8 @@ def test_current_previous_in_use_and_third_party_images_are_kept(tmp_path: Path)
         "pgvector/pgvector:pg16",
         "sha256:ggg",
         "caddy:2.10.2",
+        "sha256:iii",
+        "caddy:<none>",
         "sha256:hhh",
     ):
         assert kept not in removed, kept
