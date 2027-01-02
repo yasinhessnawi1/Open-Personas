@@ -300,7 +300,8 @@ class ConnectorConfig(BaseSettings):
     # The address emails are written from, when that is not the inbound one. Postmark sends only
     # from an address or a domain that was confirmed there, and an address it hands out itself
     # (``...@inbound.postmarkapp.com``) can never be. Answers still go to the inbound address,
-    # through ``Reply-To``. Empty: the inbound address is the sender too.
+    # through ``Reply-To``, except to an email from the product itself, such as the confirmation
+    # of a withdrawal: those reach this address. Empty: the inbound address is the sender too.
     email_from_address: str = Field(default="")
     # The HTTP Basic-Auth credential the Postmark inbound webhook is configured with (B1,
     # D-C5-5): validate-before-parse, fail-closed when unset. ``SecretStr`` for the password.

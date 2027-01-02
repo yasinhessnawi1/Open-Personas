@@ -115,8 +115,8 @@ class EmbeddedConnectors:
     async def send_system_email(self, *, to: str, subject: str, text: str) -> bool:
         """Send an email from the product itself; ``False`` when there is no email channel.
 
-        An answer to it goes to the sender address, not to a persona. Raises what the email
-        channel raises when the provider refuses it.
+        With a sender address set, an answer goes there and not to a persona. Raises what the
+        email channel raises when the provider refuses it.
         """
         from persona_connectors.email.connector import EmailConnector
 
