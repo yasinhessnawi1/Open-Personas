@@ -59,12 +59,15 @@ class UnifiedProjection:
             members) — fed to the loop's ``reinforce_recalled`` via ``RetrievedContext``.
         graph: The graph-knowledge bundle (empty on abstention).
         abstained: ``True`` when the gate abstained — the honest-absence turn (memoryless).
+        failed: ``True`` when recall raised an error. It is empty then too, but that says
+            nothing about what the persona has stored.
     """
 
     episodic: list[PersonaChunk] = field(default_factory=list)
     episodic_recalled_ids: tuple[str, ...] = ()
     graph: GraphContext = field(default_factory=GraphContext)
     abstained: bool = False
+    failed: bool = False
 
 
 def make_unified_recall(
@@ -112,7 +115,7 @@ def make_unified_recall(
 
     Returns:
         A ``query -> UnifiedProjection`` callable to hand ``retrieve_context``. Fail-soft: any
-        error degrades to an empty (memoryless) projection.
+        error degrades to an empty (memoryless) projection with ``failed`` set.
     """
     from persona.recall.sources import gather_legs
 
@@ -154,13 +157,16 @@ def make_unified_recall(
         # Fail-soft (K9-D-3/D-4, the K3/V13 posture): memoryless beats turn-fatal.
         try:
             return retrieve(query)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             from persona.logging import get_logger
 
-            get_logger(_LOG).opt(exception=True).warning(
-                "unified recall failed; turn degrades to memoryless"
+            # The type only: a database error quotes the statement's values, and the search in
+            # the graph has the user's own words among them.
+            get_logger(_LOG).warning(
+                "unified recall failed; turn degrades to memoryless error={kind}",
+                kind=type(exc).__name__,
             )
-            return UnifiedProjection()
+            return UnifiedProjection(failed=True)
 
     return safe_retrieve
 

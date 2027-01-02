@@ -653,6 +653,27 @@ def test_coming_back_brings_the_old_words_back(world: World) -> None:
     assert "harbour" in said
 
 
+@pytest.mark.parametrize("unified", ["false", "true"])
+def test_a_copy_says_what_it_remembers_too(
+    world: World, unified: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The field ``memory`` of ``prepare_turn``, and Ben's memories are not Ann's."""
+    monkeypatch.setenv("PERSONA_RECALL_UNIFIED_ENABLED", unified)
+    for limit in ("FLOOR", "MARGIN_FLOOR", "MASS_FLOOR"):
+        monkeypatch.setenv(f"PERSONA_RECALL_ABSTAIN_{limit}", "0")
+
+    def memory() -> str:
+        # The words of a memory itself: the test embedder puts other words as often below zero,
+        # where the unified recall holds them back.
+        turn = world.tool(ANN, "prepare_turn", persona_id=world.copies[ANN], message="ANNS fact")
+        return str(turn["structuredContent"]["memory"])
+
+    world.save(BEN, world.copies[BEN], "BENS")
+    assert memory() == "none"
+    world.save(ANN, world.copies[ANN], "ANNS")
+    assert memory() == "found"
+
+
 # --- races ----------------------------------------------------------------------------------
 
 

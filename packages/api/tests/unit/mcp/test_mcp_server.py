@@ -99,7 +99,7 @@ class _Factory:
         self.seen: list[str | None] = []
         self.saved: set[str] = set()
 
-    def build_turn_preparer(self, persona_id: str) -> _Factory:
+    def build_turn_preparer(self, persona_id: str, **_: object) -> _Factory:
         self.hook()
         self.seen.append(current_user_id.get())
         if persona_id != "p1":
@@ -109,7 +109,11 @@ class _Factory:
     def prepare(self, message: str, earlier: list[tuple[str, str]]) -> PreparedTurn:
         if message == "crisis":
             return PreparedTurn(fixed_reply="Please call 113.")
-        return PreparedTurn(instructions=f"{current_user_id.get()}:{message}:{len(earlier)}")
+        said = f"{current_user_id.get()}:{message}:{len(earlier)}"
+        return PreparedTurn(instructions=said, memory="none", recall_failed=True)
+
+    def recent(self, persona_id: str, limit: int) -> list[Any]:  # noqa: ARG002
+        return []
 
     def episodic_store_for(self, persona_id: str) -> _Factory:
         return self.build_turn_preparer(persona_id)
@@ -285,6 +289,7 @@ def test_old_and_new_clients_list_and_call_the_tools(app: FastAPI, mode: str, sp
                 "crisis": False,
                 "instructions": "u1:Hey:0",
                 "fixed_reply": None,
+                "memory": "none",
             }
             saved = await client.call_tool("save_turn", {"persona_id": "p1", **_SAVE})
             assert saved.structured_content == {"status": "saved"}
@@ -481,10 +486,16 @@ def test_the_three_tools_answer_in_their_documented_shape(client: TestClient) ->
         "crisis": False,
         "instructions": "u1:Hey:2",
         "fixed_reply": None,
+        "memory": "none",
     }
     assert _call(client, "prepare_turn", persona_id="p1", message="crisis")[
         "structuredContent"
-    ] == {"crisis": True, "instructions": None, "fixed_reply": "Please call 113."}
+    ] == {
+        "crisis": True,
+        "instructions": None,
+        "fixed_reply": "Please call 113.",
+        "memory": None,
+    }
 
     turn = {
         "persona_id": "p1",

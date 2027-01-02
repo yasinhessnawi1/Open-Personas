@@ -30,7 +30,7 @@ import unicodedata
 from copy import copy
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from persona.backends.prompt_cache import PromptCacheHints, read_cache_hints
 from persona.language_capability import (
@@ -80,9 +80,11 @@ __all__ = [
     "GraphContext",
     "GraphKnowledgeItem",
     "GraphRecency",
+    "MemoryState",
     "PromptBuilder",
     "PromptMode",
     "RetrievedContext",
+    "memory_statement",
 ]
 
 
@@ -107,6 +109,15 @@ class PromptMode(StrEnum):
 
 #: The whole-prompt budget for a backend that does not state its own.
 DEFAULT_PROMPT_TOKENS = 4096
+
+#: Header for the K9 core-memory block (K9-D-10): the persistent user+persona
+#: summary that carries cross-year coherence, framed as the standing backdrop the
+#: persona holds about this person (distinct from per-turn recall below it).
+_CORE_MEMORY_HEADER = "What you carry about this person across your time together:"
+
+#: What a prepared turn holds of the persona's memory: at least one earlier conversation or piece
+#: of knowledge; nothing, because nothing was found; nothing, although there may be something.
+MemoryState = Literal["found", "none", "unavailable"]
 
 _FOOTER = "Stay in character. Cite sources when using tool results."
 
@@ -322,6 +333,40 @@ _MEMORY_CAPABILITY = (
     "past conversations."
 )
 
+#: The same place in a prepared turn that holds no memory. There the sentence above is not true
+#: for this message, and a persona that is told to say yes makes an earlier talk up.
+_NO_MEMORY_FOUND = (
+    "Nothing from an earlier conversation was found for this message. Do not say or hint that "
+    "an earlier talk took place, and never invent one or what was said in it. If you are asked "
+    "about one, say that nothing about it comes to mind. What this person says in this chat "
+    "you can use as always."
+)
+_MEMORY_UNREADABLE = (
+    "Your memory of earlier conversations cannot be read right now. Do not claim to remember "
+    "an earlier talk, and never invent one or what was said in it. Do not say that there was "
+    "none either. If you are asked about one, say that you cannot get to your memory at the "
+    "moment. What this person says in this chat you can use as always."
+)
+#: Added to either one when the core-memory block stands in the prompt.
+_ONLY_THE_SUMMARY = (
+    f"What stands under `{_CORE_MEMORY_HEADER}` is true and you may use it, but it does not "
+    "tell you what was said in which conversation."
+)
+
+
+def memory_statement(state: MemoryState, *, summary: bool) -> str:
+    """What a prepared turn tells the persona about its memory.
+
+    Args:
+        state: What the finished instructions hold.
+        summary: Whether the core-memory block stands in them.
+    """
+    if state == "found":
+        return _MEMORY_CAPABILITY
+    said = _NO_MEMORY_FOUND if state == "none" else _MEMORY_UNREADABLE
+    return f"{said} {_ONLY_THE_SUMMARY}" if summary else said
+
+
 _EMOTION_ADOPTION_VOICE = (
     "How you feel comes through in your voice. Notice how you feel about what is happening "
     "in this conversation and let a fitting emotional stance colour how you sound, always "
@@ -534,11 +579,15 @@ class GraphContext(BaseModel):
     An empty bundle renders nothing → byte-identical Phase-1 prompt
     (criterion 9): the graph is additive presence, invisible until there is
     knowledge.
+
+    ``failed`` says that it is empty because reading the graph raised an error. It is
+    never rendered; only a prepared turn reads it (:mod:`~persona_runtime.prepared_recall`).
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     items: tuple[GraphKnowledgeItem, ...] = ()
+    failed: bool = False
 
 
 #: Version of the graph usage-guidance artifact (D-K3-5, Spec 10 discipline).
@@ -576,11 +625,6 @@ _K3_GRAPH_HEADER = "What you already know about this person:"
 
 #: Leads the usage guidance when it stands in the system message (the cache-friendly layout).
 _GRAPH_USAGE_LEAD = f"About each part that opens with `{_K3_GRAPH_HEADER}`:"
-
-#: Header for the K9 core-memory block (K9-D-10) — the persistent user+persona
-#: summary that carries cross-year coherence, framed as the standing backdrop the
-#: persona holds about this person (distinct from per-turn recall below it).
-_CORE_MEMORY_HEADER = "What you carry about this person across your time together:"
 
 #: GraphRecency → the coarse framing phrase in each item's bracket. T4 owns the
 #: phrasing; D-K3-4 owns the buckets.
@@ -879,6 +923,77 @@ class PromptBuilder:
             )
         return messages
 
+    def system_for_prepared_turn(
+        self,
+        persona: Persona,
+        context: RetrievedContext,
+        standing: list[ConversationMessage],
+        *,
+        max_tokens: int,
+        memory_statement: Callable[[RetrievedContext], str],
+        graph_surfacing_guidance: Callable[[str, GraphRecency], str | None] | None = None,
+        safety_directive: str | None = None,
+        user_name: str | None = None,
+    ) -> tuple[str, RetrievedContext]:
+        """The system text of a turn that is answered elsewhere, and what it really holds.
+
+        The sections are those of :meth:`build`, and what does not fit goes in the same order of
+        kinds. Two things differ. The memories go one by one, the least relevant first. And what
+        the text says about memory comes from ``memory_statement``, which is asked about the
+        context as it is after the cutting.
+
+        Args:
+            persona: The active persona.
+            context: What was recalled; ``episodic_best_first`` says which memory goes last.
+            standing: The messages that share the budget with the text, the new one included.
+            max_tokens: The budget of the whole prompt.
+            memory_statement: What to say about memory when the text holds this context.
+            graph_surfacing_guidance: As in :meth:`build`.
+            safety_directive: As in :meth:`build`.
+            user_name: As in :meth:`build`.
+
+        Returns:
+            The text, and the context that stands in it.
+        """
+        room = max_tokens - self._token_total(standing)
+
+        def render(held: RetrievedContext) -> str:
+            return self._render_system(
+                persona,
+                held,
+                "",
+                None,
+                graph_surfacing_guidance=graph_surfacing_guidance,
+                safety_directive=safety_directive,
+                user_name=user_name,
+                memory_statement=memory_statement(held),
+            )
+
+        text = render(context)
+        if count_tokens(text) <= room:
+            return text, context
+        # A memory with no room even on its own goes before the others: as the most relevant one
+        # it would be kept to the end, and every smaller one would go for nothing.
+        graph = GraphContext(items=context.graph.items[: _GRAPH_REDUCTION_CAPS[-1]])
+        fitting = [
+            chunk
+            for chunk in context.episodic
+            if count_tokens(
+                render(context.model_copy(update={"episodic": [chunk], "graph": graph}))
+            )
+            <= room
+        ]
+        held = context
+        stages = [c for c, _ in self._reductions(context, one_by_one=True)]
+        if len(fitting) < len(context.episodic):
+            held = context.model_copy(update={"episodic": fitting})
+            stages = [held, *(c for c, _ in self._reductions(held, one_by_one=True))]
+        for held in stages:
+            text = render(held)
+            if count_tokens(text) <= room:
+                break
+        return text, held
+
     def _assemble(
         self,
         persona: Persona,
@@ -947,11 +1062,13 @@ class PromptBuilder:
         user_name: str | None = None,
         *,
         reply_language_mirror: bool = False,
+        memory_statement: str = _MEMORY_CAPABILITY,
     ) -> str:
         """Render the system block in the spec §5.1 ordering.
 
         ``mode`` gates the V11 voice-register sections (V11-D-2); ``CHAT`` (the
-        default) renders the pre-V11 block byte-identically.
+        default) renders the pre-V11 block byte-identically. ``memory_statement`` is
+        what the persona is told about its memory; only a prepared turn passes its own.
         """
         return _joined(
             [
@@ -962,6 +1079,7 @@ class PromptBuilder:
                     safety_directive,
                     user_name,
                     reply_language_mirror=reply_language_mirror,
+                    memory_statement=memory_statement,
                 ),
                 self._self_facts_section(context),
                 self._worldview_section(context),
@@ -1102,6 +1220,7 @@ class PromptBuilder:
         user_name: str | None,
         *,
         reply_language_mirror: bool,
+        memory_statement: str = _MEMORY_CAPABILITY,
     ) -> list[str | None]:
         """Who the persona is and how it behaves. Never dropped (§5.3)."""
         ident = persona.identity
@@ -1136,7 +1255,7 @@ class PromptBuilder:
             _EMOTION_ADOPTION if mode is PromptMode.CHAT else _EMOTION_ADOPTION_VOICE,
             # R9-085: the truthful memory statement, before any authored self-fact can
             # narrow it. Both modes; the denial was spoken over Telegram AND in voice.
-            _MEMORY_CAPABILITY,
+            memory_statement,
         ]
 
     @staticmethod

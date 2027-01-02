@@ -88,6 +88,7 @@ from persona_api.sandbox import make_pool_code_execution_tool
 from persona_api.services.forget_graph import ForgetReleaser
 from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_api.services.model_tiers import ownerless_background_backend, select_plan_tier_registry
+from persona_api.services.other_chats_store import OtherChatsStore
 from persona_api.services.shared_persona_service import AUTHORED_KINDS
 from persona_api.services.skill_consent_service import PostgresSkillConsentStore
 from persona_api.services.workspace_persister import WorkspaceDirPersister
@@ -95,7 +96,7 @@ from persona_api.workspace_paths import persona_root
 from persona_api.yaml_reader import read_yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
     from pathlib import Path
 
     from persona.backends import ChatBackend
@@ -572,11 +573,14 @@ class RuntimeFactory:
         def safe_retrieval(query: str) -> GraphContext:
             try:
                 return inner(query)
-            except Exception:  # noqa: BLE001 — memoryless beats turn-fatal
-                _logger.opt(exception=True).warning(
-                    "graph retrieval failed; turn degrades to zero-graph"
+            except Exception as exc:  # noqa: BLE001 - memoryless beats turn-fatal
+                # The type only: a database error quotes the statement's values, and the
+                # user's own words are among them.
+                _logger.warning(
+                    "graph retrieval failed; turn degrades to zero-graph error={kind}",
+                    kind=type(exc).__name__,
                 )
-                return GraphContext()
+                return GraphContext(failed=True)
 
         return safe_retrieval
 
@@ -644,7 +648,11 @@ class RuntimeFactory:
         )
 
     def _build_unified_recall(
-        self, persona_id: str, *, account_wide: bool = True
+        self,
+        persona_id: str,
+        *,
+        account_wide: bool = True,
+        episodic: EpisodicStore | None = None,
     ) -> Callable[[str], UnifiedProjection] | None:
         """The K9 unified recall for the chat/voice loop (K9-D-1/D-11), env-gated OFF by default.
 
@@ -656,6 +664,7 @@ class RuntimeFactory:
         SAME allowlist the graph path uses (single-sourced). Owner is resolved per turn
         (fail-closed graph scope). ``account_wide=False`` leaves the graph out: it holds what the
         person told every persona, and a shared one may know only what it was told itself.
+        ``episodic`` is searched in place of a store of its own.
         """
         from persona.graph.config import GraphSettings
         from persona.graph.retrieval import HybridRetriever
@@ -673,14 +682,15 @@ class RuntimeFactory:
         if not settings.unified_enabled:
             return None
 
-        backend = self._memory_backend_for()
-        episodic = EpisodicStore(backend=backend, audit_logger=self._resolve_audit_logger())
+        store = episodic or EpisodicStore(
+            backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
+        )
 
         def episodic_query(q: str, k: int) -> list[PersonaChunk]:
-            return episodic.query(persona_id, q, k)
+            return store.query(persona_id, q, k)
 
         def gist_query(q: str, k: int) -> list[PersonaChunk]:
-            return episodic.pyramid.query(persona_id, q, k)
+            return store.pyramid.query(persona_id, q, k)
 
         graph_retrieve: Callable[[str], list[HybridResult]] | None = None
         neighbour_provider: GraphNeighbourProvider | None = None
@@ -711,10 +721,10 @@ class RuntimeFactory:
             persona_id=persona_id,
             owner_provider=current_user_id.get,
             episodic_query=episodic_query,
-            resolve_display=lambda chunks: episodic.resolve_display(persona_id, list(chunks)),
+            resolve_display=lambda chunks: store.resolve_display(persona_id, list(chunks)),
             gist_query=gist_query,
             graph_retrieve=graph_retrieve,
-            episode_provider=PyramidEpisodeProvider(episodic.pyramid, persona_id),
+            episode_provider=PyramidEpisodeProvider(store.pyramid, persona_id),
             neighbour_provider=neighbour_provider,
             allowlist_provider=allowlist_provider,
             recent_window_provider=get_recent_window,
@@ -979,13 +989,16 @@ class RuntimeFactory:
             raw["persona_id"] = persona_id
         return Persona.model_validate(raw)
 
-    def build_turn_preparer(self, persona_id: str) -> TurnPreparer:
+    def build_turn_preparer(
+        self, persona_id: str, *, own_turns: Collection[str] = ()
+    ) -> TurnPreparer:
         """The chat turn's instructions without its answer (the Claude connector).
 
         Same recall and same prompt as :meth:`build_conversation_loop`, and no model backend.
+        ``own_turns`` are the turns of the open chat, as they are stored: they are not recalled.
         """
         persona = self._load_persona(persona_id)
-        parts = self._recall_parts(persona_id)
+        parts = self._recall_parts(persona_id, episodic=self._other_chats(own_turns))
         return TurnPreparer(
             persona=persona,
             stores=parts.stores,
@@ -995,6 +1008,20 @@ class RuntimeFactory:
             user_name_provider=parts.user_name_provider,
             unified_recall=parts.unified_recall,
             core_block_provider=parts.core_block_provider,
+            prompt_tokens=self._chat_prompt_tokens(),
+        )
+
+    @staticmethod
+    def _chat_prompt_tokens() -> int | None:
+        """The size of a chat prompt here. One place, so chat and the connector cannot differ."""
+        return ChatPromptSettings().tokens
+
+    def _other_chats(self, own_turns: Collection[str]) -> EpisodicStore:
+        """The episodic store without the turns of the open chat."""
+        return OtherChatsStore(
+            backend=self._memory_backend_for(),
+            audit_logger=self._resolve_audit_logger(),
+            own_turns=own_turns,
         )
 
     def episodic_store_for(self, persona_id: str) -> EpisodicStore:
@@ -1004,18 +1031,25 @@ class RuntimeFactory:
             backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
         )
 
-    def build_shared_turn_preparer(self, copy_id: str) -> TurnPreparer:
+    def build_shared_turn_preparer(
+        self, copy_id: str, *, own_turns: Collection[str] = ()
+    ) -> TurnPreparer:
         """The same for a member's copy of a shared persona.
 
         It remembers what this person told this persona and nothing else, so what belongs to the
         whole account is left out: the knowledge graph, the person's name and the summary of the
         person that the prompt otherwise carries.
         """
+        persona = self._load_persona(copy_id, shared=True)
+        episodic = self._other_chats(own_turns)
         return TurnPreparer(
-            persona=self._load_persona(copy_id, shared=True),
-            stores=self._build_stores(),
+            persona=persona,
+            stores={**self._build_stores(), "episodic": episodic},
             crisis_encoder=self._crisis_encoder,
-            unified_recall=self._build_unified_recall(copy_id, account_wide=False),
+            unified_recall=self._build_unified_recall(
+                copy_id, account_wide=False, episodic=episodic
+            ),
+            prompt_tokens=self._chat_prompt_tokens(),
         )
 
     def shared_episodic_store_for(self, copy_id: str) -> EpisodicStore:
@@ -1047,12 +1081,17 @@ class RuntimeFactory:
             stores[kind].delete(persona.persona_id)
         PersonaRegistry(stores=stores, audit_logger=audit).load_persona(persona)
 
-    def _recall_parts(self, persona_id: str) -> _RecallParts:
-        """What a chat turn recalls with. One place, so chat and the connector cannot differ."""
+    def _recall_parts(
+        self, persona_id: str, *, episodic: EpisodicStore | None = None
+    ) -> _RecallParts:
+        """What a chat turn recalls with. One place, so chat and the connector cannot differ.
+
+        ``episodic`` is for the connector, which leaves out the turns of its open chat there.
+        """
         from persona_runtime.wellbeing import surfacing_guidance as wellbeing_surfacing_guidance
 
         return _RecallParts(
-            stores=self._build_stores(),
+            stores=self._build_stores() | ({"episodic": episodic} if episodic else {}),
             # K3: the owner-scoped graph-knowledge retrieval (None until graph
             # writes were enabled: additive, zero-graph otherwise).
             graph_retrieval=self._build_graph_retrieval(),
@@ -1069,7 +1108,7 @@ class RuntimeFactory:
             # is env-gated OFF (``unified_enabled``) → today's two-path recall until flipped; the
             # core-block reader is turn-path READ-ONLY (background refresh rides the K8 engine job).
             # Both fail-soft: a recall/block hiccup degrades to memoryless, never fails a turn.
-            unified_recall=self._build_unified_recall(persona_id),
+            unified_recall=self._build_unified_recall(persona_id, episodic=episodic),
             core_block_provider=self._build_core_block_provider(persona_id),
         )
 
@@ -2568,7 +2607,7 @@ class RuntimeFactory:
             background_reader=(
                 self._build_background_reader(persona_id) if cache_friendly else None
             ),
-            prompt_tokens=ChatPromptSettings().tokens if typed else None,
+            prompt_tokens=self._chat_prompt_tokens() if typed else None,
             # Last: it opens the persona's connections, which the loop closes. Nothing that
             # could still fail comes after it.
             toolbox=await self._build_toolbox(  # type: ignore[arg-type]
