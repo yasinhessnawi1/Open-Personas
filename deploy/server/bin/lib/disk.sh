@@ -162,6 +162,8 @@ prune_old_images() {
     fi
   fi
   # One line per image: "<id> <ref> <ref> ...", every ref "<repository>:<tag>".
+  # --all: without it Docker 29 leaves the untagged builds out of the list, so none of them was
+  # ever removed and they filled the disk (R9-509).
   while IFS= read -r line; do
     [ -n "${line}" ] || continue
     read -r id ref_line <<< "${line}"
@@ -198,7 +200,7 @@ prune_old_images() {
         failed=$((failed + 1))
       fi
     done
-  done < <(docker image ls --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null \
+  done < <(docker image ls --all --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null \
     | awk '{ refs[$1] = refs[$1] " " $2 } END { for (i in refs) print i refs[i] }')
   [ "${removed}" = 0 ] || _disk_say "removed ${removed} old image reference(s)"
   [ "${failed}" = 0 ] || _disk_say "WARNING: could not remove ${failed} old image reference(s) (docker image ls)"

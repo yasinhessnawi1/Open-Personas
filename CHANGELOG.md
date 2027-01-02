@@ -549,6 +549,9 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A server deploy removes its old images again (R9-509).** Docker 29 no longer lists untagged images
+  unless it is asked for all of them, so the clean-up after a deploy found nothing to remove, and the
+  disk filled until the nightly backup refused to run.
 - **Automatic top-up also starts after background work (R9-418).** It started only when a chat, a
   picture or a call took the balance below 2 dollars. When a routine, a task or a memory job did,
   nothing started, and no later charge counted as the crossing. Now that charge starts it too, where

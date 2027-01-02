@@ -160,7 +160,10 @@ case "$1" in
   image)
     case "$2" in
       tag) sim && retag "$3" "$4"; exit 0 ;;
-      ls) f images | awk '{split($2, r, ":"); print $1, r[1] ":" r[2]}'; exit 0 ;;
+      # Docker 29 lists no untagged image unless it is asked for all of them.
+      ls) all=0; case " $* " in *" --all "* | *" -a "*) all=1 ;; esac
+        f images | awk -v all="${all}" '$2 != "<none>:<none>" || all == 1 {
+          split($2, r, ":"); print $1, r[1] ":" r[2]}'; exit 0 ;;
       inspect)
         f images | awk -v i="${*: -1}" '$1 == i {print ($3 == "-" ? "" : $3); exit}'
         exit 0 ;;
