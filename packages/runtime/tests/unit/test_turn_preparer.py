@@ -393,6 +393,13 @@ def test_3_a_failed_graph_search_is_a_failed_recall_too() -> None:
     assert some.memory == "found"
 
 
+def test_3_a_search_that_fails_alone_is_a_failed_recall(unified: bool) -> None:
+    """3: nothing else raises here, so the search itself has to say that it failed."""
+    prepared = _prepare(_Broken([], recent=True), unified=unified)
+    assert prepared.memory == "unavailable"
+    _says_nothing_is_readable(prepared)
+
+
 def test_3_the_newest_turns_count_when_only_the_search_by_meaning_fails(unified: bool) -> None:
     """3: an earlier conversation does stand there, so this is no "unavailable"."""
     prepared = _prepare(_Broken(_long(1, words=1), recent=True), unified=unified)
